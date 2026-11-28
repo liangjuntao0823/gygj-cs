@@ -40,6 +40,8 @@ struct HouseEditView: View {
     @State private var conflictRetry: (() -> Void)?
     @State private var conflictAbandon: (() -> Void)?
     @State private var conflictServerRoomKey: String = ""
+    /// b41：放弃修改后明确告诉用户“已撤回”，并提示可选单房刷新
+    @State private var abandonTip: String?
 
     /// 用户是否手动改过座号（改过后不再被房号前缀自动覆盖）
     @State private var towerTouched = false
@@ -152,6 +154,14 @@ struct HouseEditView: View {
                 }
             } message: {
                 Text(conflictTip ?? "")
+            }
+            .alert("已放弃本次修改", isPresented: Binding(
+                get: { abandonTip != nil },
+                set: { if !$0 { abandonTip = nil } }
+            )) {
+                Button("好", role: .cancel) {}
+            } message: {
+                Text(abandonTip ?? "")
             }
     }
 
@@ -1244,6 +1254,7 @@ struct HouseEditView: View {
                                 _ = await SyncTaskCenter.shared.abandon(rollback: rollback)
                                 NotificationCenter.default.post(
                                     name: HouseListView.houseStoreChanged, object: nil)
+                                abandonTip = "已撤回本次改动，本机恢复为服务器当前值，本次没有保存任何改动。\n如需继续修改，可先到房源详情页点右上角「单房刷新」，核对新旧值后再改。"
                             }
                         }
                         HouseRepository.shared.clearPending(logRoomKey)
