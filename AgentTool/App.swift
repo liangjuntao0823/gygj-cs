@@ -179,8 +179,10 @@ struct AgentToolApp: App {
                 }
                 break
             }
-            UserDefaults.standard.set(true, forKey: migrationKey)
         }
+        // 无论本次是否复制都落标记：迁移只允许发生一次。
+        // 否则首次启动目标库恰好已存在时标记仍为 false，之后换账号会误把旧库复制过去。
+        UserDefaults.standard.set(true, forKey: migrationKey)
         let house = try ModelContainer(for: houseSchema, configurations: [
             ModelConfiguration("HouseStore", schema: houseSchema, url: accountURL)
         ])

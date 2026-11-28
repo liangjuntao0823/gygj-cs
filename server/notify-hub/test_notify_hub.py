@@ -516,6 +516,25 @@ class TestAdminPushCustomization(unittest.TestCase):
         self.assertEqual(group, "自定义组")
         self.assertEqual(icon, "https://x/group.png")
 
+    def test_business_reminder_template_alias(self):
+        self.hub.register(code="123456", username="涛", bark_key=KEY_A)
+        d = self.hub.store.doc()
+        d["adminPush"] = {
+            "templates": {"business:rent": {"title": "收租自定义", "body": "提醒：{body}"}},
+            "groupMode": "event", "icon": "", "groupIcons": {},
+        }
+        self.hub.store.save(d)
+        title, body, _sub, group, _icon = self.hub._customize(
+            "business", "business_biz-rent-20261129-house1", "收租提醒", "1-101 交租", "")
+        self.assertEqual(title, "收租自定义")
+        self.assertEqual(body, "提醒：1-101 交租")
+        catalog = self.hub.admin_catalog()
+        keys = {e["key"] for e in catalog["events"]}
+        self.assertIn("business:rent", keys)
+        self.assertIn("business:expiry", keys)
+        self.assertIn("business:payout", keys)
+        self.assertIn("todo:reminder", keys)
+
     def test_wechat_config_roundtrip(self):
         self.hub.register(code="123456", username="涛", bark_key=KEY_A)
         token = next(iter(self.hub.store.doc()["users"]))

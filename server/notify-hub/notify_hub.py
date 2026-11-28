@@ -809,13 +809,45 @@ class HubRuntime:
             "groupIcons": {str(k): str(v) for k, v in group_icons.items()},
         }
 
+    @staticmethod
+    def _template_keys(module: str, event_type: str) -> list[str]:
+        """事件模板可用的精确/归类 key。
+
+        经营提醒与待办的事件类型带唯一提醒 ID（如 business_biz-rent-20261129-xxx），
+        不能让后台为每一条提醒建模板，所以同时提供稳定的归类 key：
+        business:rent / business:expiry / business:payout / todo:reminder。
+        """
+        keys = [f"{module}:{event_type}"]
+        if module == "business":
+            for prefix, alias in (("business_biz-rent", "business:rent"),
+                                  ("business_biz-expiry", "business:expiry"),
+                                  ("business_biz-payout", "business:payout")):
+                if event_type.startswith(prefix):
+                    keys.append(alias)
+        if module == "todo":
+            keys.append("todo:reminder")
+        if module == "house":
+            for label in ("新增房源", "编辑保存", "修改房号", "删除房源"):
+                if event_type == label:
+                    keys.append(f"house:{label}")
+        return keys
+
     def _customize(self, module: str, event_type: str, title: str, body: str,
                    subtitle: str) -> tuple[str, str, str, str, str]:
         """返回 title/body/subtitle/group/icon；没有后台定制时原样返回默认分组。"""
         doc = self.store.doc()
         settings = self._admin_push(doc)
-        key = f"{module}:{event_type}"
-        tpl = settings["templates"].get(key)
+        tpls = settings.get("templates") if isinstance(settings.get("templates"), dict) else {}
+        template_key = ""
+        tpl = None
+        for key in self._template_keys(module, event_type):
+            candidate = tpls.get(key)
+            if isinstance(candidate, dict):
+                tpl = candidate
+                template_key = key
+                break
+        if tpl is None:
+            template_key = f"{module}:{event_type}"
         if isinstance(tpl, dict):
             vars_map = {"title": title, "body": body, "module": module,
                         "event": event_type, "time": time_string()}
@@ -826,7 +858,7 @@ class HubRuntime:
         if mode == "event":
             group = f"{self._group(module)}-{event_type}"
         elif mode == "custom":
-            group = str(settings["templates"].get(key, {}).get("group") or self._group(module))
+            group = str(tpls.get(template_key, {}).get("group") or self._group(module))
         else:
             group = self._group(module)
         icon = str(settings.get("icon") or "")
@@ -857,6 +889,19 @@ class HubRuntime:
                 key = f"{mod}:{typ}"
                 seen.setdefault(key, {"key": key, "module": mod, "event": typ,
                                       "title": f"【{name}{label}】", "body": "{body}"})
+        # b41：这些事件类型带唯一 ID（或业务里是动态文案），后台必须直接看到
+        # 稳定的归类模板 key，而不是等第一条推送出现后才可编辑。
+        for key, module, event, title in (
+                ("house:新增房源", "house", "新增房源", "房源新增"),
+                ("house:编辑保存", "house", "编辑保存", "房源修改"),
+                ("house:修改房号", "house", "修改房号", "房源改号"),
+                ("house:删除房源", "house", "删除房源", "房源删除"),
+                ("todo:reminder", "todo", "reminder", "待办提醒"),
+                ("business:rent", "business", "rent", "收租提醒"),
+                ("business:expiry", "business", "expiry", "租期到期提醒"),
+                ("business:payout", "business", "payout", "包租付租提醒")):
+            seen.setdefault(key, {"key": key, "module": module, "event": event,
+                                  "title": title, "body": "{body}"})
         settings = self._admin_push(doc)
         return {"ok": True, "settings": settings,
                 "events": sorted(seen.values(), key=lambda x: (x["module"], x["event"]))}
