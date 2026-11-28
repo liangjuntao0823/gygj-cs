@@ -2,6 +2,19 @@ import Foundation
 import SwiftData
 import SwiftUI
 
+/// 一段已结束的租期（原始租期或上一次续租），用于详情页折叠展示。
+struct LeaseRenewalRecord: Codable, Identifiable, Hashable {
+    var id: UUID = UUID()
+    var leaseStart: String
+    var leaseEnd: String
+    var rent: Double
+    var deposit: Double
+    var leaseDuration: String
+    var rentDueDay: Int
+    var note: String
+    var createdAt: Date = Date()
+}
+
 @Model
 final class Property {
     var id: UUID
@@ -34,6 +47,9 @@ final class Property {
     var terminationPhone: String = ""
     var isDeleted: Bool = false
     var deletedAt: Date? = nil
+    /// b41：续租历史（JSON）。只存“续租前”的租期段，当前生效租期仍是
+    /// leaseStart/leaseEnd/rent 等原字段；这样旧逻辑与导出不受影响。
+    var renewalRecordsData: Data? = nil
 
     init(id: UUID = UUID(), roomNumber: String = "", landlord: String = "", unitType: String = "",
          rent: Double = 0, deposit: Double = 0, prepayment: Double = 0,
@@ -72,6 +88,18 @@ final class Property {
         self.utilitySettlementStatus = utilitySettlementStatus
         self.terminationPerson = terminationPerson
         self.terminationPhone = terminationPhone
+    }
+
+    var renewalRecords: [LeaseRenewalRecord] {
+        get {
+            guard let data = renewalRecordsData,
+                  let list = try? JSONDecoder().decode([LeaseRenewalRecord].self, from: data)
+            else { return [] }
+            return list
+        }
+        set {
+            renewalRecordsData = try? JSONEncoder().encode(newValue)
+        }
     }
 
     var building: String {
@@ -182,6 +210,9 @@ final class TodoItem {
     var reminderDate: Date?
     var isDeleted: Bool = false
     var deletedAt: Date? = nil
+    /// b41：续租历史（JSON）。只存“续租前”的租期段，当前生效租期仍是
+    /// leaseStart/leaseEnd/rent 等原字段；这样旧逻辑与导出不受影响。
+    var renewalRecordsData: Data? = nil
 
     init(id: UUID = UUID(), content: String = "", createdDate: Date = Date(), isCompleted: Bool = false,
          completedDate: Date? = nil, sortOrder: Int = 0, reminderDate: Date? = nil,

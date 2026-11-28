@@ -189,20 +189,30 @@ enum BusinessReminderPlanner {
                 }
             }
 
-            // 租期到期：到期前 35 天起每 5 天（T-35/T-30/.../T-0），
-            // 到期后也按每 5 天继续提醒，直到房源终止或租期改掉。
+            // 租期到期：到期前 35 天起每 5 天（T-35/T-30/.../T-0）；
+            // 到期后改为每天一条，直到续租改掉 leaseEnd、改成退租(isTerminated)
+            // 或删除这条收租/房源记录。已超期很久的也按今天起继续每天推。
             if let end = parseLeaseEnd(p.leaseEnd) {
                 let endDay = cal.startOfDay(for: end)
-                for offset in stride(from: -35, through: 35, by: 5) {
+                for offset in stride(from: -35, through: 0, by: 5) {
                     guard let day = cal.date(byAdding: .day, value: offset, to: endDay),
                           day >= today, day < horizonEnd,
                           let fire = fireDate(day) else { continue }
-                    let body = offset <= 0
-                        ? "🟢\(p.roomNumber)房\(cal.component(.day, from: end))号到期，房东\(p.landlord)，还剩\(-offset)天，请关注！"
-                        : "🔴\(p.roomNumber)房\(cal.component(.day, from: end))号到期，房东\(p.landlord)，已超期\(offset)天，请关注！"
+                    let body = "🟢\(p.roomNumber)房\(cal.component(.day, from: end))号到期，房东\(p.landlord)，还剩\(-offset)天，请关注！"
                     items.append(BusinessReminderItem(
                         id: "biz-expiry-\(dateKey(day))-\(p.id.uuidString)",
                         title: "租期到期提醒", body: body, fireDate: fire, tab: 3))
+                }
+                var day = max(today, cal.date(byAdding: .day, value: 1, to: endDay) ?? today)
+                while day < horizonEnd {
+                    if let fire = fireDate(day) {
+                        let overdue = cal.dateComponents([.day], from: endDay, to: day).day ?? 1
+                        let body = "🔴\(p.roomNumber)房\(cal.component(.day, from: end))号到期，房东\(p.landlord)，已超期\(overdue)天，请关注！"
+                        items.append(BusinessReminderItem(
+                            id: "biz-expiry-\(dateKey(day))-\(p.id.uuidString)",
+                            title: "租期到期提醒", body: body, fireDate: fire, tab: 3))
+                    }
+                    day = cal.date(byAdding: .day, value: 1, to: day) ?? horizonEnd
                 }
             }
         }

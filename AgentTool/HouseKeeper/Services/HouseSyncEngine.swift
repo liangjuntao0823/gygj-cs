@@ -90,6 +90,8 @@ final class HouseSyncEngine: ObservableObject {
     // 否则切账号后会把上个账号的修订号当成自己的，漏拉/误判删除。
     private var topKey: String { "house.sync.topRevision.v1." + CloudUser.safeName }
     private var revMapKey: String { "house.sync.revMap.v1." + CloudUser.safeName }
+    /// b41：服务器墓碑上线后，先做一次全量对账吃掉历史删除；之后才允许增量。
+    private var incrementalReadyKey: String { "house.sync.incrementalReady.v1." + CloudUser.safeName }
     private let defaults = UserDefaults.standard
 
     private init() {
@@ -172,10 +174,18 @@ final class HouseSyncEngine: ObservableObject {
     ///   自动对账传 false，不占任务中心，但卡片进度仍然显示。
     @discardableResult
     func pull(context: ModelContext, reportMediaTask: Bool = false, deep: Bool = false) async throws -> HousePullResult {
-        // 全量清单：便于识别「曾同步过、但服务器已硬删」的本地孤儿房并一并清除；
-        // 纯本地离线未提交的房（revMap 无记录）不会被误删。
-        let list = try await HouseRemoteClient.shared.listHouses(since: nil)
+        // b41：服务器有墓碑后，日常只拉 revision > 上次追平版本的变化 + 墓碑；
+        // 首次升级/长按深度刷新仍走全量，兼顾历史删除对账和逐套详情校验。
+        let needFull = deep || !defaults.bool(forKey: incrementalReadyKey)
+        let since = needFull ? nil : topRevision
+        let etag = needFull ? nil : HouseRemoteClient.shared.lastListETag
+        let list = try await HouseRemoteClient.shared.listHouses(since: since, ifNoneMatch: etag)
+        if list.notModified == true {
+            return HousePullResult(changed: 0, mediaTotal: 0, mediaDownloaded: 0,
+                                   mediaFailed: 0, mediaTaskID: nil)
+        }
         var remoteHouses = list.houses
+        var tombstones = list.deleted ?? []
         var topRevision = list.topRevision
         if deep {
             // b32：长按深度刷新 = 逐套再取一次权威详情，不用清单里的摘要直接落库。
@@ -189,11 +199,16 @@ final class HouseSyncEngine: ObservableObject {
                 }
             }
             remoteHouses = verified
+            tombstones = []  // 全量逐套 GET 已覆盖删除：404 的房不在 verified 里
         }
+        let fullSnapshot = needFull || deep
+        let changed = try applyRemote(remoteHouses, context: context,
+                                      tombstones: tombstones,
+                                      fullSnapshot: fullSnapshot)
         setTop(topRevision)
+        defaults.set(true, forKey: incrementalReadyKey)
         // 不能因为服务器为空就提前 return：后台硬删最后一套房后，本地 revMap 里仍有
         // 该房记录，必须走一次空清单对账，才能把本地孤儿/“双端”徽章清掉。
-        let changed = try applyRemote(remoteHouses, context: context)
         // 元数据落盘后立刻通知列表重建卡片；媒体回补在卡片已经显示之后进行。
         NotificationCenter.default.post(name: HouseListView.houseStoreChanged, object: nil)
         // 记录对账完成后，把本地磁盘缺失的媒体从服务器回补落盘（已存在自动跳过）
@@ -347,7 +362,15 @@ final class HouseSyncEngine: ObservableObject {
         return (total, downloaded, failed, taskID)
     }
 
-    private func applyRemote(_ remoteHouses: [RemoteHouse], context: ModelContext) throws -> Int {
+    /// 单房刷新确认后应用一套服务器权威记录；只影响这一套，不跑全量孤儿对账。
+    @discardableResult
+    func applyRemoteSingle(_ remote: RemoteHouse, context: ModelContext) throws -> Int {
+        try applyRemote([remote], context: context, fullSnapshot: false)
+    }
+
+    private func applyRemote(_ remoteHouses: [RemoteHouse], context: ModelContext,
+                             tombstones: [RemoteTombstone] = [],
+                             fullSnapshot: Bool = true) throws -> Int {
         let allHouses = try context.fetch(FetchDescriptor<House>())
         var byKey: [String: House] = [:]
         for h in allHouses {
@@ -364,6 +387,36 @@ final class HouseSyncEngine: ObservableObject {
         let pendingRenameOlds = Set(HousePendingRenameStore.all().compactMap { entry in
             byKey[entry.key] != nil ? entry.value : nil
         })
+        // 增量删除/改号墓碑：必须在 upsert 新房源之前处理旧号。
+        // 改号墓碑带 movedTo，新房源同一响应里会有新房号并标红未读；旧号本地删掉即无僵尸。
+        var deletedKeys = Set<String>()
+        for t in tombstones {
+            let oldKey = t.roomKey
+            // 本机改号冲突还没处理：本机已有 newKey、服务器仍按 oldKey 删除，
+            // 不能把用户刚改的新房也删掉；保留待处理状态，由冲突弹窗决定。
+            if pendingRenameOlds.contains(oldKey) { continue }
+            if let local = byKey[oldKey] {
+                if pendingKeys.contains(oldKey) {
+                    // 本机还有未上传改动：服务器已删，保留本地并标记“服务器已删除”，
+                    // 交由详情页让用户决定彻底删除/重新上传，不能静默丢改动。
+                    HouseServerMissingStore.mark(oldKey)
+                    continue
+                }
+                context.delete(local)
+                byKey.removeValue(forKey: oldKey)
+                removeServerRevision(forKey: oldKey)
+                HouseBaseSnapshotStore.remove(oldKey)
+                HouseServerMissingStore.remove(oldKey)
+                HouseLocalDeletionStore.remove(oldKey)
+                HouseMediaUploadQueue.removeRoom(oldKey)
+                HouseMediaNameMap.removeRoom(oldKey)
+                MediaStore.deleteHouseDirectory(roomKey: oldKey)
+                deletedKeys.insert(oldKey)
+                changed += 1
+            } else {
+                HouseLocalDeletionStore.remove(oldKey)
+            }
+        }
         for r in remoteHouses {
             // 用户明确选择「仅删本地」：服务器仍有这套房，但本机不再自动带回。
             // 手动刷新时由列表页弹窗询问是否恢复；自动对账只跳过。
@@ -419,6 +472,7 @@ final class HouseSyncEngine: ObservableObject {
         // 服务器已硬删的本地孤儿：曾同步过（revMap 有记录）但全量清单已不含 → 物理删除本地记录；
         // 从未同步过的纯本地房保留，并明确标为“本地”，避免沿用旧的“双端”。
         let remoteKeys = Set(remoteHouses.map { $0.roomKey })
+        if fullSnapshot {
         // 服务器已经不存在这套房（被其他设备双端删除）时，清掉本地“隐藏”墓碑；
         // 否则以后服务器重新收录同房号，会被旧墓碑永久挡住。
         for key in HouseLocalDeletionStore.keys() where !remoteKeys.contains(key) {
@@ -443,6 +497,7 @@ final class HouseSyncEngine: ObservableObject {
                 changed += 1
             }
         }
+        } // fullSnapshot
         try context.save()
         return changed
     }
@@ -848,5 +903,48 @@ enum HouseServerMissingStore {
         guard set.remove(roomKey) != nil else { return }
         UserDefaults.standard.set(Array(set), forKey: key)
         NotificationCenter.default.post(name: didChange, object: nil)
+    }
+}
+
+// MARK: - b41 自动同步（多设备实时）
+
+/// App 在前台时每 60 秒做一次增量对账。服务器已支持 since + 304，正常无变化时
+/// 只回一个 304，不再每次下载全量清单；同步带回的新增/修改房源由 applyRemote
+/// 统一打红框未读（手动刷新与自动同步同一套标记，进入详情后清除）。
+@MainActor
+final class HouseAutoSyncCoordinator: ObservableObject {
+    static let shared = HouseAutoSyncCoordinator()
+    private var timer: Timer?
+    private var running = false
+
+    private init() {}
+
+    func start() {
+        guard timer == nil else { return }
+        let t = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.syncNowIfPossible() }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    func syncNowIfPossible() {
+        guard !running else { return }
+        guard HouseServerMode.ready else { return }
+        guard !HouseSyncEngine.shared.busy else { return }
+        running = true
+        Task { @MainActor in
+            defer { self.running = false }
+            do {
+                _ = try await HouseRepository.shared.pull(reportMediaTask: false, deep: false)
+            } catch {
+                // 自动同步失败不打扰用户；任务中心/下次手动刷新继续兜底。
+            }
+        }
     }
 }

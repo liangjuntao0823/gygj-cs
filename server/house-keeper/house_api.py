@@ -873,7 +873,13 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
                 return True
             q = _q(handler)
             since = int(q["since"]) if q.get("since", "").isdigit() else None
+            until = int(q["until"]) if q.get("until", "").isdigit() else None
             include_deleted = q.get("includeDeleted") in ("1", "true")
+            deleted_only = q.get("deletedOnly") in ("1", "true")
+            try:
+                deleted_offset = max(0, int(q.get("deletedOffset") or 0))
+            except ValueError:
+                deleted_offset = 0
             try:
                 page = max(1, int(q.get("page") or 1))
             except ValueError:
@@ -885,7 +891,9 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
             page_size = max(1, min(500, page_size or 200))
             offset = (page - 1) * page_size
             payload = store.list_houses(since=since, include_deleted=include_deleted,
-                                        offset=offset, limit=page_size)
+                                        offset=offset, limit=page_size, until=until,
+                                        deleted_only=deleted_only,
+                                        deleted_offset=deleted_offset)
             envelope = {"ok": True, **payload}
             # ETag 必须基于稳定内容；serverTime 每次请求都变，不能参与摘要。
             canonical = {k: v for k, v in envelope.items() if k != "serverTime"}

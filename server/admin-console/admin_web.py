@@ -326,6 +326,21 @@ def route_request(handler: Any, method: str, path: str, admin: Any) -> bool:
         _send_json(handler, 200, admin.push.overview())
         return True
 
+    if path == PREFIX + "/api/push/settings" and method == "GET":
+        _send_json(handler, 200, admin.push.settings())
+        return True
+    if path == PREFIX + "/api/push/settings" and method == "POST":
+        body = _read_body(handler)
+        res = admin.push.save_settings(body)
+        _send_json(handler, 200 if res.get("ok") else 400, res)
+        return True
+    if path == PREFIX + "/api/push/send" and method == "POST":
+        body = _read_body(handler)
+        res = admin.push.send_custom(body.get("userToken"), body.get("deviceIds"),
+                                     body.get("title"), body.get("body"))
+        _send_json(handler, 200 if res.get("ok") else 400, res)
+        return True
+
     rest = path[len(PREFIX + "/api/push"):]
     segs = [urllib.parse.unquote(s) for s in rest.strip("/").split("/") if s]
     if len(segs) == 3 and segs[0] == "users" and segs[2] == "prefs" and method == "POST":
@@ -344,6 +359,32 @@ def route_request(handler: Any, method: str, path: str, admin: Any) -> bool:
             and segs[4] == "remove" and method == "POST":
         res = admin.push.remove_device(segs[1], segs[3])
         _send_json(handler, 200 if res.get("ok") else 400, res)
+        return True
+
+    # ---- 数据库备份与还原 ----
+    if path == PREFIX + "/api/backup/list" and method == "GET":
+        _send_json(handler, 200, admin.backup.list())
+        return True
+    if path == PREFIX + "/api/backup/create" and method == "POST":
+        _send_json(handler, 200, admin.backup.create())
+        return True
+    rest = path[len(PREFIX + "/api/backup"):]
+    segs = [urllib.parse.unquote(s) for s in rest.strip("/").split("/") if s]
+    if len(segs) == 2 and segs[0] == "restore" and method == "POST":
+        body = _read_body(handler)
+        res = admin.backup.restore(segs[1], actor=str(body.get("actor") or "涛"))
+        _send_json(handler, 200 if res.get("ok") else 400, res)
+        return True
+    if len(segs) == 2 and segs[0] == "download" and method == "GET":
+        data = admin.backup.read(segs[1])
+        if data:
+            _send_file(handler, 200, data, segs[1], "application/x-sqlite3")
+        else:
+            _send_json(handler, 404, {"ok": False, "error": "backup_not_found"})
+        return True
+    if len(segs) == 2 and segs[0] == "delete" and method == "POST":
+        ok = admin.backup.delete(segs[1])
+        _send_json(handler, 200 if ok else 404, {"ok": ok})
         return True
 
     # ---- 房源板块接入用户 ----

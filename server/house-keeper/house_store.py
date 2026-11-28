@@ -65,6 +65,14 @@ CREATE TABLE IF NOT EXISTS houses (
   updated_at TEXT NOT NULL,
   updated_by TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS house_tombstones (
+  room_key TEXT PRIMARY KEY,
+  deleted_revision INTEGER NOT NULL,
+  deleted_at TEXT NOT NULL,
+  reason TEXT NOT NULL DEFAULT 'delete',
+  moved_to TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_house_tombstones_rev ON house_tombstones(deleted_revision);
 CREATE TABLE IF NOT EXISTS media_refs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   room_key TEXT NOT NULL,
@@ -364,49 +372,101 @@ class HouseStore:
                     "kind": r["kind"], "sortOrder": r["sort_order"]})
         return out
 
+    def _top_revision(self, conn) -> int:
+        """全库最高版本号：房源修订与墓碑删除修订取最大值。
+
+        删除也必须推进全局修订号；否则客户端 since=当前最高时会永远收不到
+        删除事件。改号仍复用新房源的修订号，墓碑与新房源同版本一起下发。
+        """
+        row = conn.execute(
+            "SELECT MAX(m) AS m FROM ("
+            "SELECT COALESCE(MAX(revision),0) AS m FROM houses "
+            "UNION ALL SELECT COALESCE(MAX(deleted_revision),0) AS m FROM house_tombstones"
+            ")").fetchone()
+        return int(row["m"] or 0)
+
     def list_houses(self, since: int | None = None,
                     include_deleted: bool = False,
-                    offset: int = 0, limit: int | None = None) -> dict[str, Any]:
-        """房源清单，支持分页；返回 total/hasMore 供客户端循环拉取。
+                    offset: int = 0, limit: int | None = None,
+                    until: int | None = None, deleted_only: bool = False,
+                    deleted_offset: int = 0) -> dict[str, Any]:
+        """房源清单，支持增量 + 固定快照分页。
 
-        offset/limit 只影响本页 houses；topRevision 始终是全库最高修订号，
-        客户端据此判断是否已追平（后续版本再用 since 做增量）。
+        since: 只返回 revision > since 的房源；同时返回 deleted 里的墓碑。
+        until: 服务器快照版本。首次分页时由客户端带回，后续只翻到该版本，
+              避免翻页过程中有人新增导致 offset 漂移、漏掉中间房源。
+        topRevision: 本次快照最高版本号（不受 since 过滤），客户端追平用。
         """
         offset = max(0, int(offset or 0))
+        deleted_offset = max(0, int(deleted_offset or 0))
         if limit is not None:
             limit = max(1, min(500, int(limit)))
         with self._lock:
-            base = "SELECT * FROM houses"
-            cond = []
-            params: list[Any] = []
+            cond, params = [], []
             if since is not None:
                 cond.append("revision > ?")
-                params.append(since)
+                params.append(int(since))
+            if until is not None:
+                cond.append("revision <= ?")
+                params.append(int(until))
             if not include_deleted:
                 cond.append("is_deleted = 0")
+            base = "SELECT * FROM houses"
             if cond:
                 base += " WHERE " + " AND ".join(cond)
-            total = int(self._conn.execute(
+            total = 0 if deleted_only else int(self._conn.execute(
                 base.replace("SELECT *", "SELECT COUNT(*) AS c", 1),
                 params).fetchone()["c"])
-            sql = base + " ORDER BY tower, room_no"
-            page_params = list(params)
-            if limit is not None:
-                sql += " LIMIT ? OFFSET ?"
-                page_params.extend([limit, offset])
-            rows = self._conn.execute(sql, page_params).fetchall()
+            if deleted_only:
+                rows = []
+            else:
+                sql = base + " ORDER BY tower, room_no"
+                page_params = list(params)
+                if limit is not None:
+                    sql += " LIMIT ? OFFSET ?"
+                    page_params.extend([limit, offset])
+                rows = self._conn.execute(sql, page_params).fetchall()
             media_map = self._media_map(self._conn, [r["room_key"] for r in rows])
             houses = []
             for row in rows:
                 d = self._row_to_dict(row)
                 d["media"] = media_map.get(row["room_key"], [])
                 houses.append(d)
-            top = self._conn.execute(
-                "SELECT COALESCE(MAX(revision),0) AS m FROM houses").fetchone()["m"]
+
+            deleted: list[dict[str, Any]] = []
+            deleted_total = 0
+            if since is not None:
+                dcond, dparams = ["deleted_revision > ?"], [int(since)]
+                if until is not None:
+                    dcond.append("deleted_revision <= ?")
+                    dparams.append(int(until))
+                deleted_total = int(self._conn.execute(
+                    "SELECT COUNT(*) AS c FROM house_tombstones WHERE " + " AND ".join(dcond),
+                    dparams).fetchone()["c"])
+                dsql = ("SELECT * FROM house_tombstones WHERE " + " AND ".join(dcond)
+                        + " ORDER BY deleted_revision, room_key")
+                # 墓碑通常很少；为防极端情况一次拉爆，最多回 500 条，并在下一页继续
+                # （deleted 与 houses 共用 offset 会导致复杂；这里用独立 deletedOffset）。
+                dparams2 = list(dparams) + [500, deleted_offset]
+                dsql += " LIMIT ? OFFSET ?"
+                for r in self._conn.execute(dsql, dparams2).fetchall():
+                    deleted.append({
+                        "roomKey": r["room_key"],
+                        "deletedRevision": int(r["deleted_revision"]),
+                        "deletedAt": r["deleted_at"],
+                        "reason": r["reason"],
+                        "movedTo": r["moved_to"],
+                    })
+
+            # 快照版本：未指定 until 时，取当前全库最高；分页期间客户端固定 until。
+            top = int(until) if until is not None else self._top_revision(self._conn)
             page = (offset // limit) if limit else 0
             has_more = bool(limit is not None and offset + len(houses) < total)
-            return {"serverTime": iso(now_local()), "topRevision": int(top),
+            deleted_has_more = deleted_total > deleted_offset + len(deleted)
+            return {"serverTime": iso(now_local()), "topRevision": top,
                     "total": total, "count": len(houses), "houses": houses,
+                    "deleted": deleted, "deletedTotal": deleted_total,
+                    "deletedHasMore": deleted_has_more,
                     "page": page, "pageSize": limit or total,
                     "offset": offset, "hasMore": has_more}
 
@@ -767,9 +827,7 @@ class HouseStore:
             existing = conn.execute(
                 "SELECT * FROM houses WHERE room_key=?", (room_key,)).fetchone()
             if existing is None:
-                top = conn.execute(
-                    "SELECT COALESCE(MAX(revision),0) AS m FROM houses"
-                ).fetchone()["m"]
+                top = self._top_revision(conn)
                 new_rev = int(top) + 1
                 conn.execute(
                     "INSERT INTO houses (room_key,room_no,tower,landlord,layout,price,"
@@ -819,8 +877,9 @@ class HouseStore:
                 notify_user_token="") -> dict[str, Any]:
         event_id = "ev_" + secrets.token_hex(10)
         # revision 为全局单调递增版本号（增量同步基准），新增取当前最大 +1
-        top = conn.execute("SELECT COALESCE(MAX(revision),0) AS m FROM houses").fetchone()["m"]
+        top = self._top_revision(conn)
         new_rev = int(top) + 1
+        conn.execute("DELETE FROM house_tombstones WHERE room_key=?", (room_key,))
         conn.execute(
             "INSERT INTO houses (room_key,room_no,tower,landlord,layout,price,password,"
             "remark,status,revision,is_deleted,created_at,updated_at,updated_by) "
@@ -860,7 +919,7 @@ class HouseStore:
             # 无实质变化：不产生事件、不推进修订号
             return self.get_house(room_key)  # type: ignore[return-value]
         event_id = "ev_" + secrets.token_hex(10)
-        new_rev = old_rev + 1
+        new_rev = self._top_revision(conn) + 1
         conn.execute(
             "UPDATE houses SET room_no=?,tower=?,landlord=?,layout=?,price=?,"
             "password=?,remark=?,status=?,revision=?,updated_at=?,updated_by=? "
@@ -923,7 +982,7 @@ class HouseStore:
                 return self.get_house(room_key)  # type: ignore[return-value]
             now = now_local()
             event_id = "ev_" + secrets.token_hex(10)
-            new_rev = int(existing["revision"]) + 1
+            new_rev = self._top_revision(conn) + 1
             action = "删除房源" if deleted else "恢复房源"
             deleted_at = iso(now) if deleted else None
             conn.execute(
@@ -962,6 +1021,11 @@ class HouseStore:
                 return {"ok": True, "roomKey": room_key, "hardDelete": True,
                         "alreadyDeleted": True}
             now = now_local()
+            delete_rev = self._top_revision(conn) + 1
+            conn.execute(
+                "INSERT OR REPLACE INTO house_tombstones "
+                "(room_key,deleted_revision,deleted_at,reason,moved_to) "
+                "VALUES (?,?,?,?,?)", (room_key, delete_rev, iso(now), "delete", ""))
             event_id = "ev_" + secrets.token_hex(10)
             action = "删除房源"
             title = f"房源删除 · {room_key}"
@@ -1068,7 +1132,7 @@ class HouseStore:
             event_id = "ev_" + secrets.token_hex(10)
             try:
                 old_rev = int(existing["revision"])
-                new_rev = old_rev + 1
+                new_rev = self._top_revision(conn) + 1
                 # 1) 房号主键换名（同一行，修订号 +1）
                 conn.execute(
                     "UPDATE houses SET room_key=?,room_no=?,tower=?,landlord=?,layout=?,"
@@ -1105,6 +1169,13 @@ class HouseStore:
                         "INSERT INTO media_refs (room_key,object_key,file_name,kind,sort_order) "
                         "VALUES (?,?,?,?,?)",
                         (new_key, new_obj, fn, str(m.get("kind") or "image"), idx))
+                # 3.5) 旧房号墓碑：增量同步必须收到“旧号已删除”，否则客户端
+                # 会一直保留旧房号，形成僵尸。墓碑与新房源同修订号。
+                conn.execute(
+                    "INSERT OR REPLACE INTO house_tombstones "
+                    "(room_key,deleted_revision,deleted_at,reason,moved_to) "
+                    "VALUES (?,?,?,?,?)", (old_key, new_rev, iso(now), "rename", new_key))
+                conn.execute("DELETE FROM house_tombstones WHERE room_key=?", (new_key,))
                 # 4) 字段 diff + 审计 + 账本事件
                 old_values = {
                     "roomNo": existing["room_no"], "tower": int(existing["tower"]),

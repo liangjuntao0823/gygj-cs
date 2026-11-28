@@ -135,6 +135,7 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
       <button data-tab="meter">电表值守</button>
       <button data-tab="push">推送中心</button>
       <button data-tab="house">房源管理</button>
+      <button data-tab="backup">数据备份</button>
       <button data-tab="config">远程配置</button>
       <button data-tab="insight">获客 / 分享</button>
     </div>
@@ -194,6 +195,44 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
           </tr></thead><tbody></tbody></table>
         </div>
       </div>
+      <div class="card">
+        <div class="row" style="justify-content:space-between">
+          <h2 style="margin:0">事件文案与 Bark 分组图标</h2>
+          <button class="ghost" id="push-settings-refresh">刷新</button>
+        </div>
+        <p class="subtitle" style="margin:8px 0 10px">全局生效：所有设备。模板占位符：<code>{title}</code> <code>{body}</code> <code>{module}</code> <code>{event}</code> <code>{time}</code>。分组模式可选按板块、按事件类型，或自定义分组。</p>
+        <div class="row" style="margin-bottom:10px">
+          <label>分组模式 <select id="push-group-mode">
+            <option value="module">按板块（默认）</option>
+            <option value="event">按事件类型</option>
+            <option value="custom">按事件自定义分组</option>
+          </select></label>
+          <label>全局默认图标 <input id="push-icon" placeholder="https://.../icon.png" style="width:260px"></label>
+          <button id="push-settings-save">保存推送定制</button>
+        </div>
+        <div class="table-wrap"><table id="push-templates"><thead><tr>
+          <th>事件</th><th>默认标题</th><th>自定义标题</th><th>自定义正文</th><th>自定义分组（仅 custom 模式）</th>
+        </tr></thead><tbody></tbody></table></div>
+        <div class="row" style="margin-top:10px">
+          <label>分组图标 <input id="push-group-icon-name" placeholder="分组名，如 公寓管家-房源" style="width:220px"></label>
+          <label>图标 URL <input id="push-group-icon-url" placeholder="https://..." style="width:240px"></label>
+          <button class="ghost" id="push-group-icon-add">写入分组图标</button>
+        </div>
+        <div class="muted" id="push-group-icons" style="margin-top:8px"></div>
+      </div>
+      <div class="card">
+        <h2>给指定设备发通知</h2>
+        <p class="subtitle" style="margin:8px 0 10px">只投给选中的设备；不选设备则投给该用户全部启用设备。</p>
+        <div class="row">
+          <label>App 用户 <select id="push-send-user" style="min-width:220px"></select></label>
+          <label>设备 <select id="push-send-device" style="min-width:220px"></select></label>
+          <label>标题 <input id="push-send-title" value="管理员通知" style="width:200px"></label>
+        </div>
+        <div class="row" style="margin-top:8px">
+          <input id="push-send-body" placeholder="通知正文" style="flex:1;min-width:280px">
+          <button id="push-send">发送通知</button>
+        </div>
+      </div>
     </section>
 
     <!-- 房源 -->
@@ -225,6 +264,21 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
         <div class="table-wrap"><table id="house-table"><thead><tr>
           <th>房号</th><th>座</th><th>房东</th><th>户型</th><th>租金</th><th>状态</th>
           <th>备注</th><th>媒体</th><th>版本</th><th>最后维护人</th><th>更新时间</th><th>操作</th>
+        </tr></thead><tbody></tbody></table></div>
+      </div>
+    </section>
+
+    <!-- 数据备份 -->
+    <section class="panel" id="panel-backup">
+      <div class="row" id="backup-summary"></div>
+      <div class="card">
+        <div class="row" style="justify-content:space-between">
+          <h2 style="margin:0">服务器数据库备份</h2>
+          <div class="row"><button class="ghost" id="backup-refresh">刷新</button><button id="backup-create">立即备份</button></div>
+        </div>
+        <p class="subtitle" style="margin:8px 0 10px">备份含房源、账本、媒体引用、审计与 outbox；还原前自动把当前库再备份一份 <code>manual-before-restore</code>。管理员：涛。</p>
+        <div class="table-wrap"><table id="backup-table"><thead><tr>
+          <th>文件</th><th>时间</th><th>大小</th><th>内容统计</th><th>操作</th>
         </tr></thead><tbody></tbody></table></div>
       </div>
     </section>
@@ -269,7 +323,7 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
 
 <script>
 const $=id=>document.getElementById(id);
-let STATE={meta:null, meterTenants:[], houses:[], push:null, houseUsers:[]};
+let STATE={meta:null, meterTenants:[], houses:[], push:null, houseUsers:[], backup:null, pushSettings:null};
 let codeTimer=null;
 function fmtRemain(sec){
   sec=Math.max(0,Math.floor(sec));
@@ -336,6 +390,7 @@ document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{
   document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('on'));
   document.querySelectorAll('.panel').forEach(x=>x.classList.remove('on'));
   b.classList.add('on');$('panel-'+b.dataset.tab).classList.add('on');
+  if(b.dataset.tab==='backup')loadBackup();
   if(b.dataset.tab==='config')loadConfig();
   if(b.dataset.tab==='insight')loadInsight();
 });
@@ -344,6 +399,7 @@ document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{
 function openModal(html, onOk){$('modal-box').innerHTML=html;$('modal').classList.add('on');
   if(onOk){const ok=$('modal-box').querySelector('#m-ok');if(ok)ok.onclick=onOk}}
 function closeModal(){$('modal').classList.remove('on')}
+function toast(m){alert(m)}
 function notifyPicker(defaultScope='all'){
   return `<div class="notify-opt">
     <label><input type="radio" name="nscope" value="all" ${defaultScope==='all'?'checked':''}> 推给所有用户</label>
@@ -483,6 +539,11 @@ async function loadPush(){
   $('push-users').querySelector('tbody').innerHTML=rows||'<tr><td colspan="6" class="muted">暂无接入用户</td></tr>';
 }
 $('push-refresh').onclick=loadPush;
+$('push-settings-refresh').onclick=loadPushSettings;
+$('push-settings-save').onclick=savePushSettings;
+$('push-group-icon-add').onclick=addGroupIcon;
+$('push-send').onclick=sendAdminNotice;
+$('push-send-user').onchange=fillSendDevices;
 
 function pushUserSettings(ui){
   const u=STATE.push.users[ui];
@@ -706,6 +767,97 @@ $('insight-refresh').onclick=loadInsight;
 $('insight-days').onchange=loadInsight;
 
 boot();
+
+// ---------- b41 推送定制 ----------
+async function loadPushSettings(){
+  const d=await api('/admin/api/push/settings');
+  STATE.pushSettings=d;
+  $('push-group-mode').value=d.settings.groupMode||'module';
+  $('push-icon').value=d.settings.icon||'';
+  const tpls=d.settings.templates||{};
+  $('push-templates').querySelector('tbody').innerHTML=(d.events||[]).map(e=>{
+    const t=tpls[e.key]||{};
+    return `<tr data-key="${esc(e.key)}"><td><code>${esc(e.key)}</code><div class="muted">${esc(e.title||'')}</div></td>
+      <td class="muted">${esc(e.title||'')}</td>
+      <td><input class="tpl-title" placeholder="{title}" value="${esc(t.title||'')}" style="width:150px"></td>
+      <td><input class="tpl-body" placeholder="{body}" value="${esc(t.body||'')}" style="width:220px"></td>
+      <td><input class="tpl-group" placeholder="留空=默认分组" value="${esc(t.group||'')}" style="width:150px"></td></tr>`;
+  }).join('')||'<tr><td colspan="5" class="muted">暂无历史事件，先让 App 产生一条推送再来配置</td></tr>';
+  const icons=d.settings.groupIcons||{};
+  $('push-group-icons').innerHTML=Object.keys(icons).length?Object.entries(icons).map(([k,v])=>`<code>${esc(k)}</code> → ${esc(v)}`).join('<br>'):'暂无分组图标';
+  fillSendUsers();
+}
+function fillSendUsers(){
+  const users=(STATE.push&&STATE.push.users)||[];
+  $('push-send-user').innerHTML=users.map(u=>`<option value="${esc(u.userToken)}">${esc(u.name||u.userToken.slice(0,12))}</option>`).join('');
+  fillSendDevices();
+}
+function fillSendDevices(){
+  const users=(STATE.push&&STATE.push.users)||[];
+  const u=users.find(x=>x.userToken===$('push-send-user').value);
+  $('push-send-device').innerHTML='<option value="">全部设备</option>'+(u? u.devices.map(d=>`<option value="${esc(d.deviceId)}">${esc(d.name||d.deviceId)}</option>`).join(''):'');
+}
+async function savePushSettings(){
+  const templates={};
+  document.querySelectorAll('#push-templates tbody tr[data-key]').forEach(tr=>{
+    const key=tr.dataset.key;const t={title:tr.querySelector('.tpl-title').value.trim(),body:tr.querySelector('.tpl-body').value.trim(),group:tr.querySelector('.tpl-group').value.trim()};
+    if(t.title||t.body||t.group)templates[key]=t;
+  });
+  const d=await api('/admin/api/push/settings',{method:'POST',body:JSON.stringify({templates,groupMode:$('push-group-mode').value,icon:$('push-icon').value.trim(),groupIcons:(STATE.pushSettings&&STATE.pushSettings.settings.groupIcons)||{}})});
+  if(d.ok){toast('推送定制已保存');loadPushSettings()}else toast(d.error||'保存失败');
+}
+async function addGroupIcon(){
+  const name=$('push-group-icon-name').value.trim(),url=$('push-group-icon-url').value.trim();
+  if(!name||!url){toast('分组名和图标 URL 都要填');return}
+  const icons={...(STATE.pushSettings?.settings?.groupIcons||{}),[name]:url};
+  const d=await api('/admin/api/push/settings',{method:'POST',body:JSON.stringify({groupIcons:icons,groupMode:$('push-group-mode').value,icon:$('push-icon').value.trim(),templates:(STATE.pushSettings?.settings?.templates||{})})});
+  if(d.ok){toast('分组图标已写入');loadPushSettings()}else toast(d.error||'写入失败');
+}
+async function sendAdminNotice(){
+  const token=$('push-send-user').value,dev=$('push-send-device').value;
+  const d=await api('/admin/api/push/send',{method:'POST',body:JSON.stringify({userToken:token,deviceIds:dev?[dev]:[],title:$('push-send-title').value,body:$('push-send-body').value})});
+  if(d.ok){toast(`已发送 ${d.sent||0}/${d.total||0} 台设备`)}else toast(d.error||d.reason||'发送失败');
+}
+
+// ---------- b41 数据备份 ----------
+async function loadBackup(){
+  const d=await api('/admin/api/backup/list');STATE.backup=d;
+  const live=d.liveStats||{};
+  $('backup-summary').innerHTML=`<div class="stat"><div class="n">${(d.items||[]).length}</div><div class="l">备份文件</div></div>
+    <div class="stat"><div class="n">${fmtSize(d.liveSize)}</div><div class="l">当前主库</div></div>
+    <div class="stat"><div class="n">${live.totalRows||0}</div><div class="l">主库总行数</div></div>
+    <div class="stat"><div class="n">${(live.tables&&live.tables.houses)||0}</div><div class="l">主库房源数</div></div>`;
+  const rows=(d.items||[]).map(it=>{
+    const st=it.stats||{},tb=st.tables||{};
+    const content=`房源 ${tb.houses||0} · 账本 ${tb.ledger_events||0} · 媒体引用 ${tb.media_refs||0} · 审计 ${tb.house_audit_log||0} · 总行 ${st.totalRows||0}`;
+    return `<tr><td><code>${esc(it.name)}</code></td><td>${esc(it.date)}</td><td>${fmtSize(it.size)}</td><td>${content}</td>
+      <td><a class="ghost" href="/admin/api/backup/download/${encodeURIComponent(it.name)}">下载</a>
+      <button class="ghost" onclick="backupRestore('${esc(it.name)}')">还原</button>
+      <button class="danger" onclick="backupDelete('${esc(it.name)}')">删除</button></td></tr>`;
+  }).join('')||'<tr><td colspan="5" class="muted">还没有备份，点“立即备份”生成一份</td></tr>';
+  $('backup-table').querySelector('tbody').innerHTML=rows;
+  $('backup-create').onclick=backupCreate;$('backup-refresh').onclick=loadBackup;
+}
+async function backupCreate(){
+  const d=await api('/admin/api/backup/create',{method:'POST'});
+  if(d.ok){toast('已生成备份：'+d.item.name);loadBackup()}else toast(d.error||'备份失败');
+}
+function backupRestore(name){
+  openModal(`<h2>还原数据库</h2><p>将用 <code>${esc(name)}</code> 覆盖当前主库。还原前会自动把当前库备份为 <code>manual-before-restore</code>。确定继续？</p>
+    <div class="field"><label>输入“涛”确认管理员身份</label><input id="m-actor" value=""></div>
+    <div class="row" style="margin-top:12px"><button class="danger" id="m-ok">确认还原</button><button class="ghost" onclick="closeModal()">取消</button></div>`,async()=>{
+    const actor=($('m-actor')?.value||'').trim();
+    if(actor!=='涛'){toast('请输入管理员名“涛”');return}
+    const d=await api('/admin/api/backup/restore/'+encodeURIComponent(name),{method:'POST',body:JSON.stringify({actor})});
+    if(d.ok){toast('已还原，安全备份：'+(d.safety||''));closeModal();loadBackup()}else toast(d.error||'还原失败');
+  });
+}
+async function backupDelete(name){
+  if(!confirm('删除备份 '+name+'？'))return;
+  const d=await api('/admin/api/backup/delete/'+encodeURIComponent(name),{method:'POST'});
+  if(d.ok){toast('已删除');loadBackup()}else toast('删除失败');
+}
+function fmtSize(n){n=Number(n||0);if(n>1024*1024*1024)return (n/1024/1024/1024).toFixed(2)+' GB';if(n>1024*1024)return (n/1024/1024).toFixed(1)+' MB';if(n>1024)return (n/1024).toFixed(0)+' KB';return n+' B'}
 </script>
 </body>
 </html>

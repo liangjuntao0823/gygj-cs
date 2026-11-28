@@ -698,6 +698,135 @@ struct TerminationFormView: View {
 }
 
 // MARK: - 房源详情（收租/水电）
+/// b41：续租表单。原卡片不新建一套房，直接在 current Property 上把上一段租期
+/// 折进 renewalRecords，再把 leaseStart/End/rent 更新为续租后的当前租期，
+/// 并按新月租补齐缺少的收租月份（已收的旧月份原样保留）。
+struct LeaseRenewalSheet: View {
+    let property: Property
+    @Environment(\.modelContext) private var modelContext
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var startDate: Date
+    @State private var endDate: Date
+    @State private var rentText: String
+    @State private var depositText: String
+    @State private var dueDay: Int
+    @State private var note: String = ""
+
+    private let df: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "yyyy.M.d"; return f
+    }()
+
+    init(property: Property) {
+        self.property = property
+        let f = DateFormatter(); f.dateFormat = "yyyy.M.d"
+        let end = f.date(from: property.leaseEnd) ?? Date()
+        let start = Calendar.current.date(byAdding: .day, value: 1, to: end) ?? Date()
+        _startDate = State(initialValue: start)
+        _endDate = State(initialValue: Calendar.current.date(byAdding: .year, value: 1, to: start) ?? start)
+        _rentText = State(initialValue: String(Int(property.rent)))
+        _depositText = State(initialValue: String(Int(property.deposit)))
+        _dueDay = State(initialValue: property.rentDueDay)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("续租后的当前租期") {
+                    WheelDateField(label: "起租日", date: $startDate)
+                    WheelDateField(label: "到期日", date: $endDate)
+                    TextRow(label: "月租", text: $rentText)
+                    TextRow(label: "押金", text: $depositText)
+                    Stepper("交租日：每月 \(dueDay) 日", value: $dueDay, in: 1...31)
+                    TextField("续租备注（可不填）", text: $note, axis: .vertical)
+                }
+                Section {
+                    Text("保存后：上一段租期会自动折叠到详情页顶部「历史租期」，当前卡片显示续租后的租期与租金；旧月份收租记录不删不改，新租期缺少的月份自动补齐。")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                }
+            }
+            .navigationTitle("续租")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存续租") { save() }
+                        .disabled(df.string(from: endDate) <= df.string(from: startDate))
+                }
+            }
+        }
+    }
+
+    private func leaseMonths(from start: Date, to end: Date) -> Int {
+        let cal = Calendar.current
+        let s = cal.date(from: cal.dateComponents([.year, .month], from: start)) ?? start
+        let e = cal.date(from: cal.dateComponents([.year, .month], from: end)) ?? end
+        return max(1, cal.dateComponents([.month], from: s, to: e).month ?? 0)
+    }
+
+    private func durationText(_ months: Int) -> String {
+        if months >= 12 {
+            let y = Double(months) / 12.0
+            return y.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(y))年" : String(format: "%.1f年", y)
+        }
+        return "\(months)个月"
+    }
+
+    private func save() {
+        let cal = Calendar.current
+        // 首次续租把原始租期折进历史；之后每次续租把上一次当前租期折进历史。
+        var history = property.renewalRecords
+        let last = history.last
+        let alreadyFolded = last?.leaseStart == property.leaseStart && last?.leaseEnd == property.leaseEnd
+        if !alreadyFolded, !property.leaseStart.isEmpty {
+            history.append(LeaseRenewalRecord(
+                leaseStart: property.leaseStart, leaseEnd: property.leaseEnd,
+                rent: property.rent, deposit: property.deposit,
+                leaseDuration: property.leaseDuration, rentDueDay: property.rentDueDay,
+                note: history.isEmpty ? "原始租期" : (last?.note.isEmpty == false ? "上次续租" : "续租")
+            ))
+        }
+        property.renewalRecords = history
+
+        let months = leaseMonths(from: startDate, to: endDate)
+        property.leaseStart = df.string(from: startDate)
+        property.leaseEnd = df.string(from: endDate)
+        property.leaseDuration = durationText(months)
+        property.rent = Double(rentText) ?? property.rent
+        property.deposit = Double(depositText) ?? property.deposit
+        property.rentDueDay = dueDay
+        if !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            property.notes = property.notes.isEmpty ? note : (property.notes + "；续租：" + note)
+        }
+        property.isTerminated = false
+        property.terminationDate = nil
+        property.terminationReason = ""
+
+        // 只补新租期里缺少的月份；旧月份（含已收）一条不动。
+        let startYM = cal.dateComponents([.year, .month], from: startDate)
+        let existing = Set(property.monthlyRentRecords.map { "\($0.year)-\($0.month)" })
+        var y = startYM.year ?? cal.component(.year, from: startDate)
+        var m = startYM.month ?? cal.component(.month, from: startDate)
+        let amount = (Double(rentText) ?? property.rent) + property.prepayment
+        for _ in 0..<months {
+            let key = "\(y)-\(m)"
+            if !existing.contains(key) {
+                let rec = RentMonthRecord(year: y, month: m, amount: amount, isPaid: false)
+                modelContext.insert(rec)
+                rec.property = property
+                property.monthlyRentRecords.append(rec)
+            }
+            m += 1
+            if m > 12 { m = 1; y += 1 }
+        }
+        try? modelContext.save()
+        BackupLogStore.log(category: "收租", action: "续租", result: "成功",
+                           detail: "房号 \(property.roomNumber)；新租期 \(property.leaseStart) 至 \(property.leaseEnd)，月租 \(Int(property.rent))")
+        dismiss()
+    }
+}
+
 struct PropertyDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
@@ -729,6 +858,8 @@ struct PropertyDetailView: View {
     // 所以行只认这份值快照，真正写库时再按 id 去当前记录里查，查不到就跳过。
     @State private var rentRows: [RentMonthRowData] = []
     @State private var pendingUncheckRow: RentMonthRowData?
+    @State private var showRenewalSheet = false
+    @State private var showOldLeases = false
 
     private func rebuildRentCache() {
         let sorted = property.monthlyRentRecords.sorted {
@@ -829,6 +960,37 @@ struct PropertyDetailView: View {
                         LabeledContent("联系电话", value: property.terminationPhone.isEmpty ? "未填写" : property.terminationPhone)
                     }
                 }
+                if !property.renewalRecords.isEmpty {
+                    Section {
+                        DisclosureGroup(isExpanded: $showOldLeases) {
+                            ForEach(property.renewalRecords) { old in
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("\(old.leaseStart) 至 \(old.leaseEnd)")
+                                        .font(.system(size: 13, weight: .semibold))
+                                    Text("月租 ¥\(Int(old.rent)) · 押金 ¥\(Int(old.deposit)) · 交租日 \(old.rentDueDay)号\(old.note.isEmpty ? "" : " · \(old.note)")")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(.themeText3)
+                                }
+                            }
+                        } label: {
+                            Label("历史租期（续租前，共 \(property.renewalRecords.count) 段）", systemImage: "clock.arrow.circlepath")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                    } footer: {
+                        Text("默认折叠；展开可查看续租前的每一段租期，当前生效租期仍显示在下方「房源信息」。")
+                    }
+                } else {
+                    Section {
+                        HStack {
+                            Label("续租", systemImage: "arrow.triangle.2.circlepath")
+                            Spacer()
+                            Button("追加续租") { showRenewalSheet = true }
+                                .font(.system(size: 13, weight: .semibold))
+                        }
+                    } footer: {
+                        Text("续租在原卡片上追加：上一段租期自动折叠到顶部，旧收租记录不动，新租期缺少的月份自动补齐。")
+                    }
+                }
                 Section("房源信息") {
                     LabeledContent("房号", value: property.roomNumber)
                     LabeledContent("房东", value: property.landlord)
@@ -908,7 +1070,12 @@ struct PropertyDetailView: View {
                 ToolbarItem(placement: .navigationBarLeading) {
                     HStack { Menu { Button("分享完整表单"){generateShareImage()}; Button("分享收租账单"){showBillMonths=true} } label:{Image(systemName:"ellipsis.circle").foregroundColor(.themeAccent)}; Button { showUtilitySheet=true } label:{Image(systemName:"bolt.fill").foregroundColor(.themeAmber)} }
                 }
-                ToolbarItem(placement: .confirmationAction) { Button("编辑") { if property.isTerminated { showTerminationForm = true } else { showEditProperty = true } }.foregroundColor(.themeAccent) }
+                ToolbarItem(placement: .confirmationAction) {
+                    HStack(spacing: 14) {
+                        Button("续租") { showRenewalSheet = true }.foregroundColor(.themeAccent)
+                        Button("编辑") { if property.isTerminated { showTerminationForm = true } else { showEditProperty = true } }.foregroundColor(.themeAccent)
+                    }
+                }
             }
                         .sheet(isPresented: $showShareSheet) { if let image = shareImage { StableShareView(image: image, onComplete: { showShareSheet = false }) } }
             .sheet(isPresented:$showUtilitySheet){UtilityView(presetProperty:property, onWriteSuccess:{ dataRefreshID = UUID() })}
@@ -917,6 +1084,7 @@ struct PropertyDetailView: View {
             .sheet(item:$extraFormToken){_ in BillExtraForm(items:$extraItems,name:$extraName,amount:$extraAmount){extraFormToken=nil;DispatchQueue.main.asyncAfter(deadline:.now()+0.2){if let r=pendingBill{makeBill(r)}}}}
             .sheet(isPresented:$showEditProperty){AddPropertyView(property:property)}
             .sheet(isPresented:$showRentPlanEditor){RentPlanEditorView(property:property)}
+            .sheet(isPresented:$showRenewalSheet){LeaseRenewalSheet(property:property)}
             .sheet(isPresented:$showUtilityPlanEditor){UtilityPlanEditorView(property:property)}
             .sheet(isPresented: $showTerminationForm) {
                 TerminationFormView(property: property) {

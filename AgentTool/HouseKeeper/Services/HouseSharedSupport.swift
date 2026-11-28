@@ -353,6 +353,12 @@ enum CloudUser {
         return t.isEmpty ? "未设置" : t
     }
 
+    /// b41：本机房源按账号分库。文件名只用账号名的 SHA256 前 16 位，
+    /// 避免中文/斜杠/空格进入路径；切账号只切换库文件，旧库原样保留、不清空。
+    static var storeFileComponent: String {
+        let data = Data(safeName.utf8)
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined().prefix(16).description
+    }
 }
 
 // MARK: - 服务器操作记录

@@ -51,6 +51,14 @@ struct MediaDownloadResult {
     let failedFiles: [String]
 }
 
+struct RemoteTombstone: Codable, Hashable {
+    let roomKey: String
+    let deletedRevision: Int
+    let deletedAt: String?
+    let reason: String?
+    let movedTo: String?
+}
+
 struct RemoteHouseList: Codable {
     let ok: Bool
     let serverTime: String?
@@ -61,6 +69,32 @@ struct RemoteHouseList: Codable {
     let page: Int?
     let pageSize: Int?
     let hasMore: Bool?
+    /// 增量拉取时服务器返回的删除/改号墓碑；全量拉取为空。
+    let deleted: [RemoteTombstone]?
+    let deletedTotal: Int?
+    let deletedHasMore: Bool?
+    /// 304 命中：服务器内容与 If-None-Match 完全一致，本次无需应用。
+    let notModified: Bool?
+
+    init(ok: Bool, serverTime: String?, topRevision: Int, count: Int,
+         houses: [RemoteHouse], total: Int?, page: Int?, pageSize: Int?,
+         hasMore: Bool?, deleted: [RemoteTombstone]? = nil,
+         deletedTotal: Int? = nil, deletedHasMore: Bool? = nil,
+         notModified: Bool? = nil) {
+        self.ok = ok
+        self.serverTime = serverTime
+        self.topRevision = topRevision
+        self.count = count
+        self.houses = houses
+        self.total = total
+        self.page = page
+        self.pageSize = pageSize
+        self.hasMore = hasMore
+        self.deleted = deleted
+        self.deletedTotal = deletedTotal
+        self.deletedHasMore = deletedHasMore
+        self.notModified = notModified
+    }
 }
 
 struct RemoteLedgerList: Codable {
@@ -252,6 +286,9 @@ final class HouseRemoteClient {
         return s
     }
 
+    /// 最近一次房源清单响应的 ETag（仅内存，按账号会话有效）；第一页回传做 304 协商。
+    private(set) var lastListETag: String?
+
     private var endpoint: String { NotifyHub.shared.endpoint }
     private var token: String? { MeterCloudSync.shared.token }
     private var operatorName: String { CloudUser.signedUsername }
@@ -261,7 +298,8 @@ final class HouseRemoteClient {
     // MARK: 基础请求
 
     private func makeRequest(_ path: String, method: String,
-                             body: [String: Any]? = nil) async throws -> (Data, HTTPURLResponse) {
+                             body: [String: Any]? = nil,
+                             ifNoneMatch: String? = nil) async throws -> (Data, HTTPURLResponse) {
         guard let base = URL(string: endpoint),
               let url = URL(string: path, relativeTo: base) else {
             throw HouseAPIError(message: "服务器地址无效，请在「云端配置」检查服务器地址")
@@ -276,6 +314,7 @@ final class HouseRemoteClient {
         if let body {
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
+        if let ifNoneMatch { req.setValue(ifNoneMatch, forHTTPHeaderField: "If-None-Match") }
         let (data, resp) = try await URLSession.shared.data(for: req)
         guard let http = resp as? HTTPURLResponse else {
             throw HouseAPIError(message: "服务器无响应")
@@ -296,37 +335,86 @@ final class HouseRemoteClient {
 
     // MARK: 读
 
-    /// 房源清单：服务端分页，客户端循环拉到 hasMore=false；顶层仍是合并后的完整清单。
-    /// 单页上限 500，默认 200，避免一次把媒体引用 JSON 拉成超大响应。
-    func listHouses(since: Int? = nil) async throws -> RemoteHouseList {
+    /// 房源清单：默认增量拉取（since=上次追平版本），服务端同时回删除墓碑。
+    /// 单页上限 500，默认 200；第一页带 If-None-Match，内容没变直接 304，
+    /// 不下载重复 JSON（省流量），也不会因为 304 跳过任何版本——304 只会在
+    /// 返回内容（含 topRevision）与客户端已缓存内容完全一致时发生。
+    func listHouses(since: Int? = nil, ifNoneMatch: String? = nil) async throws -> RemoteHouseList {
         var all: [RemoteHouse] = []
+        var allDeleted: [RemoteTombstone] = []
         var top = 0
         var total = 0
         var page = 1
         var firstServerTime: String?
+        var fixedUntil: Int?
+        var deletedTotal = 0
         while true {
             var comps = URLComponents()
             comps.queryItems = [URLQueryItem(name: "page", value: String(page)),
                                 URLQueryItem(name: "pageSize", value: "200")]
             if let since { comps.queryItems?.append(URLQueryItem(name: "since", value: String(since))) }
+            if let fixedUntil { comps.queryItems?.append(URLQueryItem(name: "until", value: String(fixedUntil))) }
             let query = comps.percentEncodedQuery.map { "?" + $0 } ?? ""
             let path = "/api/house/houses" + query
-            let (data, http) = try await makeRequest(path, method: "GET")
+            let etag = page == 1 ? ifNoneMatch : nil
+            let (data, http) = try await makeRequest(path, method: "GET", ifNoneMatch: etag)
+            if page == 1, let newTag = http.value(forHTTPHeaderField: "ETag"), !newTag.isEmpty {
+                lastListETag = newTag
+            }
+            if http.statusCode == 304 && page == 1 {
+                return RemoteHouseList(ok: true, serverTime: nil,
+                                       topRevision: since ?? 0, count: 0, houses: [],
+                                       total: nil, page: 1, pageSize: 0, hasMore: false,
+                                       deleted: [], deletedTotal: 0, deletedHasMore: false,
+                                       notModified: true)
+            }
             guard http.statusCode == 200 else {
                 throw HouseAPIError(message: "读取房源失败（服务器 \(http.statusCode)）")
             }
             let part = try decode(RemoteHouseList.self, data: data)
             if firstServerTime == nil { firstServerTime = part.serverTime }
+            if fixedUntil == nil { fixedUntil = part.topRevision }
             top = max(top, part.topRevision)
             total = part.total ?? part.count
             all.append(contentsOf: part.houses)
+            allDeleted.append(contentsOf: part.deleted ?? [])
+            deletedTotal = part.deletedTotal ?? allDeleted.count
+            if let dh = part.deletedHasMore, dh, !(part.deleted ?? []).isEmpty {
+                // 墓碑独立分页：避免和房源共用 offset 时重复。正常业务墓碑很少。
+                var dp = 1
+                while dp < 20 {
+                    dp += 1
+                    var dc = URLComponents()
+                    dc.queryItems = [URLQueryItem(name: "page", value: "1"),
+                                     URLQueryItem(name: "pageSize", value: "200"),
+                                     URLQueryItem(name: "deletedOnly", value: "1"),
+                                     URLQueryItem(name: "deletedOffset", value: String((dp - 1) * 200))]
+                    if let since { dc.queryItems?.append(URLQueryItem(name: "since", value: String(since))) }
+                    if let fixedUntil { dc.queryItems?.append(URLQueryItem(name: "until", value: String(fixedUntil))) }
+                    let dpath = "/api/house/houses" + (dc.percentEncodedQuery.map { "?" + $0 } ?? "")
+                    let (ddata, dhttp) = try await makeRequest(dpath, method: "GET")
+                    guard dhttp.statusCode == 200 else { break }
+                    let dpart = try decode(RemoteHouseList.self, data: ddata)
+                    allDeleted.append(contentsOf: dpart.deleted ?? [])
+                    if dpart.deletedHasMore != true { break }
+                }
+            }
             guard part.hasMore == true, !part.houses.isEmpty, page < 20 else { break }
             page += 1
         }
+        // 同一墓碑可能因分页重复，按 roomKey 去重；保留最高修订号。
+        var tombByKey: [String: RemoteTombstone] = [:]
+        for t in allDeleted {
+            if let old = tombByKey[t.roomKey], old.deletedRevision >= t.deletedRevision { continue }
+            tombByKey[t.roomKey] = t
+        }
+        let tombstones = Array(tombByKey.values).sorted { $0.deletedRevision < $1.deletedRevision }
         return RemoteHouseList(ok: true, serverTime: firstServerTime,
                                topRevision: top, count: all.count, houses: all,
                                total: total, page: 1, pageSize: all.count,
-                               hasMore: false)
+                               hasMore: false, deleted: tombstones,
+                               deletedTotal: deletedTotal,
+                               deletedHasMore: false, notModified: false)
     }
 
     func getHouse(_ roomKey: String) async throws -> RemoteHouse? {

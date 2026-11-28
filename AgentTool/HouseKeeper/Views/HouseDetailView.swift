@@ -58,6 +58,10 @@ struct HouseDetailView: View {
 
     /// 单房刷新/更新结果轻提示（通用 toast）
     @State private var cloudToast: String?
+    // b41：单房刷新先列出新旧值，用户确认后才覆盖本机
+    @State private var singleDiffText: String = ""
+    @State private var singlePendingRemote: RemoteHouse?
+    @State private var showSingleDiff = false
 
     // v1.19：把滚动主体拆为独立子视图，避免 Swift 编译器对整个 body 一次类型检查超时
     private var detailScroll: some View {
@@ -305,6 +309,24 @@ struct HouseDetailView: View {
                 }
             }
             Button("结束", role: .cancel) { videoShareQueue = []; videoShareIndex = 0 }
+        }
+        // b41：单房刷新差异确认
+        .alert("检测到服务器更新", isPresented: $showSingleDiff) {
+            Button("用服务器更新本机") {
+                guard let remote = singlePendingRemote else { return }
+                do {
+                    _ = try HouseRepository.shared.applySingleRemote(remote)
+                    NotificationCenter.default.post(name: HouseListView.houseStoreChanged, object: nil)
+                    mediaRefreshTick += 1
+                    showCloudToast("已按服务器更新本机")
+                } catch {
+                    showCloudToast("更新失败：\(error.localizedDescription)")
+                }
+                singlePendingRemote = nil
+            }
+            Button("取消", role: .cancel) { singlePendingRemote = nil }
+        } message: {
+            Text(singleDiffText)
         }
         // v2.53：有变化（含仅媒体变化）→ 详细「本地 vs 云端」差异，确认同步 / 取消
         // v2.57（P1-6）：本机有改动还没传上（SyncFail）时一并警告——此时按云端覆盖会把
@@ -815,9 +837,54 @@ struct HouseDetailView: View {
     /// 右上角单房刷新：旧桶 info.json 拉取检测已下线；服务器下行由同步引擎承接
     @MainActor
     private func refreshSingleHouse() async {
-        if HouseServerMode.ready {
-            showCloudToast("服务器模式：以服务器房源为准")
+        guard HouseServerMode.ready else {
+            showCloudToast("未接入服务器，无法刷新")
+            return
         }
+        let roomKey = house.mediaRoomKey
+        do {
+            guard let remote = try await HouseRepository.shared.fetchRemoteSingle(roomKey: roomKey) else {
+                showCloudToast("服务器已删除这套房，本机可点右上角删除")
+                return
+            }
+            let lines = singleHouseDiff(local: house, remote: remote)
+            if lines.isEmpty {
+                showCloudToast("已是最新，服务器没有变化")
+                return
+            }
+            var text = lines.joined(separator: "\n")
+            if HouseRepository.shared.hasPending() {
+                text += "\n\n注意：本机有未上传改动，点「用服务器更新本机」会覆盖这些改动。"
+            }
+            singlePendingRemote = remote
+            singleDiffText = text
+            showSingleDiff = true
+        } catch {
+            showCloudToast("单房刷新失败：\(error.localizedDescription)")
+        }
+    }
+
+    /// 逐字段 + 媒体数量对比；只列真正有变化的项，格式「字段：本机旧值 → 服务器新值」。
+    private func singleHouseDiff(local: House, remote: RemoteHouse) -> [String] {
+        var lines: [String] = []
+        func add(_ label: String, _ old: String, _ new: String) {
+            if old != new { lines.append("\(label)：\(old.isEmpty ? "（空）" : old) → \(new.isEmpty ? "（空）" : new)") }
+        }
+        add("房号", local.displayRoomNo, "\(remote.tower)-\(remote.roomNo)")
+        add("房东", local.landlord, remote.landlord)
+        add("户型", local.layout, remote.layout)
+        add("租金", "\(local.price)", "\(remote.price)")
+        add("密码", local.password, remote.password)
+        add("备注", local.remark, remote.remark)
+        let localStatus = HouseStatus(rawValue: local.statusRaw)?.label ?? local.statusRaw
+        let remoteStatus = HouseStatus(rawValue: remote.status)?.label ?? remote.status
+        add("租态", localStatus, remoteStatus)
+        let localMedia = local.mediaItems.count
+        let remoteMedia = (remote.media ?? []).count
+        if localMedia != remoteMedia {
+            lines.append("实拍媒体：本机 \(localMedia) 个 → 服务器 \(remoteMedia) 个")
+        }
+        return lines
     }
 
     @MainActor

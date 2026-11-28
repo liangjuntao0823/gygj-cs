@@ -741,6 +741,24 @@ private struct NotifyHubResponse: Codable {
     let total: Int?
 }
 
+struct WeChatChannelConfig: Codable, Equatable {
+    var enabled: Bool = false
+    var sendKey: String = ""
+    var token: String = ""
+    var appToken: String = ""
+    var uids: String = ""
+    var topicIds: String = ""
+    var id: String = ""
+}
+
+struct WeChatPushSettings: Codable, Equatable {
+    var enabled: Bool = false
+    var serverChan = WeChatChannelConfig()
+    var pushPlus = WeChatChannelConfig()
+    var wxPusher = WeChatChannelConfig()
+    var miao = WeChatChannelConfig()
+}
+
 @MainActor
 final class NotifyHub: ObservableObject {
     static let shared = NotifyHub()
@@ -755,6 +773,8 @@ final class NotifyHub: ObservableObject {
     @Published var lastSyncAt: Date?
     /// 首次绑定通道账号后“自动补一次电表同步”的结果：nil=未触发（无电表令牌/仅添加设备），true/false=补同步成败
     @Published var lastBindMeterSync: Bool?
+    @Published var wechatSettings = WeChatPushSettings()
+    @Published var wechatLastError = ""
 
     private let defaults = UserDefaults.standard
     private init() {
@@ -854,6 +874,128 @@ final class NotifyHub: ObservableObject {
         if let e = obj.events { events = e }
         defaults.set(Date(), forKey: NotifyHubConfig.lastSyncKey)
         lastSyncAt = Date()
+    }
+
+    // MARK: 微信公众号推送（b41）
+    private func requestRaw(_ sub: String, method: String, body: [String: Any]? = nil,
+                            auth: Bool = true) async throws -> [String: Any] {
+        guard let url = buildURL(sub) else {
+            throw NSError(domain: "NotifyHub", code: -1,
+                          userInfo: [NSLocalizedDescriptionKey: "服务器地址无效"])
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.timeoutInterval = 15
+        req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        if auth, let t = token, !t.isEmpty {
+            req.setValue("Bearer \(t)", forHTTPHeaderField: "Authorization")
+        }
+        if let body { req.httpBody = try JSONSerialization.data(withJSONObject: body) }
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw NSError(domain: "NotifyHub", code: code,
+                          userInfo: [NSLocalizedDescriptionKey: "服务器返回异常（HTTP \(code)）"])
+        }
+        if code == 401 {
+            throw NSError(domain: "NotifyHub", code: code,
+                          userInfo: [NSLocalizedDescriptionKey: "登录已失效，请重新绑定推送通道"])
+        }
+        guard (200..<300).contains(code) else {
+            throw NSError(domain: "NotifyHub", code: code,
+                          userInfo: [NSLocalizedDescriptionKey: String(describing: obj["error"] ?? obj["reason"] ?? "保存失败")])
+        }
+        return obj
+    }
+
+    @MainActor
+    func fetchWeChatSettings() async {
+        guard isBound else { return }
+        do {
+            let obj = try await requestRaw("wechat", method: "GET")
+            applyWeChat(obj)
+            wechatLastError = ""
+        } catch {
+            wechatLastError = error.localizedDescription
+        }
+    }
+
+    private func applyWeChat(_ obj: [String: Any]) {
+        var s = WeChatPushSettings()
+        s.enabled = (obj["enabled"] as? Bool) ?? false
+        let providers = obj["providers"] as? [String: Any] ?? [:]
+        func channel(_ key: String) -> WeChatChannelConfig {
+            let p = providers[key] as? [String: Any] ?? [:]
+            var c = WeChatChannelConfig()
+            c.enabled = (p["enabled"] as? Bool) ?? false
+            c.sendKey = p["sendKey"] as? String ?? ""
+            c.token = p["token"] as? String ?? ""
+            c.appToken = p["appToken"] as? String ?? ""
+            c.uids = p["uids"] as? String ?? ""
+            c.topicIds = p["topicIds"] as? String ?? (p["topicId"] as? String ?? "")
+            c.id = p["id"] as? String ?? ""
+            return c
+        }
+        s.serverChan = channel("serverChan")
+        s.pushPlus = channel("pushPlus")
+        s.wxPusher = channel("wxPusher")
+        s.miao = channel("miao")
+        wechatSettings = s
+    }
+
+    private func weChatBody(_ s: WeChatPushSettings) -> [String: Any] {
+        func dict(_ c: WeChatChannelConfig, fields: [String: String]) -> [String: Any] {
+            var d: [String: Any] = ["enabled": c.enabled]
+            fields.forEach { d[$0.key] = $0.value }
+            return d
+        }
+        return [
+            "enabled": s.enabled,
+            "providers": [
+                "serverChan": dict(s.serverChan, fields: ["sendKey": s.serverChan.sendKey]),
+                "pushPlus": dict(s.pushPlus, fields: ["token": s.pushPlus.token]),
+                "wxPusher": dict(s.wxPusher, fields: ["appToken": s.wxPusher.appToken,
+                                                     "uids": s.wxPusher.uids,
+                                                     "topicIds": s.wxPusher.topicIds]),
+                "miao": dict(s.miao, fields: ["id": s.miao.id])
+            ]
+        ]
+    }
+
+    @MainActor
+    func saveWeChatSettings(_ s: WeChatPushSettings) async -> String? {
+        guard isBound else { return "请先在「云端推送通道」绑定账号" }
+        busy = true; defer { busy = false }
+        do {
+            let obj = try await requestRaw("wechat", method: "POST", body: weChatBody(s))
+            applyWeChat(obj)
+            wechatLastError = ""
+            return nil
+        } catch {
+            wechatLastError = error.localizedDescription
+            return error.localizedDescription
+        }
+    }
+
+    @MainActor
+    func testWeChat() async -> String? {
+        guard isBound else { return "请先在「云端推送通道」绑定账号" }
+        busy = true; defer { busy = false }
+        do {
+            let obj = try await requestRaw("wechat/test", method: "POST")
+            var parts: [String] = []
+            if let results = obj["results"] as? [String: Any] {
+                for (k, v) in results {
+                    let d = v as? [String: Any] ?? [:]
+                    let ok = (d["ok"] as? Bool) == true
+                    let err = d["error"] as? String ?? ""
+                    parts.append(k + "：" + (ok ? "成功" : "失败 " + err))
+                }
+            }
+            return parts.isEmpty ? "没有启用任何公众号渠道" : parts.joined(separator: "；")
+        } catch {
+            return error.localizedDescription
+        }
     }
 
     // MARK: 动作

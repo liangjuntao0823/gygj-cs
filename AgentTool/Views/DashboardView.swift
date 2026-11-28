@@ -61,6 +61,7 @@ struct DashboardView: View {
     /// v1.3：工作台「新增房源」→ 直接弹出登记表单（保存后房源列表自动刷新）
     @State private var showAddHouse = false
     @State private var viewingProperty: Property?
+    @State private var renewingProperty: Property?
     @State private var viewingPayout: PayoutRecord?
 
     // 顶栏用户信息
@@ -721,7 +722,7 @@ struct DashboardView: View {
                 DashboardTodoSection(todos: todos, isCollapsed: $todosCollapsed, completingTodo: $completingTodo, editingTodo: $editingTodo, showAllTodos: $showAllTodos, modelContext: modelContext)
                 DashboardRentSection(reminders: rentReminders, isCollapsed: $rentReminderCollapsed, quickCollectReminder: $quickCollectReminder, quickCollectRent: $quickCollectRent, viewingProperty: $viewingProperty)
                 DashboardPayoutSection(reminders: payoutReminders, isCollapsed: $payoutReminderCollapsed, quickPayPayout: $quickPayPayout, quickPayAmount: $quickPayAmount, quickPayMonth: $quickPayMonth, quickPayRecordMonth: $quickPayRecordMonth, viewingPayout: $viewingPayout)
-                DashboardExpirySection(properties: stats?.expiringSoon ?? [], isCollapsed: $expiryCollapsed, viewingProperty: $viewingProperty)
+                DashboardExpirySection(properties: stats?.expiringSoon ?? [], isCollapsed: $expiryCollapsed, viewingProperty: $viewingProperty, renewingProperty: $renewingProperty)
 
                     Spacer().frame(height: 16)
                 }
@@ -891,6 +892,9 @@ struct DashboardView: View {
                 quickPayPayout = nil
                 return true
             })
+        }
+        .sheet(item: $renewingProperty) { prop in
+            LeaseRenewalSheet(property: prop)
         }
         .sheet(item: $viewingProperty) { prop in
             NavigationStack {
@@ -1062,7 +1066,7 @@ private struct DashboardPayoutSection: View {
 }
 
 private struct DashboardExpirySection: View {
-    let properties: [Property]; @Binding var isCollapsed: Bool; @Binding var viewingProperty: Property?
+    let properties: [Property]; @Binding var isCollapsed: Bool; @Binding var viewingProperty: Property?; @Binding var renewingProperty: Property?
     var body: some View {
         DashboardSectionCard(title: "即将到期", subtitle: "\(properties.count)套", isCollapsed: $isCollapsed) {
             ForEach(properties, id: \.id) { prop in
@@ -1086,6 +1090,11 @@ private struct DashboardExpirySection: View {
                             .foregroundColor(days >= 0 ? .themeAccentDark : .red)
                             .lineLimit(1)
                     }
+                    Button("续") { renewingProperty = prop }
+                        .font(.system(size: 13, weight: .semibold)).foregroundColor(.white)
+                        .frame(width: 36, height: 36)
+                        .background(Circle().fill(Color.themeAccent))
+                        .accessibilityLabel("续租 \(prop.roomNumber)")
                 }
                 .contentShape(Rectangle()).onTapGesture { viewingProperty = prop }
             }

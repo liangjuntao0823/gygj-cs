@@ -27,6 +27,7 @@ struct AgentToolApp: App {
     @StateObject private var elevatorCodeCenter = ElevatorCodeCenter.shared
     // b140：启动图——系统 LaunchScreen 显示静态图（不含版本号），App 首帧叠同一张图 + 动态版本号，0.5 秒内收起
     @State private var showLaunchSplash = true
+    @Environment(\.scenePhase) private var scenePhase
 
     init() {
         // 强制应用内系统控件使用中文
@@ -155,8 +156,25 @@ struct AgentToolApp: App {
         let main = try ModelContainer(for: mainSchema, configurations: [
             ModelConfiguration("MainStore", schema: mainSchema, url: MainStoreLocation.perAppURL())
         ])
+        // b41：房源本机库按账号分文件（housekeeper-<账号hash>.store）。
+        // 旧版单库 housekeeper.store 在升级后首次启动时归到当前账号：
+        // 复制而不是删除，确保旧文件仍可作为兜底；之后切账号各自读写自己的库，
+        // 不清空任何账号的数据，只保证当前账号读不到别的账号。
+        let root = DataRoot.url()
+        let accountURL = root.appendingPathComponent("housekeeper-\(CloudUser.storeFileComponent).store")
+        let legacyURL = root.appendingPathComponent("housekeeper.store")
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: accountURL.path), fm.fileExists(atPath: legacyURL.path) {
+            for suffix in ["", "-shm", "-wal"] {
+                let from = URL(fileURLWithPath: legacyURL.path + suffix)
+                let to = URL(fileURLWithPath: accountURL.path + suffix)
+                if fm.fileExists(atPath: from.path) {
+                    try? fm.copyItem(at: from, to: to)
+                }
+            }
+        }
         let house = try ModelContainer(for: houseSchema, configurations: [
-            ModelConfiguration("HouseStore", schema: houseSchema, url: DataRoot.url().appendingPathComponent("housekeeper.store"))
+            ModelConfiguration("HouseStore", schema: houseSchema, url: accountURL)
         ])
         return (main, house)
     }
@@ -195,7 +213,18 @@ struct AgentToolApp: App {
                 }
                 // v1.13 需求17：其他 App 用「用其他 App 打开」把备份 zip 发过来时，复制进本地备份目录并提示去恢复
                 // v2.29：启动即拉一次云端配置（公告/更新记录/提示文案），不必等用户去同步房源
-                .task { _ = await RemoteConfig.refresh() }
+                .task {
+                    _ = await RemoteConfig.refresh()
+                    HouseAutoSyncCoordinator.shared.start()
+                }
+                .onChange(of: scenePhase) { _, phase in
+                    if phase == .active {
+                        HouseAutoSyncCoordinator.shared.start()
+                        HouseAutoSyncCoordinator.shared.syncNowIfPossible()
+                    } else {
+                        HouseAutoSyncCoordinator.shared.stop()
+                    }
+                }
                 .onOpenURL { url in
                     // v2.41：快捷指令「复制房源 → 录进公寓管家」深链，直接跳到新增房源并解析剪贴板
                     if url.scheme?.lowercased() == "gongyuguanjia-fwq" {

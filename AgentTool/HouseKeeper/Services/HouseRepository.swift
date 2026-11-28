@@ -104,6 +104,17 @@ final class HouseRepository {
                                                      deep: deep)
     }
 
+    /// 单房刷新：只取这一套的服务器权威记录，返回给详情页做新旧值对比；
+    /// 用户确认后再调用 applySingleRemote 落本机。
+    func fetchRemoteSingle(roomKey: String) async throws -> RemoteHouse? {
+        try await HouseRemoteClient.shared.getHouse(roomKey)
+    }
+
+    func applySingleRemote(_ remote: RemoteHouse) throws -> Int {
+        guard let context = requireContext() else { return 0 }
+        return try HouseSyncEngine.shared.applyRemoteSingle(remote, context: context)
+    }
+
     func preview() async throws -> HouseChangePreview {
         guard let context = requireContext() else {
             return HouseChangePreview(newKeys: [], updatedKeys: [], deletedKeys: [], hiddenCount: 0)

@@ -790,6 +790,115 @@ class HubRuntime:
                 "business": "公寓管家-经营提醒"}.get(
                     module, f"公寓管家-{module}")
 
+    # ---- b41 后台推送定制（全局，对所有设备生效）----
+    # notify.json 顶层 adminPush:
+    #   templates: {"module:event": {"title": "...", "body": "...", "subtitle": ""}}
+    #   groupMode: module | event | custom
+    #   icon: 默认全局 Bark 图标 URL
+    #   groupIcons: {groupName: iconURL}
+    # 模板支持占位符 {title}=原通知主标题, {body}=原正文, {module}, {event}, {time}
+    def _admin_push(self, doc: dict[str, Any] | None = None) -> dict[str, Any]:
+        d = doc if isinstance(doc, dict) else self.store.doc()
+        raw = d.get("adminPush") if isinstance(d.get("adminPush"), dict) else {}
+        templates = raw.get("templates") if isinstance(raw.get("templates"), dict) else {}
+        group_icons = raw.get("groupIcons") if isinstance(raw.get("groupIcons"), dict) else {}
+        return {
+            "templates": {str(k): v for k, v in templates.items() if isinstance(v, dict)},
+            "groupMode": str(raw.get("groupMode") or "module"),
+            "icon": str(raw.get("icon") or ""),
+            "groupIcons": {str(k): str(v) for k, v in group_icons.items()},
+        }
+
+    def _customize(self, module: str, event_type: str, title: str, body: str,
+                   subtitle: str) -> tuple[str, str, str, str, str]:
+        """返回 title/body/subtitle/group/icon；没有后台定制时原样返回默认分组。"""
+        doc = self.store.doc()
+        settings = self._admin_push(doc)
+        key = f"{module}:{event_type}"
+        tpl = settings["templates"].get(key)
+        if isinstance(tpl, dict):
+            vars_map = {"title": title, "body": body, "module": module,
+                        "event": event_type, "time": time_string()}
+            title = render_text(str(tpl.get("title") or "{title}"), vars_map)[:120] or title
+            body = render_text(str(tpl.get("body") or "{body}"), vars_map)[:1000] or body
+            subtitle = render_text(str(tpl.get("subtitle") or ""), vars_map)[:120]
+        mode = settings.get("groupMode") or "module"
+        if mode == "event":
+            group = f"{self._group(module)}-{event_type}"
+        elif mode == "custom":
+            group = str(settings["templates"].get(key, {}).get("group") or self._group(module))
+        else:
+            group = self._group(module)
+        icon = str(settings.get("icon") or "")
+        group_icon = str(settings.get("groupIcons", {}).get(group) or "")
+        return title, body, subtitle, group, (group_icon or icon)
+
+    def admin_catalog(self) -> dict[str, Any]:
+        """后台可选事件清单：内置模块 + 各用户历史事件类型，并回显默认文案。"""
+        doc = self.store.doc()
+        seen: dict[str, dict[str, Any]] = {}
+        for user in doc.get("users", {}).values():
+            if not isinstance(user, dict):
+                continue
+            for ev in user.get("events", []):
+                if not isinstance(ev, dict):
+                    continue
+                mod, typ = str(ev.get("module") or ""), str(ev.get("type") or "")
+                if not mod or not typ:
+                    continue
+                key = f"{mod}:{typ}"
+                if key not in seen:
+                    seen[key] = {"key": key, "module": mod, "event": typ,
+                                 "title": str(ev.get("title") or ""),
+                                 "body": str(ev.get("body") or "")}
+        for mod, name in (("system", "通道"), ("meter", "电表"), ("house", "房源"),
+                          ("todo", "待办"), ("business", "经营提醒")):
+            for typ, label in (("low", "低电量"), ("off", "拉闸"), ("test", "通道测试")):
+                key = f"{mod}:{typ}"
+                seen.setdefault(key, {"key": key, "module": mod, "event": typ,
+                                      "title": f"【{name}{label}】", "body": "{body}"})
+        settings = self._admin_push(doc)
+        return {"ok": True, "settings": settings,
+                "events": sorted(seen.values(), key=lambda x: (x["module"], x["event"]))}
+
+    def set_admin_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            return {"ok": False, "error": "bad_request"}
+        with self.store.lock:
+            d = self.store.doc()
+            old = self._admin_push(d)
+            templates = payload.get("templates")
+            if isinstance(templates, dict):
+                clean = {}
+                for key, tpl in templates.items():
+                    if not isinstance(tpl, dict):
+                        continue
+                    clean[str(key)[:80]] = {
+                        "title": str(tpl.get("title") or "")[:120],
+                        "body": str(tpl.get("body") or "")[:1000],
+                        "subtitle": str(tpl.get("subtitle") or "")[:120],
+                        "group": str(tpl.get("group") or "")[:60],
+                    }
+                old["templates"] = clean
+            if "groupMode" in payload:
+                old["groupMode"] = payload["groupMode"] if payload["groupMode"] in (
+                    "module", "event", "custom") else "module"
+            if "icon" in payload:
+                old["icon"] = str(payload.get("icon") or "")[:300]
+            if isinstance(payload.get("groupIcons"), dict):
+                old["groupIcons"] = {str(k)[:60]: str(v)[:300]
+                                     for k, v in payload["groupIcons"].items()}
+            d["adminPush"] = old
+            self.store.save(d)
+        return {"ok": True, "settings": self._admin_push()}
+
+    def send_admin_custom(self, user_token: str, device_ids: list[str] | None,
+                          title: str, body: str) -> dict[str, Any]:
+        title = str(title or "").strip()[:120] or "管理员通知"
+        body = str(body or "").strip()[:1000]
+        return self.dispatch(user_token, "system", "admin_custom", title, body,
+                             data={"admin": True}, device_ids=device_ids)
+
     def broadcast(self, module: str, event_type: str, title: str, body: str,
                   exclude_device_id: str = "", data: dict[str, Any] | None = None,
                   level: str | None = None, subtitle: str = "",
@@ -803,6 +912,8 @@ class HubRuntime:
         title = str(title or "通知")[:120]
         body = str(body or "")[:1000]
 
+        title, body, subtitle, group, icon = self._customize(
+            module, event_type, title, body, subtitle)
         # 阶段 A：锁内收集每个用户的投递设备快照（跨用户）
         targets: list[tuple[str, dict, list]] = []
         with self.store.lock:
@@ -843,7 +954,6 @@ class HubRuntime:
         # 阶段 B：锁外逐用户逐设备投递
         base = self.bark_base()
         timeout = float(self._cfg("bark_timeout_seconds") or HTTP_TIMEOUT)
-        group = self._group(module)
         total_sent = total_dev = 0
         reach_users = 0
         for user_token, event, snap in targets:
@@ -852,6 +962,7 @@ class HubRuntime:
             for _, device_id, key, name in snap:
                 payload = {"device_key": key, "title": title, "body": body,
                            "group": group, "isArchive": 1}
+                if icon: payload["icon"] = icon
                 if subtitle:
                     payload["subtitle"] = subtitle[:120]
                 if level:
@@ -888,6 +999,11 @@ class HubRuntime:
                                 "partial" if sent > 0 else "failed")
                             break
                     self.store.save(doc)
+            if sent > 0:
+                try:
+                    self.wechat_deliver(user_token, title, body)
+                except Exception:
+                    log.exception("微信推送补发失败")
             total_sent += sent
             total_dev += len(snap)
             if sent > 0:
@@ -901,7 +1017,8 @@ class HubRuntime:
                  data: dict[str, Any] | None = None, idem_key: str | None = None,
                  level: str | None = None, subtitle: str = "",
                  exclude_device_id: str = "",
-                 exclude_source_device_id: str = "") -> dict[str, Any]:
+                 exclude_source_device_id: str = "",
+                 device_ids: list[str] | None = None) -> dict[str, Any]:
         """业务模块统一入口：只按 user_token 投该用户名下设备，绝不跨用户群发。
         exclude_* 用于“只通知本账号其他设备”，例如本机刚改完房源时跳过本机 Bark。"""
         module = str(module or "generic")[:32]
@@ -909,6 +1026,8 @@ class HubRuntime:
         title = str(title or "通知")[:120]
         body = str(body or "")[:1000]
         user_token = str(user_token or "")
+        title, body, subtitle, group, icon = self._customize(
+            module, event_type, title, body, subtitle)
 
         # 阶段 A：锁内校验/去重/建事件/取设备快照
         with self.store.lock:
@@ -933,10 +1052,12 @@ class HubRuntime:
 
             ex_dev = str(exclude_device_id or "").strip()
             ex_src = str(exclude_source_device_id or "").strip()
+            wanted = {str(x) for x in (device_ids or [])}
             devices = [d for d in user.get("devices", [])
                        if self.device_allows(d, module)
                        and (not ex_dev or str(d.get("device_id") or "") != ex_dev)
-                       and (not ex_src or str(d.get("source_device_id") or "") != ex_src)]
+                       and (not ex_src or str(d.get("source_device_id") or "") != ex_src)
+                       and (not wanted or str(d.get("device_id") or "") in wanted)]
             if not devices:
                 return self._suppressed_locked(doc, user, module, event_type, title, body, data, "no_device")
 
@@ -965,7 +1086,7 @@ class HubRuntime:
                         for d in devices]
 
         # 阶段 B：锁外逐设备投递（避免慢 HTTP 阻塞注册/其他事件）
-        base, timeout, group = self.bark_base(), float(self._cfg("bark_timeout_seconds") or HTTP_TIMEOUT), self._group(module)
+        base, timeout = self.bark_base(), float(self._cfg("bark_timeout_seconds") or HTTP_TIMEOUT)
         results: list[dict[str, Any]] = []
         updates: list[tuple[str, bool, str, float]] = []
         sent = 0
@@ -974,6 +1095,7 @@ class HubRuntime:
                 "device_key": key, "title": title, "body": body,
                 "group": group, "isArchive": 1,
             }
+            if icon: payload["icon"] = icon
             if subtitle:
                 payload["subtitle"] = subtitle[:120]
             if level:
@@ -1015,7 +1137,150 @@ class HubRuntime:
                 self.store.save(doc)
 
         log.info("通知事件 %s/%s 投递 %d/%d：%s", module, event_type, sent, total, title)
-        return {"ok": sent > 0, "sent": sent, "total": total, "event_id": event_id, "results": results}
+        wx = {}
+        if sent > 0:
+            try:
+                wx = self.wechat_deliver(user_token, title, body)
+            except Exception as exc:
+                wx = {"ok": False, "error": str(exc)[:120]}
+        return {"ok": sent > 0, "sent": sent, "total": total, "event_id": event_id,
+                "results": results, "wechat": wx}
+
+    # ---- b41：微信公众号推送（Server酱 / PushPlus / WxPusher / 喵提醒）----
+    WECHAT_PROVIDERS = ("serverChan", "pushPlus", "wxPusher", "miao")
+
+    def get_wechat(self, user_token: str) -> dict[str, Any]:
+        doc = self.store.doc()
+        user = doc["users"].get(str(user_token or ""))
+        if not isinstance(user, dict):
+            return {"ok": False, "error": "unknown_user"}
+        cfg = user.get("wechat") if isinstance(user.get("wechat"), dict) else {}
+        providers = cfg.get("providers") if isinstance(cfg.get("providers"), dict) else {}
+        clean = {}
+        for key in self.WECHAT_PROVIDERS:
+            p = providers.get(key) if isinstance(providers.get(key), dict) else {}
+            clean[key] = {"enabled": bool(p.get("enabled")), **{
+                k: str(v or "") for k, v in p.items() if k != "enabled"}}
+        return {"ok": True, "enabled": bool(cfg.get("enabled")), "providers": clean}
+
+    def set_wechat(self, user_token: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            return {"ok": False, "error": "bad_request"}
+        doc = self.store.doc()
+        user = doc["users"].get(str(user_token or ""))
+        if not isinstance(user, dict):
+            return {"ok": False, "error": "unknown_user"}
+        providers_in = payload.get("providers") if isinstance(payload.get("providers"), dict) else {}
+        providers = {}
+        for key in self.WECHAT_PROVIDERS:
+            p = providers_in.get(key) if isinstance(providers_in.get(key), dict) else {}
+            providers[key] = {"enabled": bool(p.get("enabled")), **{
+                k: str(v or "")[:300] for k, v in p.items() if k != "enabled"}}
+        user["wechat"] = {"enabled": bool(payload.get("enabled")), "providers": providers,
+                          "updatedAt": iso_now()}
+        self.store.save(doc)
+        return self.get_wechat(user_token)
+
+    def _wechat_send_one(self, provider: str, cfg: dict[str, Any], title: str,
+                         body: str) -> tuple[bool, str]:
+        """按各公众号官方接口发送；失败只记录原因，不阻断 Bark 主通道。"""
+        try:
+            timeout = 8
+            if provider == "serverChan":
+                key = str(cfg.get("sendKey") or "").strip()
+                if not key:
+                    return False, "未填 SendKey"
+                url = f"https://sctapi.ftqq.com/{key}.send"
+                data = urllib.parse.urlencode({"title": title[:100], "desp": body[:2000]}).encode()
+                req = urllib.request.Request(url, data=data, method="POST")
+            elif provider == "pushPlus":
+                token = str(cfg.get("token") or "").strip()
+                if not token:
+                    return False, "未填 PushPlus token"
+                url = "https://www.pushplus.plus/send"
+                payload = {"token": token, "title": title[:100],
+                           "content": body[:2000], "template": "txt"}
+                req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+                                             headers={"Content-Type": "application/json"},
+                                             method="POST")
+            elif provider == "wxPusher":
+                app_token = str(cfg.get("appToken") or "").strip()
+                if not app_token:
+                    return False, "未填 WxPusher appToken"
+                uids = [x.strip() for x in str(cfg.get("uids") or "").replace("，", ",").split(",")
+                        if x.strip()]
+                url = "https://wxpusher.zjiecode.com/api/send/message"
+                payload = {"appToken": app_token, "content": body[:2000],
+                           "summary": title[:100], "contentType": 1, "uids": uids}
+                if not uids:
+                    payload.pop("uids")
+                    payload["topicIds"] = [int(x) for x in re.findall(r"\d+", str(cfg.get("topicIds") or ""))]
+                req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+                                             headers={"Content-Type": "application/json"},
+                                             method="POST")
+            elif provider == "miao":
+                mid = str(cfg.get("id") or "").strip()
+                if not mid:
+                    return False, "未填喵提醒提醒码"
+                url = "https://miaotixing.com/trigger"
+                data = urllib.parse.urlencode({"id": mid, "text": f"{title}\n{body}"[:2000],
+                                               "type": "json"}).encode()
+                req = urllib.request.Request(url, data=data, method="POST")
+            else:
+                return False, "未知渠道"
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read(400).decode("utf-8", "ignore")
+                code = int(getattr(resp, "status", 200) or 200)
+                if code >= 300:
+                    return False, f"HTTP {code}"
+                if provider in ("serverChan", "pushPlus", "wxPusher"):
+                    try:
+                        obj = json.loads(raw)
+                        if obj.get("code") not in (0, 200, None) and obj.get("success") is not True:
+                            return False, str(obj.get("message") or obj.get("msg") or raw)[:160]
+                    except Exception:
+                        pass
+                return True, ""
+        except Exception as exc:
+            return False, str(exc)[:160]
+
+    def wechat_deliver(self, user_token: str, title: str, body: str) -> dict[str, Any]:
+        cfg = self.get_wechat(user_token)
+        if not cfg.get("ok") or not cfg.get("enabled"):
+            return {"ok": False, "skipped": True}
+        sent, errors = 0, []
+        for key in self.WECHAT_PROVIDERS:
+            p = (cfg.get("providers") or {}).get(key) or {}
+            if not p.get("enabled"):
+                continue
+            ok, err = self._wechat_send_one(key, p, title, body)
+            if ok:
+                sent += 1
+            elif err:
+                errors.append(f"{key}:{err}")
+        with self.store.lock:
+            d = self.store.doc()
+            u = d["users"].get(str(user_token or ""))
+            if isinstance(u, dict) and isinstance(u.get("wechat"), dict):
+                u["wechat"]["lastAt"] = iso_now()
+                u["wechat"]["lastSent"] = sent
+                u["wechat"]["lastError"] = "; ".join(errors)[:300]
+                self.store.save(d)
+        return {"ok": sent > 0, "sent": sent, "errors": errors}
+
+    def test_wechat(self, user_token: str) -> dict[str, Any]:
+        cfg = self.get_wechat(user_token)
+        if not cfg.get("ok"):
+            return cfg
+        results = {}
+        for key in self.WECHAT_PROVIDERS:
+            p = (cfg.get("providers") or {}).get(key) or {}
+            if not p.get("enabled"):
+                continue
+            ok, err = self._wechat_send_one(key, p, "公寓管家 · 微信推送测试",
+                                            f"这是一条测试通知。\n时间：{time_string()}")
+            results[key] = {"ok": ok, "error": err}
+        return {"ok": any(v.get("ok") for v in results.values()), "results": results}
 
     def send_test(self, user_token: str) -> dict[str, Any]:
         user = self.store.get_user(user_token)
@@ -1185,6 +1450,16 @@ def route_request(handler: Any, method: str, path: str, hub: HubRuntime) -> bool
 
         if sub == "test" and method == "POST":
             return send(200, hub.send_test(token))
+
+        if sub == "wechat" and method == "GET":
+            return send(200, hub.get_wechat(token))
+        if sub == "wechat" and method == "POST":
+            body = handler._read_json()
+            if body is None:
+                return send(400, {"ok": False, "error": "bad_json"})
+            return send(200, hub.set_wechat(token, body))
+        if sub == "wechat/test" and method == "POST":
+            return send(200, hub.test_wechat(token))
 
         if sub == "prefs" and method == "POST":
             body = handler._read_json()

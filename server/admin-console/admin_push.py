@@ -260,3 +260,24 @@ class PushConsole:
                 "houseAccess": bool(enabled), "changed": changed,
                 "error": None if changed else "update_failed"}
 
+
+    # ---- b41：全局事件文案 / Bark 分组图标 / 指定设备通知 ----
+    def settings(self) -> dict[str, Any]:
+        if self.hub is None:
+            return {"ok": False, "error": "notify_hub_unavailable"}
+        return self.hub.admin_catalog()
+
+    def save_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.hub is None:
+            return {"ok": False, "error": "notify_hub_unavailable"}
+        return self.hub.set_admin_settings(payload)
+
+    def send_custom(self, user_token: str, device_ids: Any,
+                    title: str, body: str) -> dict[str, Any]:
+        if self.hub is None:
+            return {"ok": False, "error": "notify_hub_unavailable"}
+        if not str(user_token or "").strip():
+            return {"ok": False, "error": "user_required"}
+        ids = [str(x) for x in device_ids] if isinstance(device_ids, list) else None
+        res = self.hub.send_admin_custom(str(user_token), ids, title, body)
+        return {"ok": bool(res.get("ok")), **res}

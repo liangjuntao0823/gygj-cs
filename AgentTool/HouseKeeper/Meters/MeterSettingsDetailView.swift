@@ -160,7 +160,6 @@ private struct MeterCloudWatchSection: View {
     @State private var tokenSaved = false
     @State private var pollTag: Int = 1          // 云端轮询间隔：1–12 小时
     @State private var runningNow = false         // 「立即轮询一次」请求中
-    @State private var appearCount = 0           // 诊断：onAppear 触发次数
 
     @MainActor
     private var sync: MeterCloudSync { MeterCloudSync.shared }
@@ -183,22 +182,9 @@ private struct MeterCloudWatchSection: View {
             pollIntervalBlock
 
             VStack(alignment: .leading, spacing: 10) {
-                    Text("服务器授权")
-                        .font(.system(size: 12))
-                        .foregroundColor(.themeText3)
-                    Text("服务器地址与授权码在「设置 → 云端配置」统一维护")
-                        .font(.system(size: 11))
-                        .foregroundColor(.themeText3)
-
-                    if tokenSaved {
-                        HStack(spacing: 6) {
-                            Label("本机已保存服务器令牌", systemImage: "checkmark.shield.fill")
-                                .font(.system(size: 12))
-                                .foregroundColor(.themeAccentDark)
-                            Spacer()
-                        }
-                    } else {
-                        Text("尚未接入服务器：请到「设置 → 云端配置」填写服务器授权码完成授权，房源台账、电表值守与通知推送共用同一账号。")
+                    // 服务器地址与授权码只在「设置 → 账号与服务器」维护，这里不再重复输入。
+                    if !tokenSaved {
+                        Text("尚未接入服务器：请到「设置 → 账号与服务器」填写服务器授权码完成授权，房源台账、电表值守与通知推送共用同一账号。")
                             .font(.system(size: 11))
                             .foregroundColor(.themeText3)
                             .lineLimit(3)
@@ -239,37 +225,14 @@ private struct MeterCloudWatchSection: View {
                     }
                 }
                 .padding(.vertical, 2)
-                // 关键修复：Form 内同 cell 多个 Button 默认走 cell 级样式，点击会被错误路由到「清除」。
-                // 用 borderless 让每个按钮只响应自身 label 范围，互不干扰。
                 .buttonStyle(.borderless)
 
-            let diag = sync.tokenDiagnostic
-            VStack(alignment: .leading, spacing: 3) {
-                Text("【测试诊断·正式版移除】onAppear=\(appearCount)次 tokenSaved=\(tokenSaved ? "T" : "F")")
-                Text("内存=\(diag.memory ? "有" : "无") 钥匙串=\(diag.keychain ? "有" : "无") 文件=\(diag.file ? "有" : "无")(exists=\(diag.fileExists)) 判定=\(diag.resolved ? "有令牌" : "无令牌")")
-                Text("路径: \(diag.filePath)")
-                    .lineLimit(2)
-            }
-            .font(.system(size: 9, design: .monospaced))
-            .foregroundColor(.red)
-            .padding(6)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.red.opacity(0.08))
-            .cornerRadius(8)
-
-            NavigationLink {
-                CloudPushSettingsView()
-            } label: {
-                Label("通知开关与 Bark 推送通道", systemImage: "bell.badge.fill")
-                    .font(.system(size: 13, weight: .semibold))
-            }
         } header: {
             Text("云端轮询（测试）")
         } footer: {
-            Text("这个开关只决定服务器要不要按间隔替你查询电表（查询链接/openId、阈值、间隔与电表清单会自动同步；开启时进电表首页自动拉取云端快照，关闭后保持纯手动刷新）。查出来的告警要不要推送到手机，由「设置 → 云端推送 → 电表推送」开关控制（需先在「设置 → 云端配置」完成服务器授权，并在云端推送页绑定 Bark）。长期令牌只存本机（钥匙串优先、私有目录兜底），不上云、不进备份。")
+            Text("这个开关只决定服务器要不要按间隔替你查询电表（查询链接/openId、阈值、间隔与电表清单会自动同步；开启时进电表首页自动拉取云端快照，关闭后保持纯手动刷新）。查出来的告警要不要推送到手机，统一到「设置 → 云端推送」里控制；服务器授权统一在「设置 → 账号与服务器」里填写。")
         }
         .onAppear {
-            appearCount += 1
             tokenSaved = sync.hasToken
             let hours = store.settings.cloudPollMinutes / 60
             pollTag = (1...12).contains(hours) ? hours : 1
@@ -324,7 +287,7 @@ private struct MeterCloudWatchSection: View {
         tip = nil
 
         guard sync.hasToken else {
-            tip = "尚未接入服务器：请到「设置 → 云端配置」填写服务器授权码完成授权，再开启云端轮询"
+            tip = "尚未接入服务器：请到「设置 → 账号与服务器」填写服务器授权码完成授权，再开启云端轮询"
             return
         }
         UserDefaults.standard.set(true, forKey: MeterCloudConfig.wasEnabledKey)
@@ -388,7 +351,7 @@ struct NotifyHubSettingsView: View {
                         .foregroundColor(.themeAccentDark)
                 }
             } footer: {
-                Text("推送通道与电表云端轮询共用同一台服务器，地址在「设置 → 云端配置」统一修改。通道按账号隔离：服务器只把事件发到该账号绑定的手机，将来多人使用也不会互推；各业务模块的通知开关在「设置 → 云端推送」首页。")
+                Text("推送通道与电表云端轮询共用同一台服务器，地址在「设置 → 账号与服务器」统一修改。通道按账号隔离：服务器只把事件发到该账号绑定的手机，将来多人使用也不会互推；各业务模块的通知开关在「设置 → 云端推送」首页。")
             }
 
             if !hub.isBound {
@@ -465,7 +428,7 @@ struct NotifyHubSettingsView: View {
         } header: {
             Text("首次绑定")
         } footer: {
-            Text("先在 iPhone 的 Bark App 首页复制推送链接（形如 http://服务器地址/一串字符），整段粘贴到上面，App 会自动识别 Key。因 iOS 沙盒限制，公寓管家无法直接读取 Bark 的 Key，只需粘贴这一次。用户名用于在服务器建立独立推送档案，电表等业务事件只投到该账号名下设备；授权码与「云端配置」的服务器授权码一致，测试期固定 123456，正式版可改为动态码。")
+            Text("先在 iPhone 的 Bark App 首页复制推送链接（形如 http://服务器地址/一串字符），整段粘贴到上面，App 会自动识别 Key。因 iOS 沙盒限制，公寓管家无法直接读取 Bark 的 Key，只需粘贴这一次。用户名用于在服务器建立独立推送档案，电表等业务事件只投到该账号名下设备；授权码与「账号与服务器」的服务器授权码一致，测试期固定 123456，正式版可改为动态码。")
         }
     }
 

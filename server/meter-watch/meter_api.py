@@ -491,9 +491,11 @@ def serve(store: mw.Store, engine: mw.Engine) -> int:
     admin_meter = amet.MeterConsole(store, hub)
     admin_house = ahou.HouseConsole(house_store, hub)
     admin_push = apush.PushConsole(hub, admin_meter)
+    import admin_backup as abackup
+    admin_backup = abackup.BackupConsole(house_store)
     admin_ctx = types.SimpleNamespace(auth=admin_auth, sys=admin_sys,
                                        meter=admin_meter, house=admin_house,
-                                       push=admin_push, hub=hub)
+                                       push=admin_push, backup=admin_backup, hub=hub)
 
     # 房源板块准入优先于推送中心：house_access=False 的用户不接收 house 通知。
     # 同一 notify_user_token 可能有多台设备/租户，任一租户关闭即按关闭处理。
