@@ -69,6 +69,18 @@ class B37StoreTests(unittest.TestCase):
         self.assertEqual(new["media"][0]["objectKey"], "houses/1-2060/a.jpg")
         self.assertTrue(self.store.ledger("1-2060"))
 
+    def test_move_keeps_audit_history(self):
+        self.store.upsert_house(house("1-2059", price=1000), operator="康")
+        doc = self.store.upsert_house(
+            {**house("1-2059", price=1200), "base": {"price": 1000},
+             "changed": ["price"]}, operator="康")
+        old = self.store.get_house("1-2059")
+        self.store.move_house("1-2059", house("1-2060", price=1200), operator="康",
+                              expected_revision=old["revision"], force=True)
+        audit = self.store.audit_log("1-2060", limit=50)
+        self.assertTrue(any(a["field"] == "price" and a["newValue"] == "1200" for a in audit))
+        self.assertTrue(any(a["field"] == "roomKey" and a["oldValue"] == "1-2059" for a in audit))
+
     def test_move_rejects_stale_revision_and_duplicate(self):
         self.store.upsert_house(house("1-2059"), operator="康")
         self.store.upsert_house(house("1-2060"), operator="康")

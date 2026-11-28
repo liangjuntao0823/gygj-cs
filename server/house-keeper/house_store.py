@@ -1085,6 +1085,9 @@ class HouseStore:
                              (new_key, old_key))
                 conn.execute("UPDATE media_hashes SET room_key=? WHERE room_key=?",
                              (new_key, old_key))
+                # 字段审计历史跟随房号走；否则改号后按新房号查不到改号前的审计
+                conn.execute("UPDATE house_audit_log SET room_key=? WHERE room_key=?",
+                             (new_key, old_key))
                 for h in conn.execute(
                         "SELECT id,file_name FROM media_hashes WHERE room_key=?",
                         (new_key,)).fetchall():
