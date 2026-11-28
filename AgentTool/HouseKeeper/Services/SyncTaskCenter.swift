@@ -450,6 +450,7 @@ func begin(id: UUID,
             HouseLedgerStore.purgeEventsLocal(roomKey: rb.roomKey, eventIds: Set(rb.ledgerEventIds))
         case .rename:
             MediaStore.migrateHouseDirectory(from: rb.roomKey, to: rb.oldRoomKey)
+            HousePendingRenameStore.clear(newKey: rb.roomKey)
             if let house = repo.fetch(roomKey: rb.roomKey), let before = rb.before {
                 apply(before, to: house)
                 try? repo.save()

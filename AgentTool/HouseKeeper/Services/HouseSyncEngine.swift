@@ -218,8 +218,12 @@ final class HouseSyncEngine: ObservableObject {
         let remoteKeys = Set(list.houses.map { $0.roomKey })
         var newKeys: [String] = []
         var updatedKeys: [String] = []
+        let pendingRenameOlds = Set(HousePendingRenameStore.all().compactMap { entry in
+            localByKey[entry.key] != nil ? entry.value : nil
+        })
 
         for r in list.houses {
+            if pendingRenameOlds.contains(r.roomKey) { continue }
             if HouseLocalDeletionStore.contains(r.roomKey) { continue }
             guard !r.trashed else { continue }
             guard let local = localByKey[r.roomKey] else {
@@ -355,6 +359,11 @@ final class HouseSyncEngine: ObservableObject {
         // 本机有还没推上去的改动：服务器清单不能直接盖回来，否则弱网/冲突时
         // 用户刚改的租金、状态、媒体会被下一次自动对账静默回滚。
         let pendingKeys = HousePendingRegistry.keys()
+        // 改号冲突未处理：本机是 newKey，服务器仍返回 oldKey。若再按 oldKey 建一条，
+        // 就是两套重复房源；这里只跳过“本机确实存在对应新记录”的旧 key。
+        let pendingRenameOlds = Set(HousePendingRenameStore.all().compactMap { entry in
+            byKey[entry.key] != nil ? entry.value : nil
+        })
         for r in remoteHouses {
             // 用户明确选择「仅删本地」：服务器仍有这套房，但本机不再自动带回。
             // 手动刷新时由列表页弹窗询问是否恢复；自动对账只跳过。
@@ -368,7 +377,7 @@ final class HouseSyncEngine: ObservableObject {
             }
             // 服务器又出现了这套房：清除“服务器已删除”标记。
             HouseServerMissingStore.remove(r.roomKey)
-            if pendingKeys.contains(r.roomKey) {
+            if pendingKeys.contains(r.roomKey) || pendingRenameOlds.contains(r.roomKey) {
                 continue
             }
             let isNewForLocal = byKey[r.roomKey] == nil
@@ -477,7 +486,12 @@ final class HouseSyncEngine: ObservableObject {
         let newRoomKey = house.mediaRoomKey
         // 改名时媒体先传到旧 key。服务器 move 会在同一事务里把整个目录/引用迁到新 key；
         // 这样不会出现“新名已建、旧记录删失败”的僵尸房源。
-        let uploadRoomKey = (oldRoomKey?.isEmpty == false ? oldRoomKey! : newRoomKey)
+        // 改号冲突后若用户还没处理，本机 newKey 仍挂着 oldKey 映射，后续保存继续走 move，
+        // 不能因为 revMap 为空而按“新建”再建一套。
+        let explicitOld = (oldRoomKey?.isEmpty == false ? oldRoomKey! : nil)
+        let aliasedOld = HousePendingRenameStore.alias(for: newRoomKey)
+        let effectiveOldKey = explicitOld ?? aliasedOld
+        let uploadRoomKey = effectiveOldKey ?? newRoomKey
         // 任何入口 pushHouse 都自动排除仍在待上传队列里的媒体：
         // 状态切换、批量导入等路径不会把“本地有、服务器还没有”的文件写进 media_refs。
         let pendingNames = Set(HouseMediaUploadQueue.pendingItems()
@@ -516,6 +530,9 @@ final class HouseSyncEngine: ObservableObject {
                     payload, expectedRevision: expected, createOnly: createOnly)
             }
         } catch let error as HouseAPIError where error.fieldConflict {
+            if uploadRoomKey != newRoomKey {
+                HousePendingRenameStore.set(newKey: newRoomKey, oldKey: uploadRoomKey)
+            }
             // 同字段两边都改：服务器拒绝覆盖并返回明细。本机改动保留，但不再自动重试，
             // 避免每轮补传都撞同一冲突；提示用户按明细决定保留哪边。
             let lines = error.fieldConflicts.map { c in
@@ -566,6 +583,9 @@ final class HouseSyncEngine: ObservableObject {
             HouseLocalDeletionStore.remove(uploadRoomKey)
             UnreadCloudHouseStore.clear(uploadRoomKey)
             removeServerRevision(forKey: uploadRoomKey)
+        }
+        if uploadRoomKey != newRoomKey {
+            HousePendingRenameStore.clear(newKey: newRoomKey)
         }
         setServerRevision(remote.revision, forKey: newRoomKey)
         setTop(max(topRevision, remote.revision))
@@ -657,7 +677,10 @@ final class HouseSyncEngine: ObservableObject {
     /// 硬删：通知服务器物理移除（不进回收站）；本地记录由调用方在成功后 ctx.delete 清除
     func pushDelete(_ house: House) async throws {
         let roomKey = house.mediaRoomKey
-        try await HouseRemoteClient.shared.delete(roomKey)
+        // 改号冲突未处理时服务器还是旧 key；删本机新房号必须删掉真正的服务端记录。
+        let remoteKey = HousePendingRenameStore.alias(for: roomKey) ?? roomKey
+        try await HouseRemoteClient.shared.delete(remoteKey)
+        HousePendingRenameStore.clear(newKey: roomKey)
     }
 
     func pushRestore(_ house: House) async throws {
@@ -763,6 +786,37 @@ enum HouseLocalDeletionStore {
 
     static func clearAll() {
         UserDefaults.standard.removeObject(forKey: key)
+    }
+}
+
+/// 改房号遇到同字段冲突：本机已是新房号、服务器仍是旧房号。
+/// 记录 newKey -> oldKey，避免下一次全量拉取把旧房号当成“服务器新增”再建一条，
+/// 也保证用户再次保存时仍按 move 语义提交，而不是 create 出第二套。
+enum HousePendingRenameStore {
+    private static var key: String {
+        "house.pendingRename.v1." + CloudUser.safeName
+    }
+
+    static func all() -> [String: String] {
+        (UserDefaults.standard.dictionary(forKey: key) as? [String: String]) ?? [:]
+    }
+
+    static func alias(for newKey: String) -> String? {
+        let old = all()[newKey] ?? ""
+        return old.isEmpty ? nil : old
+    }
+
+    static func set(newKey: String, oldKey: String) {
+        guard !newKey.isEmpty, !oldKey.isEmpty, newKey != oldKey else { return }
+        var map = all()
+        map[newKey] = oldKey
+        UserDefaults.standard.set(map, forKey: key)
+    }
+
+    static func clear(newKey: String) {
+        var map = all()
+        guard map.removeValue(forKey: newKey) != nil else { return }
+        UserDefaults.standard.set(map, forKey: key)
     }
 }
 
