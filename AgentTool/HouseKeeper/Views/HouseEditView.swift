@@ -35,6 +35,10 @@ struct HouseEditView: View {
     // v1.42：保存后云端上传失败 → 提示「已存本机，待网络恢复自动补传」（此前静默入队，用户无感知）
     @State private var pendingUploadTip: String?
     @State private var conflictTip: String?
+    @State private var conflictFields: [HouseFieldConflict] = []
+    /// 冲突弹窗点“仍然覆盖”时重放本次推送（force=true）
+    @State private var conflictRetry: (() -> Void)?
+    @State private var conflictServerRoomKey: String = ""
 
     /// 用户是否手动改过座号（改过后不再被房号前缀自动覆盖）
     @State private var towerTouched = false
@@ -126,12 +130,28 @@ struct HouseEditView: View {
             } message: {
                 Text(pendingUploadTip ?? "")
             }
-            // 字段级合并：同字段两边都改，服务器拒绝覆盖并返回明细
+            // 字段级合并：同字段两边都改。服务器返回“谁/何时/改成什么”，
+            // 用户选择仍然覆盖（force 重放）或放弃修改（按服务器值回滚本地）。
             .alert("有字段被其他设备改过", isPresented: Binding(
-                get: { conflictTip != nil },
-                set: { if !$0 { conflictTip = nil } }
+                get: { !conflictFields.isEmpty },
+                set: { if !$0 { conflictFields = []; conflictRetry = nil } }
             )) {
-                Button("知道了", role: .cancel) {}
+                Button("仍然覆盖", role: .destructive) {
+                    let retry = conflictRetry
+                    conflictFields = []
+                    conflictRetry = nil
+                    retry?()
+                }
+                Button("放弃修改", role: .cancel) {
+                    let key = conflictServerRoomKey
+                    conflictFields = []
+                    conflictRetry = nil
+                    if !key.isEmpty {
+                        Task { @MainActor in
+                            _ = try? await HouseRepository.shared.pull(deep: true)
+                        }
+                    }
+                }
             } message: {
                 Text(conflictTip ?? "")
             }
@@ -905,11 +925,18 @@ struct HouseEditView: View {
         // 云端推送统一收口——先在主线程把要传的东西抽成「值类型小抄」（防后台读 SwiftData 崩溃），
         // 再由 launchServerPush 按场景排序执行（改名先建后删 / 新增先媒体后账本）。
         let isNewHouse = house == nil
-        let mediaToUpload: [MediaItem] = (roomChanged || isNewHouse)
+        // 改名只传“本次新增”的媒体：旧目录里已有的文件由服务器 move 整体搬走，
+        // 再全传一遍会让同名文件被服务器唯一化，凭空多出一份。
+        let mediaToUpload: [MediaItem] = isNewHouse
             ? target.mediaItems
             : target.mediaItems.filter { !originalMediaNames.contains($0.fileName) }
+        // 改名时媒体先传到旧 key：服务器 move 会在同一事务里搬目录与引用，
+        // 不再“先建新房源目录、再删旧房源”，从根上避免僵尸房源。
+        let mediaUploadRoomKey = roomChanged ? originalRoomKey : target.mediaRoomKey
         let mediaSnapshots = mediaToUpload.map {
-            MediaUploadSnapshot(fileName: $0.fileName, kind: $0.kind, roomKey: target.mediaRoomKey)
+            MediaUploadSnapshot(fileName: $0.fileName, kind: $0.kind,
+                                roomKey: mediaUploadRoomKey,
+                                localRoomKey: target.mediaRoomKey)
         }
         let cloudPushKind: CloudPushKind = isNewHouse ? .newHouse : (roomChanged ? .rename : .plainEdit)
         let oldRoomKeyForPurge = originalRoomKey
@@ -1050,7 +1077,10 @@ struct HouseEditView: View {
     private struct MediaUploadSnapshot {
         let fileName: String
         let kind: String
+        /// 服务器目标目录（改名时是旧 key，等 move 原子搬目录）
         let roomKey: String
+        /// 本机文件目录（改名时已迁到新 key）
+        let localRoomKey: String
     }
 
     /// b31：编辑页打开瞬间的字段快照；保存时据此算 changed 清单。
@@ -1080,7 +1110,8 @@ struct HouseEditView: View {
                                   kind: CloudPushKind, oldRoomKey: String,
                                   opAction: String, opDetail: String,
                                   rollback: HouseUploadRollback? = nil,
-                                  changedFields: Set<String>? = nil) {
+                                  changedFields: Set<String>? = nil,
+                                  force: Bool = false) {
         let taskID = UUID()
         let logRoomKey = target.mediaRoomKey
         if !mediaSnapshots.isEmpty {
@@ -1134,16 +1165,13 @@ struct HouseEditView: View {
                     return Set(target.mediaItems.map { $0.fileName }).subtracting(failed)
                 }()
                 let remote = try await HouseRepository.shared.push(
-                    target, mediaFileNames: allowedNames, changedFields: changedFields)
+                    target, mediaFileNames: allowedNames, changedFields: changedFields,
+                    oldRoomKey: (kind == .rename ? oldRoomKey : nil), force: force)
                 // 新房先有房源、后有账本：append 时的上行会因“房源不存在”失败，
                 // 权威房源落库后立刻补一次账本上行，避免新收房源账本要等下次启动才出现。
                 await HouseLedgerStore.syncPending(roomKey: remote.roomKey)
-                // 改名：清理服务器上旧房号的记录与磁盘媒体（后端级联删除；失败不阻断，留待对账清理）
-                var renamePurgeError: String?
-                if kind == .rename, !oldRoomKey.isEmpty, oldRoomKey != remote.roomKey {
-                    do { try await HouseRepository.shared.deleteRemote(oldRoomKey) }
-                    catch { renamePurgeError = error.localizedDescription }
-                }
+                // 改名已由服务器原子 move 完成（同一行换 key，历史/媒体一起迁移），
+                // 不再“新名建好后删旧名”；删旧失败会留僵尸房源，这条路径已移除。
                 // 旧正式版规则：服务器推送成功后才落操作日志（本机+云端同一条），
                 // 动作名直接用「新增房源 / 修改备注 / 修改租金…」，失败不再先留一条假成功。
                 let mediaFailed = uploadResult?.failed ?? 0
@@ -1157,15 +1185,9 @@ struct HouseEditView: View {
                                        detail: detail, room: remote.roomKey, cloud: true)
                 }
                 if kind == .rename && !oldRoomKey.isEmpty && oldRoomKey != remote.roomKey {
-                    if let renamePurgeError {
-                        BackupLogStore.log(category: "房源", action: "房号迁移", result: "部分失败",
-                                           detail: "房号迁移（\(oldRoomKey) → \(remote.roomKey)）：新名已建好，旧记录清理失败：\(renamePurgeError)（下次同步再清）",
-                                           room: remote.roomKey, cloud: true)
-                    } else {
-                        BackupLogStore.log(category: "房源", action: "房号迁移", result: "成功",
-                                           detail: "房号迁移（\(oldRoomKey) → \(remote.roomKey)）：服务器旧记录已清理",
-                                           room: remote.roomKey, cloud: true)
-                    }
+                    BackupLogStore.log(category: "房源", action: "房号迁移", result: "成功",
+                                       detail: "房号迁移（\(oldRoomKey) → \(remote.roomKey)）：服务器同一房源行已改号，历史/媒体已迁移",
+                                       room: remote.roomKey, cloud: true)
                 }
                 if let stashID = rollback?.stashID { MediaStore.clearRollbackStash(stashID) }
                 await MainActor.run {
@@ -1202,13 +1224,22 @@ struct HouseEditView: View {
                     // 有 rollback 的任务保留在失败区，允许「撤回本次改动」
                     if mediaSnapshots.isEmpty, rollback == nil { SyncTaskCenter.shared.discard(id: taskID) }
                     if let api = error as? HouseAPIError, api.fieldConflict {
-                        // 同字段冲突不挂自动补传（否则每轮都撞同一冲突），只保留本机改动并给明细
+                        // 同字段冲突：保留本机内容，弹窗让用户选择“仍然覆盖/放弃修改”。
                         let lines = api.fieldConflicts.map { c in
-                            "\(c["label"] ?? c["field"] ?? "字段")：服务器「\(c["server"] ?? "")」/ 本机「\(c["client"] ?? "")」"
+                            "\(c.displayLabel)：\(c.whoText) 改成「\(c.server ?? "")」；本机为「\(c.client ?? "")」"
                         }.joined(separator: "\n")
+                        conflictFields = api.fieldConflicts
+                        conflictServerRoomKey = target.mediaRoomKey
                         conflictTip = lines.isEmpty
                             ? "服务器已有另一版改动，本次未上传；本机内容已保留。"
-                            : "本次未上传，本机内容已保留。冲突字段：\n\(lines)\n\n请按服务器现值决定是否重填，再保存。"
+                            : "本次未上传，本机内容已保留。\n\(lines)"
+                        conflictRetry = {
+                            launchServerPush(target: target, mediaSnapshots: mediaSnapshots,
+                                             kind: kind, oldRoomKey: oldRoomKey,
+                                             opAction: opAction, opDetail: opDetail,
+                                             rollback: rollback, changedFields: changedFields,
+                                             force: true)
+                        }
                         HouseRepository.shared.clearPending(logRoomKey)
                     } else {
                         // 标记待补传，并把“动作 + 字段变化”一并登记，任务中心和补传成功日志都能显示具体改动
@@ -1244,15 +1275,16 @@ struct HouseEditView: View {
         var failedFiles: [String] = []
         var uploaded: [(old: String, new: String)] = []
         let total = snapshots.count
-        let roomKey = snapshots[0].roomKey
+        let roomKey = snapshots[0].localRoomKey
         HouseSyncProgress.shared.begin(roomKey: roomKey, direction: .upload, progress: 0)
         for (idx, snap) in snapshots.enumerated() {
-            let url = MediaStore.url(for: snap.fileName, roomKey: snap.roomKey)
+            let url = MediaStore.url(for: snap.fileName, roomKey: snap.localRoomKey)
             guard FileManager.default.fileExists(atPath: url.path) else {
-                HouseMediaUploadQueue.enqueue(roomKey: snap.roomKey, fileName: snap.fileName, kind: snap.kind)
+                HouseMediaUploadQueue.enqueue(roomKey: snap.roomKey, fileName: snap.fileName,
+                                             kind: snap.kind, localRoomKey: snap.localRoomKey)
                 failed += 1
                 failedFiles.append(snap.fileName)
-                HouseSyncProgress.shared.update(roomKey: snap.roomKey, direction: .upload, progress: Double(idx + 1) / Double(total))
+                HouseSyncProgress.shared.update(roomKey: snap.localRoomKey, direction: .upload, progress: Double(idx + 1) / Double(total))
                 HouseSyncProgress.shared.updateSpeed(bytesPerSecond: 0)
                 if let taskID {
                     await MainActor.run {
@@ -1264,7 +1296,7 @@ struct HouseEditView: View {
             }
             do {
                 let data = try Data(contentsOf: url)
-                HouseSyncProgress.shared.updateStage(roomKey: snap.roomKey, direction: .upload, label: "正在上传")
+                HouseSyncProgress.shared.updateStage(roomKey: snap.localRoomKey, direction: .upload, label: "正在上传")
                 let result = try await HouseRepository.shared.uploadMedia(
                     roomKey: snap.roomKey, fileName: snap.fileName,
                     kind: snap.kind, data: data)

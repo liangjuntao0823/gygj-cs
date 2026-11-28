@@ -74,6 +74,27 @@ CREATE TABLE IF NOT EXISTS media_refs (
   sort_order INTEGER NOT NULL DEFAULT 0,
   UNIQUE(room_key, object_key)
 );
+CREATE TABLE IF NOT EXISTS media_hashes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  room_key TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  file_name TEXT NOT NULL,
+  object_key TEXT NOT NULL,
+  size INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  UNIQUE(room_key, sha256)
+);
+CREATE TABLE IF NOT EXISTS house_audit_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  event_id TEXT NOT NULL,
+  room_key TEXT NOT NULL,
+  field TEXT NOT NULL,
+  old_value TEXT NOT NULL DEFAULT '',
+  new_value TEXT NOT NULL DEFAULT '',
+  operator TEXT NOT NULL DEFAULT '',
+  ts TEXT NOT NULL,
+  origin_device_id TEXT NOT NULL DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS ledger_events (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   id TEXT NOT NULL UNIQUE,
@@ -344,9 +365,18 @@ class HouseStore:
         return out
 
     def list_houses(self, since: int | None = None,
-                    include_deleted: bool = False) -> dict[str, Any]:
+                    include_deleted: bool = False,
+                    offset: int = 0, limit: int | None = None) -> dict[str, Any]:
+        """房源清单，支持分页；返回 total/hasMore 供客户端循环拉取。
+
+        offset/limit 只影响本页 houses；topRevision 始终是全库最高修订号，
+        客户端据此判断是否已追平（后续版本再用 since 做增量）。
+        """
+        offset = max(0, int(offset or 0))
+        if limit is not None:
+            limit = max(1, min(500, int(limit)))
         with self._lock:
-            sql = "SELECT * FROM houses"
+            base = "SELECT * FROM houses"
             cond = []
             params: list[Any] = []
             if since is not None:
@@ -355,9 +385,16 @@ class HouseStore:
             if not include_deleted:
                 cond.append("is_deleted = 0")
             if cond:
-                sql += " WHERE " + " AND ".join(cond)
-            sql += " ORDER BY tower, room_no"
-            rows = self._conn.execute(sql, params).fetchall()
+                base += " WHERE " + " AND ".join(cond)
+            total = int(self._conn.execute(
+                base.replace("SELECT *", "SELECT COUNT(*) AS c", 1),
+                params).fetchone()["c"])
+            sql = base + " ORDER BY tower, room_no"
+            page_params = list(params)
+            if limit is not None:
+                sql += " LIMIT ? OFFSET ?"
+                page_params.extend([limit, offset])
+            rows = self._conn.execute(sql, page_params).fetchall()
             media_map = self._media_map(self._conn, [r["room_key"] for r in rows])
             houses = []
             for row in rows:
@@ -366,8 +403,30 @@ class HouseStore:
                 houses.append(d)
             top = self._conn.execute(
                 "SELECT COALESCE(MAX(revision),0) AS m FROM houses").fetchone()["m"]
+            page = (offset // limit) if limit else 0
+            has_more = bool(limit is not None and offset + len(houses) < total)
             return {"serverTime": iso(now_local()), "topRevision": int(top),
-                    "count": len(houses), "houses": houses}
+                    "total": total, "count": len(houses), "houses": houses,
+                    "page": page, "pageSize": limit or total,
+                    "offset": offset, "hasMore": has_more}
+
+    def audit_log(self, room_key: str = "", limit: int = 100) -> list[dict[str, Any]]:
+        """字段级审计：独立于账本保留，硬删后仍可查。"""
+        limit = max(1, min(500, int(limit or 100)))
+        with self._lock:
+            if room_key:
+                rows = self._conn.execute(
+                    "SELECT * FROM house_audit_log WHERE room_key=? "
+                    "ORDER BY id DESC LIMIT ?", (room_key, limit)).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM house_audit_log ORDER BY id DESC LIMIT ?",
+                    (limit,)).fetchall()
+        return [{"id": r["id"], "eventId": r["event_id"], "roomKey": r["room_key"],
+                 "field": r["field"], "fieldLabel": FIELD_LABELS.get(r["field"], r["field"]),
+                 "oldValue": r["old_value"], "newValue": r["new_value"],
+                 "operator": r["operator"], "ts": r["ts"],
+                 "originDeviceId": r["origin_device_id"]} for r in rows]
 
     def ledger(self, room_key: str) -> list[dict[str, Any]]:
         with self._lock:
@@ -433,7 +492,7 @@ class HouseStore:
                      expected_revision: int | None = None,
                      notify_scope: str = "all",
                      notify_user_token: str = "",
-                     create_only: bool = False) -> dict[str, Any]:
+                     create_only: bool = False, force: bool = False) -> dict[str, Any]:
         """新增或更新一套房源。payload 字段用客户端命名（roomNo/tower/...）。
 
         2026-11-27 字段级合并：
@@ -492,11 +551,14 @@ class HouseStore:
             if base is not None:
                 if changed_set is not None:
                     # b31 字段级：只覆盖本次改动字段，其余保留服务器当前值。
-                    # 同字段两边都改时按“后写入者优先”，不再抛字段冲突。
-                    fields = self._apply_changed_fields(existing, fields, changed_set)
+                    # b37：写入前比对 base 与服务器当前值；不一致且客户端确实改成
+                    # 不同值时返回 field_conflict，由用户选择仍然覆盖/放弃修改。
+                    fields = self._apply_changed_fields(
+                        conn, room_key, existing, fields, changed_set, base, force)
                 else:
                     # 兼容 b30 及更早客户端：没有 changed 清单，继续三路合并。
-                    fields = self._merge_fields(room_key, existing, fields, base)
+                    fields = self._merge_fields(
+                        conn, room_key, existing, fields, base, force)
                 merged_media = self._merge_media(
                     conn, room_key, media, base_media, removed_media)
                 return self._update(conn, existing, room_key, fields, merged_media,
@@ -536,29 +598,93 @@ class HouseStore:
             if len(str(fields.get(key) or "")) > 500:
                 raise ValueError(f"{key} too long")
 
-    @staticmethod
-    def _apply_changed_fields(existing: sqlite3.Row,
-                              client: dict[str, Any],
-                              changed: set[str]) -> dict[str, Any]:
-        """b31 字段级写入：只覆盖 changed 中的字段，其余保留服务器当前值。
+    def _conflict_detail(self, conn, room_key: str, existing: sqlite3.Row,
+                         key: str, base_val: Any, client_val: Any,
+                         server_val: Any) -> dict[str, Any]:
+        """字段冲突明细：带“谁改的、什么时候、改成什么”。
 
-        同一字段被两台设备先后修改时，后到的一次覆盖先前值（last write wins）。
+        历史迁移数据可能只有 field_changes 没有 operator/ts，此时回退到房源行的
+        updated_by/updated_at，文案由客户端按“未知修改人”降级展示。
+        """
+        hist = conn.execute(
+            "SELECT fc.old_value, fc.new_value, le.ts, le.operator "
+            "FROM field_changes fc JOIN ledger_events le ON le.id=fc.event_id "
+            "WHERE le.room_key=? AND fc.field=? ORDER BY le.seq DESC LIMIT 1",
+            (room_key, key)).fetchone()
+        if hist is not None:
+            who = str(hist["operator"] or "")
+            when = str(hist["ts"] or "")
+            old_value = str(hist["old_value"] or "")
+            new_value = str(hist["new_value"] or "")
+        else:
+            who = str(existing["updated_by"] or "")
+            when = str(existing["updated_at"] or "")
+            old_value = _display(key, base_val)
+            new_value = _display(key, server_val)
+        return {
+            "field": key, "label": FIELD_LABELS.get(key, key),
+            "base": _display(key, base_val),
+            "client": _display(key, client_val),
+            "server": _display(key, server_val),
+            "serverOperator": who,
+            "serverUpdatedAt": when,
+            "serverOldValue": old_value,
+            "serverNewValue": new_value,
+            "serverRevision": int(existing["revision"]),
+        }
+
+    def _apply_changed_fields(self, conn, room_key: str, existing: sqlite3.Row,
+                              client: dict[str, Any], changed: set[str],
+                              base: dict[str, Any], force: bool = False) -> dict[str, Any]:
+        """字段级写入：只覆盖 changed 中的字段，其余保留服务器当前值。
+
+        base 是客户端编辑前的服务器快照。base 与服务器当前值一致 → 直接写；
+        不一致 → 说明另一台设备已经改过，返回 FieldConflict（force=True 才覆盖）。
         """
         merged: dict[str, Any] = {}
+        conflicts: list[dict[str, Any]] = []
         for key in ("roomNo", "tower", "landlord", "layout", "price",
                     "password", "remark", "status"):
-            merged[key] = client[key] if key in changed else existing[HouseStore._column(key)]
+            server_val = existing[HouseStore._column(key)]
+            client_val = client[key]
+            base_val = base.get(key, server_val)
+            if key not in changed:
+                merged[key] = server_val
+                continue
+            if force:
+                merged[key] = client_val
+                continue
+            # 客户端新值与服务器当前值相同：无需冲突，按服务器值收敛。
+            if client_val == server_val:
+                merged[key] = server_val
+                continue
+            # base 与服务器当前值一致：本次修改基于最新值，直接写。
+            if base_val == server_val:
+                merged[key] = client_val
+                continue
+            # 客户端没有真正改这个字段（仍在 changed 清单里）：保留服务器值。
+            if client_val == base_val:
+                merged[key] = server_val
+                continue
+            conflicts.append(self._conflict_detail(
+                conn, room_key, existing, key, base_val, client_val, server_val))
+            merged[key] = server_val
+        if conflicts:
+            raise FieldConflict(room_key, conflicts)
         return merged
 
-    @staticmethod
-    def _merge_fields(room_key: str, existing: sqlite3.Row,
-                      client: dict[str, Any], base: dict[str, Any]) -> dict[str, Any]:
+    def _merge_fields(self, conn, room_key: str, existing: sqlite3.Row,
+                      client: dict[str, Any], base: dict[str, Any],
+                      force: bool = False) -> dict[str, Any]:
         """三路字段级合并；同字段两边都改且不同时抛 FieldConflict。"""
         merged: dict[str, Any] = {}
         conflicts: list[dict[str, Any]] = []
         for key, client_val in client.items():
             server_val = existing[HouseStore._column(key)]
             base_val = base.get(key, server_val)
+            if force:
+                merged[key] = client_val
+                continue
             # 客户端没改（新值等于 base）→ 保留服务器当前值，避免旧快照回滚
             if client_val == base_val:
                 merged[key] = server_val
@@ -566,12 +692,8 @@ class HouseStore:
             elif server_val == base_val or client_val == server_val:
                 merged[key] = client_val
             else:
-                conflicts.append({
-                    "field": key, "label": FIELD_LABELS.get(key, key),
-                    "base": _display(key, base_val),
-                    "client": _display(key, client_val),
-                    "server": _display(key, server_val),
-                })
+                conflicts.append(self._conflict_detail(
+                    conn, room_key, existing, key, base_val, client_val, server_val))
                 merged[key] = server_val
         if conflicts:
             raise FieldConflict(room_key, conflicts)
@@ -753,10 +875,19 @@ class HouseStore:
             "VALUES (?,?,?,?,?,?,0)",
             (event_id, room_key, iso(now), operator, action, ""))
         for key, old_val, new_val in changes:
+            old_display = _display(key, old_val)
+            new_display = _display(key, new_val)
             conn.execute(
                 "INSERT INTO field_changes (event_id,field,old_value,new_value) "
                 "VALUES (?,?,?,?)",
-                (event_id, key, _display(key, old_val), _display(key, new_val)))
+                (event_id, key, old_display, new_display))
+            # 字段级审计独立于账本保留：硬删房源后 ledger_events 会清掉，
+            # house_audit_log 仍可用于追查“谁在什么时候把哪个字段改成了什么”。
+            conn.execute(
+                "INSERT INTO house_audit_log (event_id,room_key,field,old_value,"
+                "new_value,operator,ts,origin_device_id) VALUES (?,?,?,?,?,?,?,?)",
+                (event_id, room_key, key, old_display, new_display,
+                 operator, iso(now), origin_device_id))
         title, body = self._compose_update(room_key, changes, media_changed,
                                           operator, now)
         data = {"fieldChanges": [{"field": k, "oldValue": _display(k, o),
@@ -842,23 +973,259 @@ class HouseStore:
                 conn.execute("DELETE FROM field_changes WHERE event_id=?", (r["id"],))
             conn.execute("DELETE FROM ledger_events WHERE room_key=?", (room_key,))
             conn.execute("DELETE FROM media_refs WHERE room_key=?", (room_key,))
+            conn.execute("DELETE FROM media_hashes WHERE room_key=?", (room_key,))
             conn.execute("DELETE FROM houses WHERE room_key=?", (room_key,))
-            # 级联清理服务器磁盘上该房源的媒体实体
-            try:
-                self.media.delete_house_dir(room_key)
-            except Exception:
-                pass
             self._write_outbox(conn, event_id, room_key, action, operator, title, body,
                                {"deleted": True, "hardDelete": True,
                                 "notifyScope": notify_scope,
                                 "notifyUserToken": notify_user_token},
                                origin_device_id, now)
+            # 先提交数据库，再删磁盘：提交失败时房源与媒体都还在，不会出现
+            # “房源已删、媒体文件也没了、事务却回滚”的半截状态。删盘失败只留孤儿。
             conn.commit()
+            try:
+                self.media.delete_house_dir(room_key)
+            except Exception:
+                pass
             return {"ok": True, "roomKey": room_key, "hardDelete": True}
 
     # ------------------------------------------------------------------
     # 媒体
     # ------------------------------------------------------------------
+    def move_house(self, old_room_key: str, payload: dict[str, Any], operator: str,
+                   origin_device_id: str = "", force: bool = False,
+                   expected_revision: int | None = None,
+                   notify_scope: str = "all",
+                   notify_user_token: str = "") -> dict[str, Any]:
+        """原子改房号：同一房源行换 key，历史/媒体/哈希一起迁移，不新建再删旧。
+
+        文件系统先复制到新目录，数据库事务提交成功后再删旧目录；任一步失败都
+        保留旧房源旧目录，不会留下“服务器有新记录、旧记录还在”的僵尸房源。
+        """
+        old_key = str(old_room_key or "").strip()
+        new_key = str(payload.get("roomKey") or "").strip()
+        if not old_key or not new_key:
+            raise ValueError("roomKey required")
+        if old_key == new_key:
+            raise ValueError("new roomKey must differ from old")
+        fields = {
+            "roomNo": str(payload.get("roomNo") or new_key),
+            "tower": int(payload.get("tower") or 1),
+            "landlord": str(payload.get("landlord") or ""),
+            "layout": str(payload.get("layout") or ""),
+            "price": int(payload.get("price") or 0),
+            "password": str(payload.get("password") or ""),
+            "remark": str(payload.get("remark") or ""),
+            "status": str(payload.get("status") or "available"),
+        }
+        self._validate_fields(new_key, fields)
+        media = payload.get("media") or []
+        base = payload.get("base") if isinstance(payload.get("base"), dict) else None
+        changed_fields = payload.get("changed")
+        changed_set: set[str] | None = None
+        if isinstance(changed_fields, list):
+            allowed = {"roomNo", "tower", "landlord", "layout", "price",
+                       "password", "remark", "status"}
+            changed_set = {str(x) for x in changed_fields if str(x) in allowed}
+        base_media = payload.get("baseMedia") if isinstance(payload.get("baseMedia"), list) else None
+        removed_media = {
+            str(x) for x in (payload.get("removedMedia") or []) if str(x or "")
+        }
+        with self._lock:
+            conn = self._conn
+            existing = conn.execute(
+                "SELECT * FROM houses WHERE room_key=?", (old_key,)).fetchone()
+            if existing is None:
+                raise HouseNotFound(old_key)
+            if bool(existing["is_deleted"]):
+                raise ValueError("cannot rename a deleted house")
+            if expected_revision is not None and int(existing["revision"]) != int(expected_revision):
+                raise RevisionConflict(old_key, int(expected_revision), int(existing["revision"]))
+            target = conn.execute(
+                "SELECT * FROM houses WHERE room_key=?", (new_key,)).fetchone()
+            if target is not None:
+                raise DuplicateHouse(new_key, self._row_to_dict(target))
+            if base is not None and changed_set is not None:
+                fields = self._apply_changed_fields(
+                    conn, old_key, existing, fields, changed_set, base, force)
+            elif base is not None:
+                fields = self._merge_fields(
+                    conn, old_key, existing, fields, base, force)
+            merged_media = self._merge_media(
+                conn, old_key, media, base_media, removed_media)
+            # 改号前所有媒体引用必须仍在旧目录里，避免把半上传文件搬过去。
+            for m in merged_media:
+                key = str(m.get("objectKey") or "")
+                if not key.startswith(f"houses/{ms.safe_room_key(old_key)}/"):
+                    raise ValueError(f"media not in old room directory: {key}")
+                if self.media.read_house_media(old_key, key.split("/", 2)[2]) is None:
+                    raise ValueError(f"media file not found: {key}")
+            try:
+                self.media.copy_house_dir(old_key, new_key)
+            except ValueError:
+                raise
+            now = now_local()
+            event_id = "ev_" + secrets.token_hex(10)
+            try:
+                old_rev = int(existing["revision"])
+                new_rev = old_rev + 1
+                # 1) 房号主键换名（同一行，修订号 +1）
+                conn.execute(
+                    "UPDATE houses SET room_key=?,room_no=?,tower=?,landlord=?,layout=?,"
+                    "price=?,password=?,remark=?,status=?,revision=?,updated_at=?,updated_by=? "
+                    "WHERE room_key=?",
+                    (new_key, fields["roomNo"], fields["tower"], fields["landlord"],
+                     fields["layout"], fields["price"], fields["password"],
+                     fields["remark"], fields["status"], new_rev, iso(now), operator,
+                     old_key))
+                # 2) 账本/outbox 的 room_key 一并迁到新 key，历史不丢
+                conn.execute("UPDATE ledger_events SET room_key=? WHERE room_key=?",
+                             (new_key, old_key))
+                conn.execute("UPDATE outbox SET room_key=? WHERE room_key=?",
+                             (new_key, old_key))
+                conn.execute("UPDATE media_hashes SET room_key=? WHERE room_key=?",
+                             (new_key, old_key))
+                for h in conn.execute(
+                        "SELECT id,file_name FROM media_hashes WHERE room_key=?",
+                        (new_key,)).fetchall():
+                    conn.execute(
+                        "UPDATE media_hashes SET object_key=? WHERE id=?",
+                        (f"houses/{ms.safe_room_key(new_key)}/{h['file_name']}",
+                         h["id"]))
+                # 3) 媒体引用改写 objectKey 前缀；file_name/kind/sort 保持不变
+                conn.execute("DELETE FROM media_refs WHERE room_key=?", (old_key,))
+                for idx, m in enumerate(merged_media):
+                    old_obj = str(m.get("objectKey") or "")
+                    fn = str(m.get("fileName") or old_obj.rsplit("/", 1)[-1])
+                    new_obj = f"houses/{ms.safe_room_key(new_key)}/{fn}"
+                    conn.execute(
+                        "INSERT INTO media_refs (room_key,object_key,file_name,kind,sort_order) "
+                        "VALUES (?,?,?,?,?)",
+                        (new_key, new_obj, fn, str(m.get("kind") or "image"), idx))
+                # 4) 字段 diff + 审计 + 账本事件
+                old_values = {
+                    "roomNo": existing["room_no"], "tower": int(existing["tower"]),
+                    "landlord": existing["landlord"], "layout": existing["layout"],
+                    "price": int(existing["price"]), "password": existing["password"],
+                    "remark": existing["remark"], "status": existing["status"],
+                }
+                changes = []
+                for key, new_val in fields.items():
+                    if old_values[key] != new_val:
+                        changes.append((key, old_values[key], new_val))
+                # 房号主键本身也计入审计（即使 roomNo 字段恰好没变）
+                changes.append(("roomKey", old_key, new_key))
+                conn.execute(
+                    "INSERT INTO ledger_events (id,room_key,ts,operator,action,detail,migrated) "
+                    "VALUES (?,?,?,?,?,?,0)",
+                    (event_id, new_key, iso(now), operator, "修改房号",
+                     f"{old_key} → {new_key}"))
+                for key, old_val, new_val in changes:
+                    old_display = _display(key, old_val) if key != "roomKey" else str(old_val)
+                    new_display = _display(key, new_val) if key != "roomKey" else str(new_val)
+                    conn.execute(
+                        "INSERT INTO field_changes (event_id,field,old_value,new_value) "
+                        "VALUES (?,?,?,?)",
+                        (event_id, key, old_display, new_display))
+                    conn.execute(
+                        "INSERT INTO house_audit_log (event_id,room_key,field,old_value,"
+                        "new_value,operator,ts,origin_device_id) VALUES (?,?,?,?,?,?,?,?)",
+                        (event_id, new_key, key, old_display, new_display,
+                         operator, iso(now), origin_device_id))
+                title = f"房源改号 · {old_key} → {new_key}"
+                body = f"{operator} 将 {old_key} 改为 {new_key}（{human_time(now)}）"
+                data = {"renamedFrom": old_key, "renamedTo": new_key,
+                        "fieldChanges": [{"field": k, "oldValue": (
+                            _display(k, o) if k != "roomKey" else str(o)),
+                            "newValue": (_display(k, n) if k != "roomKey" else str(n))}
+                            for k, o, n in changes],
+                        "mediaChanged": True,
+                        "notifyScope": notify_scope,
+                        "notifyUserToken": notify_user_token}
+                self._write_outbox(conn, event_id, new_key, "修改房号", operator,
+                                   title, body, data, origin_device_id, now)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                # 数据库未提交：删掉刚复制的新目录，旧目录/旧房源完全不动
+                try:
+                    self.media.delete_house_dir(new_key)
+                except Exception:
+                    pass
+                raise
+            # 5) 提交成功后再删旧目录；失败只留孤儿，不影响房源
+            try:
+                self.media.delete_house_dir(old_key)
+            except Exception:
+                pass
+            return self.get_house(new_key)  # type: ignore[return-value]
+
+    def save_media_upload(self, room_key: str, file_name: str, src, length: int,
+                          kind: str = "image", sha256: str = "",
+                          allow_unknown_ext: bool = True) -> dict[str, Any]:
+        """上传并登记媒体哈希：同房源同内容幂等去重，返回既有引用。
+
+        上传仍会完整接收 body（保证 HTTP keep-alive 正常），但落盘后会比对
+        media_hashes；命中同房源同 SHA-256 时删除本次临时落盘文件，返回旧引用。
+        """
+        outcome = self.media.save_house_media_stream_hashed(
+            room_key, file_name, src, length,
+            allow_unknown_ext=allow_unknown_ext, kind=kind,
+            expected_sha256=sha256)
+        actual = str(outcome["sha256"])
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT file_name, object_key FROM media_hashes "
+                "WHERE room_key=? AND sha256=?", (room_key, actual)).fetchone()
+            if row is not None:
+                existing_name = str(row["file_name"])
+                if self.media.house_path(room_key, existing_name).is_file():
+                    try:
+                        self.media.delete_house_media(room_key, str(outcome["fileName"]))
+                    except OSError:
+                        pass
+                    return {"objectKey": str(row["object_key"]), "fileName": existing_name,
+                            "sha256": actual, "size": int(outcome["size"]),
+                            "deduplicated": True}
+                self._conn.execute(
+                    "DELETE FROM media_hashes WHERE room_key=? AND sha256=?",
+                    (room_key, actual))
+            self._conn.execute(
+                "INSERT INTO media_hashes (room_key,sha256,file_name,object_key,size,created_at) "
+                "VALUES (?,?,?,?,?,?)",
+                (room_key, actual, outcome["fileName"], outcome["objectKey"],
+                 int(outcome["size"]), iso(now_local())))
+            self._conn.commit()
+        return {**outcome, "deduplicated": False}
+
+    def delete_media_ref_and_file(self, room_key: str, file_name: str) -> bool:
+        """删除媒体：先提交 DB 引用/哈希删除，再删磁盘文件，避免坏引用。
+
+        返回是否真的删了磁盘文件（幂等：文件不存在也算成功）。
+        """
+        name = self.media.safe_file_name(file_name)
+        if not name:
+            return False
+        rel = self.media.rel_house(room_key, name)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT object_key FROM media_refs WHERE room_key=? AND file_name=?",
+                (room_key, name)).fetchone()
+            if row is not None:
+                self._conn.execute(
+                    "DELETE FROM media_refs WHERE room_key=? AND object_key=?",
+                    (room_key, row["object_key"]))
+            self._conn.execute(
+                "DELETE FROM media_hashes WHERE room_key=? AND (file_name=? OR object_key=?)",
+                (room_key, name, rel))
+            self._conn.commit()
+        # DB 已经不再引用该文件；删盘失败只会留下孤儿，由孤儿清理兜底。
+        try:
+            self.media.delete_house_media(room_key, name)
+        except OSError:
+            pass
+        return True
+
     def _replace_media(self, conn, room_key: str, media: list[dict[str, Any]]) -> None:
         # 落库前校验新目录引用：houses/<roomKey>/<file> 必须真实存在。
         # 历史迁移数据里的 h/ 前缀（旧 COS 对象键）不在此列，保留兼容。

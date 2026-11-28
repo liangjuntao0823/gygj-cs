@@ -749,7 +749,7 @@ final class NotifyHub: ObservableObject {
     @Published var username = ""
     @Published var devices: [NotifyHubDevice] = []
     @Published var events: [NotifyHubEvent] = []
-    @Published var prefs = NotifyHubPrefs(enabled: true, modules: ["meter": true, "house": true, "todo": true])
+    @Published var prefs = NotifyHubPrefs(enabled: true, modules: ["meter": true, "house": true, "todo": true, "business": true])
     @Published var busy = false
     @Published var statusText: String?
     @Published var lastSyncAt: Date?
@@ -768,6 +768,7 @@ final class NotifyHub: ObservableObject {
     var meterModuleEnabled: Bool { prefs.modules?["meter"] ?? true }
     var houseModuleEnabled: Bool { prefs.modules?["house"] ?? true }
     var todoModuleEnabled: Bool { prefs.modules?["todo"] ?? true }
+    var businessModuleEnabled: Bool { prefs.modules?["business"] ?? true }
 
     /// 与电表云端值守共用同一台服务器（8082 同进程挂载 /api/notify），地址在「设置 → 云端配置」里改
     var endpoint: String {
@@ -952,11 +953,12 @@ final class NotifyHub: ObservableObject {
         }
     }
 
-    /// 总开关 / 电表 / 房源 / 待办模块开关；先乐观更新再以服务器档案为准回滚
+    /// 总开关 / 电表 / 房源 / 待办 / 经营模块开关；先乐观更新再以服务器档案为准回滚
     func updatePrefs(channelEnabled: Bool? = nil,
                      meterEnabled: Bool? = nil,
                      houseEnabled: Bool? = nil,
-                     todoEnabled: Bool? = nil) async {
+                     todoEnabled: Bool? = nil,
+                     businessEnabled: Bool? = nil) async {
         var body: [String: Any] = [:]
         if let channelEnabled {
             body["enabled"] = channelEnabled
@@ -966,6 +968,7 @@ final class NotifyHub: ObservableObject {
         if let meterEnabled { modules["meter"] = meterEnabled }
         if let houseEnabled { modules["house"] = houseEnabled }
         if let todoEnabled { modules["todo"] = todoEnabled }
+        if let businessEnabled { modules["business"] = businessEnabled }
         if !modules.isEmpty {
             body["modules"] = modules
             var current = prefs.modules ?? [:]
@@ -989,6 +992,22 @@ final class NotifyHub: ObservableObject {
         do {
             _ = try await request("reminders", method: "POST", body: [
                 "source": HouseRemoteClient.shared.originDeviceId,
+                "reminders": reminders
+            ])
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    /// 经营提醒：只上传提醒清单（房号文案/到点时间），不上传经营台账。
+    /// source 与待办共用设备标识；notify hub 内部按 source 分别替换，互不覆盖。
+    func replaceBusinessReminders(_ reminders: [[String: Any]]) async -> String? {
+        guard isBound else { return "推送通道未绑定" }
+        do {
+            _ = try await request("reminders", method: "POST", body: [
+                "source": HouseRemoteClient.shared.originDeviceId,
+                "module": "business",
                 "reminders": reminders
             ])
             return nil

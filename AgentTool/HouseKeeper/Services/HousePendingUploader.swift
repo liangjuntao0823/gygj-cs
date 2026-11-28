@@ -26,12 +26,14 @@ struct HousePendingChange: Codable, Equatable {
 }
 
 enum HousePendingRegistry {
-    static let pendingKey = "house.pending.roomKeys.v1"
-    private static let changesKey = "house.pending.changes.v1"
+    // 账号隔离：切账号后不能继承上一个账号的待传队列，否则会把 A 的改动推到 B 的房源库。
+    static var pendingKey: String { "house.pending.roomKeys.v1." + CloudUser.safeName }
+    private static var changesKey: String { "house.pending.changes.v1." + CloudUser.safeName }
     private static let legacyKey = "house_sync_failed_keys"
     static let didChange = Notification.Name("housePendingRegistryChanged")
 
     static func keys() -> Set<String> {
+        migrateAccountScopeIfNeeded()
         migrateLegacyIfNeeded()
         var set = Set(UserDefaults.standard.stringArray(forKey: pendingKey) ?? [])
         // 以 keys 为权威，同时兜底 changes 里残留的房号，避免两处漂移
@@ -97,6 +99,25 @@ enum HousePendingRegistry {
         NotificationCenter.default.post(name: didChange, object: nil)
     }
 
+    /// b37：改房号时把待补传的房号与改动明细从旧 key 迁到新 key。
+    static func moveRoom(from oldKey: String, to newKey: String) {
+        guard !oldKey.isEmpty, !newKey.isEmpty, oldKey != newKey else { return }
+        var set = keys()
+        guard set.contains(oldKey) else { return }
+        set.remove(oldKey)
+        set.insert(newKey)
+        UserDefaults.standard.set(Array(set), forKey: pendingKey)
+        var map = changes()
+        for i in map.indices where map[i].roomKey == oldKey {
+            let old = map[i]
+            map[i] = HousePendingChange(roomKey: newKey, action: old.action,
+                                        detail: old.detail, updatedAt: old.updatedAt,
+                                        changedFields: old.changedFields)
+        }
+        saveChanges(map)
+        NotificationCenter.default.post(name: didChange, object: nil)
+    }
+
     private static func changes() -> [HousePendingChange] {
         guard let data = UserDefaults.standard.data(forKey: changesKey),
               let list = try? JSONDecoder().decode([HousePendingChange].self, from: data) else { return [] }
@@ -107,6 +128,23 @@ enum HousePendingRegistry {
         if let data = try? JSONEncoder().encode(list) {
             UserDefaults.standard.set(data, forKey: changesKey)
         }
+    }
+
+    /// 老版本待传队列是无账号前缀的；升级后首次运行迁到当前账号键。
+    private static func migrateAccountScopeIfNeeded() {
+        let d = UserDefaults.standard
+        let marker = "house.pending.accountMigrated.v1." + CloudUser.safeName
+        guard !d.bool(forKey: marker) else { return }
+        let oldPending = "house.pending.roomKeys.v1"
+        let oldChanges = "house.pending.changes.v1"
+        if d.stringArray(forKey: pendingKey) == nil,
+           let old = d.stringArray(forKey: oldPending) {
+            d.set(old, forKey: pendingKey)
+        }
+        if d.data(forKey: changesKey) == nil, let old = d.data(forKey: oldChanges) {
+            d.set(old, forKey: changesKey)
+        }
+        d.set(true, forKey: marker)
     }
 
     /// 一次性把旧「账本未同步」标记键并入新键，随后旧键清空
@@ -226,7 +264,8 @@ final class HousePendingUploader {
         guard !items.isEmpty else { return [] }
         var uploadedRooms = Set<String>()
         for item in items {
-            let localURL = MediaStore.url(for: item.fileName, roomKey: item.roomKey)
+            let localKey = item.localRoomKey ?? item.roomKey
+            let localURL = MediaStore.url(for: item.fileName, roomKey: localKey)
             guard FileManager.default.fileExists(atPath: localURL.path),
                   let data = try? Data(contentsOf: localURL) else {
                 HouseMediaUploadQueue.remove(roomKey: item.roomKey, fileName: item.fileName)

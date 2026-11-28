@@ -86,11 +86,31 @@ final class HouseSyncEngine: ObservableObject {
     /// 手动刷新用它做恢复确认；自动对账只跳过，不弹窗、不自动带回。
     @Published private(set) var hiddenCloudCount = 0
 
-    private let topKey = "house.sync.topRevision.v1"
-    private let revMapKey = "house.sync.revMap.v1"
+    // 账号隔离：revMap/topRevision 必须跟 CloudUser.safeName 绑定；
+    // 否则切账号后会把上个账号的修订号当成自己的，漏拉/误判删除。
+    private var topKey: String { "house.sync.topRevision.v1." + CloudUser.safeName }
+    private var revMapKey: String { "house.sync.revMap.v1." + CloudUser.safeName }
     private let defaults = UserDefaults.standard
 
-    private init() {}
+    private init() {
+        Self.migrateAccountScopedKeys()
+    }
+
+    /// 老版本把 topRevision/revMap 存在无账号前缀的键里；升级后首次运行把当前账号
+    /// 的历史进度迁到新键，避免一升级就全量重拉或把待传改动当成“无修订号新房价”。
+    private static func migrateAccountScopedKeys() {
+        let d = UserDefaults.standard
+        let topLegacy = "house.sync.topRevision.v1"
+        let revLegacy = "house.sync.revMap.v1"
+        let topNew = "house.sync.topRevision.v1." + CloudUser.safeName
+        let revNew = "house.sync.revMap.v1." + CloudUser.safeName
+        if d.object(forKey: topNew) == nil, let old = d.object(forKey: topLegacy) {
+            d.set(old, forKey: topNew)
+        }
+        if d.object(forKey: revNew) == nil, let old = d.dictionary(forKey: revLegacy) {
+            d.set(old, forKey: revNew)
+        }
+    }
 
     // MARK: - 版本号管理
 
@@ -452,51 +472,62 @@ final class HouseSyncEngine: ObservableObject {
     ///   传 nil 表示全部。上传失败的媒体不应写进服务器，否则会在服务器留下 404 幽灵引用。
     @discardableResult
     func pushHouse(_ house: House, mediaFileNames: Set<String>? = nil,
-                   changedFields: Set<String>? = nil) async throws -> RemoteHouse {
-        let roomKey = house.mediaRoomKey
+                   changedFields: Set<String>? = nil,
+                   oldRoomKey: String? = nil, force: Bool = false) async throws -> RemoteHouse {
+        let newRoomKey = house.mediaRoomKey
+        // 改名时媒体先传到旧 key。服务器 move 会在同一事务里把整个目录/引用迁到新 key；
+        // 这样不会出现“新名已建、旧记录删失败”的僵尸房源。
+        let uploadRoomKey = (oldRoomKey?.isEmpty == false ? oldRoomKey! : newRoomKey)
         // 任何入口 pushHouse 都自动排除仍在待上传队列里的媒体：
         // 状态切换、批量导入等路径不会把“本地有、服务器还没有”的文件写进 media_refs。
         let pendingNames = Set(HouseMediaUploadQueue.pendingItems()
-            .filter { $0.roomKey == roomKey }
+            .filter { $0.roomKey == uploadRoomKey }
             .map { $0.fileName })
         let effectiveNames: Set<String>? = {
             if let mediaFileNames { return mediaFileNames.subtracting(pendingNames) }
             guard !pendingNames.isEmpty else { return nil }
             return Set(house.mediaItems.map { $0.fileName }).subtracting(pendingNames)
         }()
-        let mediaPayload = mediaArray(house, roomKey: roomKey, onlyNames: effectiveNames)
-        let base = HouseBaseSnapshotStore.load(roomKey)
+        let mediaPayload = mediaArray(house, roomKey: uploadRoomKey, onlyNames: effectiveNames)
+        let base = HouseBaseSnapshotStore.load(uploadRoomKey)
         let currentKeys = Set(mediaPayload.compactMap { $0["objectKey"] as? String })
         let removedKeys = (base?.mediaKeys ?? []).filter { !currentKeys.contains($0) }
         let payload = HouseSyncPayload(
-            roomKey: roomKey, roomNo: house.roomNo, tower: house.tower,
+            roomKey: newRoomKey, roomNo: house.roomNo, tower: house.tower,
             landlord: house.landlord, layout: house.layout, price: house.price,
             password: house.password, remark: house.remark,
             status: house.statusRaw, media: mediaPayload,
             base: base?.fields, baseMedia: base?.mediaKeys,
             removedMedia: removedKeys,
-            changedFields: changedFields.map { Array($0).sorted() })
-        let expected = revMap[roomKey]
+            changedFields: changedFields.map { Array($0).sorted() },
+            force: force)
+        let expected = revMap[uploadRoomKey]
         // 新增/本机从未拿到服务器修订号：按“创建”提交，服务器已同房号时直接拒绝，
         // 不能把别人的房源当成本机旧版本覆盖掉。
         let createOnly = (expected == nil)
         let remote: RemoteHouse
         do {
-            remote = try await HouseRemoteClient.shared.upsert(
-                payload, expectedRevision: expected, createOnly: createOnly)
+            if uploadRoomKey != newRoomKey {
+                remote = try await HouseRemoteClient.shared.moveHouse(
+                    oldRoomKey: uploadRoomKey, payload: payload,
+                    expectedRevision: expected)
+            } else {
+                remote = try await HouseRemoteClient.shared.upsert(
+                    payload, expectedRevision: expected, createOnly: createOnly)
+            }
         } catch let error as HouseAPIError where error.fieldConflict {
             // 同字段两边都改：服务器拒绝覆盖并返回明细。本机改动保留，但不再自动重试，
             // 避免每轮补传都撞同一冲突；提示用户按明细决定保留哪边。
             let lines = error.fieldConflicts.map { c in
-                "\(c["label"] ?? c["field"] ?? "字段")：服务器「\(c["server"] ?? "")」/ 本机「\(c["client"] ?? "")」"
+                "\(c.displayLabel)：服务器「\(c.server ?? "")」/ 本机「\(c.client ?? "")」（\(c.whoText)）"
             }.joined(separator: "；")
             BackupLogStore.log(category: "房源", action: "字段冲突", result: "冲突",
                                detail: lines.isEmpty ? error.message : lines,
-                               room: roomKey, cloud: true)
+                               room: newRoomKey, cloud: true)
             HouseActionNotifier.shared.send(
-                key: "fieldconflict.\(roomKey)",
+                key: "fieldconflict.\(newRoomKey)",
                 title: "有字段被其他设备改过",
-                body: "\(roomKey) 本次未上传：\(lines.isEmpty ? "同字段冲突" : lines)",
+                body: "\(newRoomKey) 本次未上传：\(lines.isEmpty ? "同字段冲突" : lines)",
                 silent: true)
             throw error
         } catch let error as HouseAPIError where error.revisionConflict {
@@ -504,31 +535,42 @@ final class HouseSyncEngine: ObservableObject {
             // 不能用 try? 把「404 = 服务器确实已删」和「网络错误 = 不知道」混成 nil，
             // 否则一次弱网抖动就会被 UI 当成服务器已删，诱导用户彻底删本机房源。
             do {
-                if let fresh = try await HouseRemoteClient.shared.getHouse(roomKey) {
-                    setServerRevision(fresh.revision, forKey: roomKey)
+                if let fresh = try await HouseRemoteClient.shared.getHouse(uploadRoomKey) {
+                    setServerRevision(fresh.revision, forKey: uploadRoomKey)
                     setTop(max(topRevision, fresh.revision))
                     HouseBaseSnapshotStore.save(fresh)
                     BackupLogStore.log(category: "房源", action: "同步冲突", result: "冲突",
                                        detail: "服务器已更新到修订 \(fresh.revision)；本机改动保留，下一次提交按字段合并",
-                                       room: roomKey, cloud: true)
+                                       room: uploadRoomKey, cloud: true)
                 } else {
-                    HouseServerMissingStore.mark(roomKey)
+                    HouseServerMissingStore.mark(uploadRoomKey)
                     BackupLogStore.log(category: "房源", action: "同步冲突", result: "冲突",
                                        detail: "服务器已无此房源（可能被其他设备删除）；本机改动保留，可在详情页彻底删除本机",
-                                       room: roomKey, cloud: true)
+                                       room: uploadRoomKey, cloud: true)
                 }
             } catch {
                 // 网络/鉴权失败：状态未知，不标记服务器删除，交给下一轮补传
                 BackupLogStore.log(category: "房源", action: "同步冲突", result: "待重试",
                                    detail: "冲突后无法确认服务器状态（\(error.localizedDescription)），本机改动保留，稍后自动重试",
-                                   room: roomKey, cloud: true)
+                                   room: uploadRoomKey, cloud: true)
             }
             throw error
         }
-        setServerRevision(remote.revision, forKey: roomKey)
+        if uploadRoomKey != newRoomKey {
+            // 本地索引整体从旧 key 切到新 key，失败补传/媒体重试不会回到已删目录。
+            HouseBaseSnapshotStore.remove(uploadRoomKey)
+            HouseServerMissingStore.remove(uploadRoomKey)
+            HouseMediaUploadQueue.moveRoom(from: uploadRoomKey, to: newRoomKey)
+            HouseMediaNameMap.moveRoom(from: uploadRoomKey, to: newRoomKey)
+            HousePendingRegistry.moveRoom(from: uploadRoomKey, to: newRoomKey)
+            HouseLocalDeletionStore.remove(uploadRoomKey)
+            UnreadCloudHouseStore.clear(uploadRoomKey)
+            removeServerRevision(forKey: uploadRoomKey)
+        }
+        setServerRevision(remote.revision, forKey: newRoomKey)
         setTop(max(topRevision, remote.revision))
         HouseBaseSnapshotStore.save(remote)
-        HouseServerMissingStore.remove(roomKey)
+        HouseServerMissingStore.remove(newRoomKey)
         return remote
     }
 

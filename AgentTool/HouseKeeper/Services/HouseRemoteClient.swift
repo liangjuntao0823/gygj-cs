@@ -7,6 +7,7 @@
 //  复用：服务器地址 NotifyHub.shared.endpoint、租户令牌 MeterCloudSync.shared.token。
 //
 
+import CryptoKit
 import Foundation
 
 // MARK: - 服务器 DTO
@@ -56,6 +57,10 @@ struct RemoteHouseList: Codable {
     let topRevision: Int
     let count: Int
     let houses: [RemoteHouse]
+    let total: Int?
+    let page: Int?
+    let pageSize: Int?
+    let hasMore: Bool?
 }
 
 struct RemoteLedgerList: Codable {
@@ -160,6 +165,27 @@ struct RemoteOrphanSkip: Codable, Hashable {
     let reason: String
 }
 
+struct HouseFieldConflict: Codable, Hashable, Identifiable {
+    let field: String
+    let label: String?
+    let base: String?
+    let client: String?
+    let server: String?
+    let serverOperator: String?
+    let serverUpdatedAt: String?
+    let serverOldValue: String?
+    let serverNewValue: String?
+    let serverRevision: Int?
+
+    var id: String { field }
+    var displayLabel: String { (label?.isEmpty == false ? label! : field) }
+    var whoText: String {
+        let who = (serverOperator?.isEmpty == false ? serverOperator! : "未知修改人")
+        let when = (serverUpdatedAt?.isEmpty == false ? serverUpdatedAt! : "时间未知")
+        return "\(who) 于 \(when)"
+    }
+}
+
 struct HouseAPIError: LocalizedError {
     let message: String
     /// 服务器已识别令牌，但该用户未被授权访问房源库（403）；此类错误不应自动重试
@@ -170,11 +196,11 @@ struct HouseAPIError: LocalizedError {
     let duplicateRoom: Bool
     /// 字段级合并冲突：服务器同一字段也被其他设备改成了不同值
     let fieldConflict: Bool
-    let fieldConflicts: [[String: String]]
+    let fieldConflicts: [HouseFieldConflict]
 
     init(message: String, forbidden: Bool = false, revisionConflict: Bool = false,
          duplicateRoom: Bool = false, fieldConflict: Bool = false,
-         fieldConflicts: [[String: String]] = []) {
+         fieldConflicts: [HouseFieldConflict] = []) {
         self.message = message
         self.forbidden = forbidden
         self.revisionConflict = revisionConflict
@@ -270,15 +296,37 @@ final class HouseRemoteClient {
 
     // MARK: 读
 
-    /// 增量拉取：since 为本地已见最高修订号，只返回之后变化的房源
+    /// 房源清单：服务端分页，客户端循环拉到 hasMore=false；顶层仍是合并后的完整清单。
+    /// 单页上限 500，默认 200，避免一次把媒体引用 JSON 拉成超大响应。
     func listHouses(since: Int? = nil) async throws -> RemoteHouseList {
-        var path = "/api/house/houses"
-        if let since { path += "?since=\(since)" }
-        let (data, http) = try await makeRequest(path, method: "GET")
-        guard http.statusCode == 200 else {
-            throw HouseAPIError(message: "读取房源失败（服务器 \(http.statusCode)）")
+        var all: [RemoteHouse] = []
+        var top = 0
+        var total = 0
+        var page = 1
+        var firstServerTime: String?
+        while true {
+            var comps = URLComponents()
+            comps.queryItems = [URLQueryItem(name: "page", value: String(page)),
+                                URLQueryItem(name: "pageSize", value: "200")]
+            if let since { comps.queryItems?.append(URLQueryItem(name: "since", value: String(since))) }
+            let query = comps.percentEncodedQuery.map { "?" + $0 } ?? ""
+            let path = "/api/house/houses" + query
+            let (data, http) = try await makeRequest(path, method: "GET")
+            guard http.statusCode == 200 else {
+                throw HouseAPIError(message: "读取房源失败（服务器 \(http.statusCode)）")
+            }
+            let part = try decode(RemoteHouseList.self, data: data)
+            if firstServerTime == nil { firstServerTime = part.serverTime }
+            top = max(top, part.topRevision)
+            total = part.total ?? part.count
+            all.append(contentsOf: part.houses)
+            guard part.hasMore == true, !part.houses.isEmpty, page < 20 else { break }
+            page += 1
         }
-        return try decode(RemoteHouseList.self, data: data)
+        return RemoteHouseList(ok: true, serverTime: firstServerTime,
+                               topRevision: top, count: all.count, houses: all,
+                               total: total, page: 1, pageSize: all.count,
+                               hasMore: false)
     }
 
     func getHouse(_ roomKey: String) async throws -> RemoteHouse? {
@@ -413,10 +461,12 @@ final class HouseRemoteClient {
             }
         }
 
+        let sha = SHA256.hash(data: uploadData).map { String(format: "%02x", $0) }.joined()
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.timeoutInterval = 300
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        req.setValue(sha, forHTTPHeaderField: "X-Content-SHA256")
         // HTTP 头只能是 ASCII：中文房号/文件名的原始值会被 URLSession 截断成 ASCII 前缀
         //（实测 1-1234测试-... → 服务端只收到 1-1234）。这里百分号编码，服务端 unquote 还原，
         // 保证落盘名与客户端账本引用一致。
@@ -521,10 +571,12 @@ final class HouseRemoteClient {
               let url = URL(string: "/api/house/backups", relativeTo: base) else {
             throw HouseAPIError(message: "服务器地址无效")
         }
+        let sha = SHA256.hash(data: uploadData).map { String(format: "%02x", $0) }.joined()
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.timeoutInterval = 300
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        req.setValue(sha, forHTTPHeaderField: "X-Content-SHA256")
         req.setValue(name, forHTTPHeaderField: "X-Backup-Name")
         req.setValue(isAuto ? "1" : "0", forHTTPHeaderField: "X-Is-Auto")
         if let t = token, !t.isEmpty {
@@ -889,13 +941,8 @@ final class HouseRemoteClient {
                                    revisionConflict: true)
             }
             if r.error == "field_conflict" {
-                let conflicts = (r.conflicts ?? []).compactMap { c -> [String: String]? in
-                    guard let field = c["field"] else { return nil }
-                    return ["field": field, "label": c["label"] ?? field,
-                            "base": c["base"] ?? "", "client": c["client"] ?? "",
-                            "server": c["server"] ?? ""]
-                }
-                let text = conflicts.map { "\($0["label"] ?? ""): 你填 \($0["client"] ?? "")，服务器已改为 \($0["server"] ?? "")" }
+                let conflicts = r.conflicts ?? []
+                let text = conflicts.map { "\($0.displayLabel): 你填 \($0.client ?? "")，服务器已改为 \($0.server ?? "")（\($0.whoText)）" }
                     .joined(separator: "；")
                 throw HouseAPIError(message: text.isEmpty ? "同一字段已被其他设备修改，请刷新后重试" : text,
                                    fieldConflict: true, fieldConflicts: conflicts)
@@ -948,12 +995,7 @@ final class HouseRemoteClient {
                 let text = item.detail ?? "保存失败"
                 let err: HouseAPIError
                 if item.error == "field_conflict" {
-                    let conflicts = (item.conflicts ?? []).compactMap { c -> [String: String]? in
-                        guard let field = c["field"] else { return nil }
-                        return ["field": field, "label": c["label"] ?? field,
-                                "base": c["base"] ?? "", "client": c["client"] ?? "",
-                                "server": c["server"] ?? ""]
-                    }
+                    let conflicts = item.conflicts ?? []
                     err = HouseAPIError(message: text, fieldConflict: true,
                                         fieldConflicts: conflicts)
                 } else if item.error == "revision_conflict" {
@@ -968,6 +1010,53 @@ final class HouseRemoteClient {
             }
         }
         return outcomes
+    }
+
+    /// 原子改房号：服务器同一房源行换 key，历史/媒体/哈希一起迁移。
+    func moveHouse(oldRoomKey: String, payload: HouseSyncPayload,
+                   expectedRevision: Int?) async throws -> RemoteHouse {
+        var body = payload.json
+        body["operator"] = operatorName
+        body["originDeviceId"] = originDeviceId
+        if let expectedRevision { body["expectedRevision"] = expectedRevision }
+        let path = "/api/house/houses/\(encodedRoomKey(oldRoomKey))/move"
+        let (data, http) = try await makeRequest(path, method: "POST", body: body)
+        guard http.statusCode == 200 else {
+            if http.statusCode == 409 {
+                let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                let err = obj?["error"] as? String
+                if err == "field_conflict" {
+                    let conflicts = (obj?["conflicts"] as? [[String: Any]] ?? []).compactMap { c -> HouseFieldConflict? in
+                        guard let field = c["field"] as? String else { return nil }
+                        return HouseFieldConflict(field: field, label: c["label"] as? String,
+                                                  base: c["base"] as? String,
+                                                  client: c["client"] as? String,
+                                                  server: c["server"] as? String,
+                                                  serverOperator: c["serverOperator"] as? String,
+                                                  serverUpdatedAt: c["serverUpdatedAt"] as? String,
+                                                  serverOldValue: c["serverOldValue"] as? String,
+                                                  serverNewValue: c["serverNewValue"] as? String,
+                                                  serverRevision: c["serverRevision"] as? Int)
+                    }
+                    throw HouseAPIError(message: "同一字段已被其他设备修改",
+                                        fieldConflict: true, fieldConflicts: conflicts)
+                }
+                if err == "duplicate_room" {
+                    throw HouseAPIError(message: obj?["detail"] as? String ?? "该房号已存在",
+                                        duplicateRoom: true)
+                }
+                if err == "revision_conflict" {
+                    throw HouseAPIError(message: obj?["detail"] as? String ?? "房源已被其他设备改过，请刷新后重试",
+                                        revisionConflict: true)
+                }
+            }
+            throw HouseAPIError(message: "房号迁移失败（服务器 \(http.statusCode)）")
+        }
+        let result = try decode(HouseWriteResult.self, data: data)
+        guard let r = result.results?.first, r.ok == true, let house = r.house else {
+            throw HouseAPIError(message: "服务器未回写房源数据")
+        }
+        return house
     }
 
     /// 硬删房源（服务器库物理移除，不进回收站）；成功只校验状态码，不再解码房源体
@@ -1027,7 +1116,7 @@ private struct WriteItem: Codable {
     let error: String?
     let detail: String?
     let house: RemoteHouse?
-    let conflicts: [[String: String]]?
+    let conflicts: [HouseFieldConflict]?
 }
 
 private struct RemoteMediaUpload: Codable {
@@ -1058,6 +1147,8 @@ struct HouseSyncPayload {
     /// b31：本次真正改动过的字段名（roomNo/tower/landlord/layout/price/password/remark/status）。
     /// 服务器只覆盖清单里的字段，其余保留服务器当前值；同字段后写入者优先。
     var changedFields: [String]? = nil
+    /// b37：用户已看过字段冲突明细并选择“仍然覆盖”
+    var force: Bool = false
 
     var json: [String: Any] {
         var d: [String: Any] = ["roomKey": roomKey, "roomNo": roomNo, "tower": tower,
@@ -1068,6 +1159,7 @@ struct HouseSyncPayload {
         if let baseMedia { d["baseMedia"] = baseMedia }
         if let removedMedia, !removedMedia.isEmpty { d["removedMedia"] = removedMedia }
         if let changedFields { d["changed"] = changedFields }
+        if force { d["force"] = true }
         return d
     }
 }

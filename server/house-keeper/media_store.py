@@ -21,6 +21,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import secrets
 from pathlib import Path
@@ -175,6 +176,74 @@ class MediaStore:
             raise
         return self.rel_house(room_key, fn)
 
+    def save_house_media_stream_hashed(self, room_key: str, file_name: str, src,
+                                       length: int, allow_unknown_ext: bool = False,
+                                       kind: str = "image",
+                                       expected_sha256: str = "") -> dict[str, Any]:
+        """流式落盘并计算 SHA-256；用于媒体幂等与同房源内容去重。
+
+        返回 rel/objectKey、服务器落盘名、sha256、size；若请求头带了
+        X-Content-SHA256 且与实算不一致，直接拒绝，避免客户端/传输损坏。
+        """
+        fn = safe_file_name(file_name)
+        if not fn:
+            raise ValueError("invalid media file name")
+        if not allow_unknown_ext and _ext(fn) not in _MEDIA_EXTS:
+            raise ValueError("unsupported media extension")
+        fn = self.unique_house_file_name(room_key, fn, kind=kind)
+        path = self.house_path(room_key, fn)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".part")
+        remaining = max(0, int(length))
+        digest = hashlib.sha256()
+        written = 0
+        try:
+            with open(tmp, "wb") as f:
+                while remaining > 0:
+                    chunk = src.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    digest.update(chunk)
+                    written += len(chunk)
+                    remaining -= len(chunk)
+            if remaining != 0:
+                raise ValueError("incomplete media body")
+            actual = digest.hexdigest()
+            if expected_sha256 and expected_sha256.lower() != actual:
+                raise ValueError("sha256 mismatch")
+            tmp.replace(path)
+        except Exception:
+            try:
+                tmp.unlink()
+            except FileNotFoundError:
+                pass
+            raise
+        return {"objectKey": self.rel_house(room_key, fn),
+                "fileName": fn, "sha256": digest.hexdigest(), "size": written}
+
+    def link_or_copy(self, room_key: str, source_rel: str, target_name: str,
+                     kind: str = "image") -> str:
+        """把已有媒体（同房源或跨房源）硬链接/复制到目标房源目录。
+
+        同一文件系统优先硬链接，磁盘只保留一份实体；跨设备时退化为复制。
+        """
+        source = self._resolve(source_rel)
+        if source is None or not source.is_file():
+            raise ValueError("source media not found")
+        target = self.house_path(room_key, target_name)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            target_name = self.unique_house_file_name(room_key, target_name, kind=kind)
+            target = self.house_path(room_key, target_name)
+        try:
+            import os
+            os.link(source, target)
+        except OSError:
+            import shutil
+            shutil.copy2(source, target)
+        return target_name
+
     def read_house_media(self, room_key: str, file_name: str) -> bytes | None:
         path = self.house_path(room_key, safe_file_name(file_name))
         if not path.is_file():
@@ -187,6 +256,26 @@ class MediaStore:
             path.unlink()
         except FileNotFoundError:
             pass
+
+    def copy_house_dir(self, old_room_key: str, new_room_key: str) -> None:
+        """原子改名用：先复制到新目录，待数据库提交换房号成功后再删旧目录。
+
+        新目录已存在时拒绝，避免把两次改名/上传中的半成品合并成不可解释的媒体集。
+        """
+        import shutil
+        old_key = safe_room_key(old_room_key)
+        new_key = safe_room_key(new_room_key)
+        if not old_key or not new_key or old_key == new_key:
+            raise ValueError("invalid room key")
+        src = self.root / "houses" / old_key
+        dst = self.root / "houses" / new_key
+        if not src.is_dir():
+            # 房源没有媒体是合法的：创建空目录，保证后续上传有落点。
+            dst.mkdir(parents=True, exist_ok=True)
+            return
+        if dst.exists():
+            raise ValueError("target media directory already exists")
+        shutil.copytree(src, dst)
 
     def delete_house_dir(self, room_key: str) -> None:
         import shutil

@@ -117,4 +117,22 @@ enum HouseMediaNameMap {
             defaults.removeObject(forKey: k)
         }
     }
+
+    /// b37：改房号后把 objectKey 前缀从旧房号迁到新房号，保留本地文件名映射，
+    /// 视频 .mov→.mp4 / 同名唯一化后的真实文件名还能继续对上。
+    static func moveRoom(from oldKey: String, to newKey: String) {
+        guard !oldKey.isEmpty, !newKey.isEmpty, oldKey != newKey else { return }
+        let oldPrefix = roomPrefix(roomKey: oldKey)
+        let oldObjPrefix = "houses/\(oldKey)/"
+        let newObjPrefix = "houses/\(newKey)/"
+        for (k, v) in defaults.dictionaryRepresentation() {
+            guard k.hasPrefix(oldPrefix), let local = v as? String else { continue }
+            let oldObj = String(k.dropFirst(oldPrefix.count))
+            let newObj = oldObj.hasPrefix(oldObjPrefix)
+                ? newObjPrefix + String(oldObj.dropFirst(oldObjPrefix.count))
+                : oldObj
+            defaults.set(local, forKey: key(roomKey: newKey, objectKey: String(newObj)))
+            defaults.removeObject(forKey: k)
+        }
+    }
 }

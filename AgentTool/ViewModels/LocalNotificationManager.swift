@@ -33,7 +33,8 @@ final class LocalNotificationManager: NSObject, UNUserNotificationCenterDelegate
         }
     }
 
-    func rebuildAll(modelContext: ModelContext, syncTodoRemote: Bool = true) {
+    func rebuildAll(modelContext: ModelContext, syncTodoRemote: Bool = true,
+                    syncBusinessRemote: Bool = true) {
         rebuildGeneration += 1; let generation = rebuildGeneration
         let properties = (try? modelContext.fetch(FetchDescriptor<Property>(predicate: #Predicate { !$0.isDeleted }))) ?? []
         let payouts = (try? modelContext.fetch(FetchDescriptor<PayoutRecord>(predicate: #Predicate { !$0.isDeleted }))) ?? []
@@ -42,6 +43,10 @@ final class LocalNotificationManager: NSObject, UNUserNotificationCenterDelegate
         // 未绑定/开关关闭/上报失败时仍由本机排未来待办，已到点的待办始终保留本机每小时重复兜底。
         if syncTodoRemote {
             TodoReminderSync.shared.sync(todos: todos, modelContext: modelContext)
+        }
+        if syncBusinessRemote {
+            BusinessReminderSync.shared.sync(properties: properties, payouts: payouts,
+                                             modelContext: modelContext)
         }
         center.getPendingNotificationRequests { [weak self] existing in
             guard let self else { return }
@@ -86,41 +91,16 @@ final class LocalNotificationManager: NSObject, UNUserNotificationCenterDelegate
     }
 
     private func businessRequests(properties: [Property], payouts: [PayoutRecord]) -> [UNNotificationRequest] {
-        let calendar = Calendar.current, now = Date(), today = calendar.startOfDay(for: now)
-        var result: [UNNotificationRequest] = []
-        for offset in 0..<7 {
-            guard let day = calendar.date(byAdding: .day, value: offset, to: today), let fire = calendar.date(bySettingHour: 11, minute: 0, second: 0, of: day), fire > now else { continue }
-            for p in properties where !p.isTerminated {
-                // 应收期直接取收租计划里最早一条未交记录，计划未覆盖的月份不催租
-                if let target = p.earliestUnpaidRentRecord() {
-                    let due = p.rentDueDate(of: target)
-                    let days = calendar.dateComponents([.day], from: day, to: due).day ?? 99
-                    if days <= 3 {
-                        let body = days >= 0 ? "🟢\(p.roomNumber)房\(p.rentDueDay)号交租，还剩\(days)天，请关注！" : "🔴\(p.roomNumber)房\(p.rentDueDay)号交租，已逾期\(-days)天，请关注！"
-                        result.append(request(id: "zfgj-rent-\(dateKey(day))-\(p.id)", title: "收租提醒", body: body, date: fire, tab: 3))
-                    }
-                }
-                if let end = parseLeaseEnd(p.leaseEnd) {
-                    let days = calendar.dateComponents([.day], from: day, to: end).day ?? 99
-                    if days <= 7 {
-                        let dueDay = calendar.component(.day, from: end)
-                        let body = days >= 0 ? "🟢\(p.roomNumber)房\(dueDay)号到期，房东\(p.landlord)，还剩\(days)天，请关注！" : "🔴\(p.roomNumber)房\(dueDay)号到期，房东\(p.landlord)，已超期\(-days)天，请关注！"
-                        result.append(request(id: "zfgj-expiry-\(dateKey(day))-\(p.id)", title: "租期到期提醒", body: body, date: fire, tab: 3))
-                    }
-                }
-            }
-            for payout in payouts {
-                if let due = nextUnpaidPayoutDate(payout, relativeTo: day) {
-                    let days = calendar.dateComponents([.day], from: day, to: due).day ?? 99
-                    if days <= 3 {
-                        let dueDay = calendar.component(.day, from: due)
-                        let body = days >= 0 ? "🟢\(payout.roomNumber)包租房\(dueDay)号付租，还剩\(days)天，请关注！" : "🔴\(payout.roomNumber)包租房\(dueDay)号付租，已逾期\(-days)天，请关注！"
-                        result.append(request(id: "zfgj-payout-\(dateKey(day))-\(payout.id)", title: "包租付租提醒", body: body, date: fire, tab: 4))
-                    }
-                }
-            }
-        }
-        return result.sorted(by: requestDate)
+        // 经营数据继续只在本机；服务器 Bark 已接管时不再排本机未来提醒，避免双弹。
+        // 未绑定/上报失败时，本机仍按同一套规则兜底（最多 60 条系统上限）。
+        guard !BusinessReminderSync.shared.remoteReady else { return [] }
+        let reminders = BusinessReminderPlanner.reminders(
+            properties: properties, payouts: payouts,
+            now: Date(), horizonDays: 35, maxCount: 60)
+        return reminders.map { item in
+            request(id: "zfgj-\(item.id)", title: item.title,
+                    body: item.body, date: item.fireDate, tab: item.tab)
+        }.sorted(by: requestDate)
     }
 
     private func todoRequests(_ todos: [TodoItem], skipFuture: Bool = false) -> [UNNotificationRequest] {
@@ -162,6 +142,193 @@ final class LocalNotificationManager: NSObject, UNUserNotificationCenterDelegate
 
     nonisolated func userNotificationCenter(_ center:UNUserNotificationCenter,willPresent notification:UNNotification,withCompletionHandler completionHandler:@escaping(UNNotificationPresentationOptions)->Void){completionHandler([.banner,.list,.sound])}
     nonisolated func userNotificationCenter(_ center:UNUserNotificationCenter,didReceive response:UNNotificationResponse,withCompletionHandler completionHandler:@escaping()->Void){let info=response.notification.request.content.userInfo;DispatchQueue.main.async{NotificationCenter.default.post(name:Self.navigationNotification,object:nil,userInfo:info)};completionHandler()}
+}
+
+
+// MARK: - 经营提醒计划（本地数据 → 服务器 Bark / 本机兜底共用）
+
+struct BusinessReminderItem: Equatable {
+    let id: String
+    let title: String
+    let body: String
+    let fireDate: Date
+    let tab: Int
+}
+
+enum BusinessReminderPlanner {
+    /// 只从本机 SwiftData 计算“未来要推什么”，不把经营台账上传服务器。
+    /// 服务器只收到提醒清单（房号/文案/到点时间），用于 Bark 投递。
+    static func reminders(properties: [Property], payouts: [PayoutRecord],
+                          now: Date = Date(), horizonDays: Int = 90,
+                          maxCount: Int = 5000) -> [BusinessReminderItem] {
+        let cal = Calendar.current
+        let today = cal.startOfDay(for: now)
+        let horizonEnd = cal.date(byAdding: .day, value: max(1, horizonDays), to: today) ?? today
+        var items: [BusinessReminderItem] = []
+
+        func fireDate(_ day: Date) -> Date? {
+            let d = cal.date(bySettingHour: 11, minute: 0, second: 0, of: day) ?? day
+            return d > now ? d : nil
+        }
+
+        for p in properties where !p.isTerminated {
+            // 收租：沿用既有口径，最早一条未交记录，提前 3 天起每日（含逾期）
+            if let target = p.earliestUnpaidRentRecord() {
+                let due = cal.startOfDay(for: p.rentDueDate(of: target))
+                for offset in 0..<8 {
+                    guard let day = cal.date(byAdding: .day, value: offset, to: today),
+                          let fire = fireDate(day) else { continue }
+                    let days = cal.dateComponents([.day], from: day, to: due).day ?? 99
+                    guard days <= 3 else { continue }
+                    let body = days >= 0
+                        ? "🟢\(p.roomNumber)房\(p.rentDueDay)号交租，还剩\(days)天，请关注！"
+                        : "🔴\(p.roomNumber)房\(p.rentDueDay)号交租，已逾期\(-days)天，请关注！"
+                    items.append(BusinessReminderItem(
+                        id: "biz-rent-\(dateKey(day))-\(p.id.uuidString)",
+                        title: "收租提醒", body: body, fireDate: fire, tab: 3))
+                }
+            }
+
+            // 租期到期：到期前 35 天起每 5 天（T-35/T-30/.../T-0），
+            // 到期后也按每 5 天继续提醒，直到房源终止或租期改掉。
+            if let end = parseLeaseEnd(p.leaseEnd) {
+                let endDay = cal.startOfDay(for: end)
+                for offset in stride(from: -35, through: 35, by: 5) {
+                    guard let day = cal.date(byAdding: .day, value: offset, to: endDay),
+                          day >= today, day < horizonEnd,
+                          let fire = fireDate(day) else { continue }
+                    let body = offset <= 0
+                        ? "🟢\(p.roomNumber)房\(cal.component(.day, from: end))号到期，房东\(p.landlord)，还剩\(-offset)天，请关注！"
+                        : "🔴\(p.roomNumber)房\(cal.component(.day, from: end))号到期，房东\(p.landlord)，已超期\(offset)天，请关注！"
+                    items.append(BusinessReminderItem(
+                        id: "biz-expiry-\(dateKey(day))-\(p.id.uuidString)",
+                        title: "租期到期提醒", body: body, fireDate: fire, tab: 3))
+                }
+            }
+        }
+
+        for payout in payouts {
+            guard let due = nextUnpaidPayoutDate(payout, relativeTo: today) else { continue }
+            let dueDay = cal.startOfDay(for: due)
+            for offset in 0..<8 {
+                guard let day = cal.date(byAdding: .day, value: offset, to: today),
+                      let fire = fireDate(day) else { continue }
+                let days = cal.dateComponents([.day], from: day, to: dueDay).day ?? 99
+                guard days <= 3 else { continue }
+                let body = days >= 0
+                    ? "🟢\(payout.roomNumber)包租房\(cal.component(.day, from: due))号付租，还剩\(days)天，请关注！"
+                    : "🔴\(payout.roomNumber)包租房\(cal.component(.day, from: due))号付租，已逾期\(-days)天，请关注！"
+                items.append(BusinessReminderItem(
+                    id: "biz-payout-\(dateKey(day))-\(payout.id.uuidString)",
+                    title: "包租付租提醒", body: body, fireDate: fire, tab: 4))
+            }
+        }
+        return Array(items.sorted { $0.fireDate < $1.fireDate }.prefix(maxCount))
+    }
+
+    static func parseLeaseEnd(_ text: String) -> Date? {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy.M.d"
+        return f.date(from: text)
+    }
+
+    static func dateKey(_ date: Date) -> String {
+        let f = DateFormatter()
+        f.dateFormat = "yyyyMMdd"
+        return f.string(from: date)
+    }
+
+    /// 与工作台包租付租同一口径：按付款周期找下一期未付，已过 30 天的不再补旧账。
+    static func nextUnpaidPayoutDate(_ p: PayoutRecord, relativeTo day: Date) -> Date? {
+        let cal = Calendar.current
+        let interval: Int
+        switch p.paymentMethod {
+        case "季付": interval = 3
+        case "半年付": interval = 6
+        case "年付": interval = 12
+        default: interval = 1
+        }
+        var due = p.leaseStartDate
+        var index = 0
+        while due <= p.leaseEndDate {
+            let recordMonth: Int
+            switch p.paymentMethod {
+            case "季付": recordMonth = (index + 1) * 3
+            case "半年付": recordMonth = (index + 1) * 6
+            case "年付": recordMonth = 12
+            default: recordMonth = index + 1
+            }
+            let paid = p.monthlyPayouts.first(where: { $0.month == recordMonth })?.isPaid ?? false
+            if !paid && due >= cal.date(byAdding: .day, value: -30, to: day)! { return due }
+            index += 1
+            due = cal.date(byAdding: .month, value: interval, to: due) ?? p.leaseEndDate.addingTimeInterval(1)
+        }
+        return nil
+    }
+}
+
+// MARK: - 经营提醒远程同步（数据不上云，只上报提醒清单）
+
+@MainActor
+final class BusinessReminderSync {
+    static let shared = BusinessReminderSync()
+    private var syncTask: Task<Void, Never>?
+    private var lastFingerprint: String?
+    private(set) var remoteReady = false
+
+    private init() {}
+
+    func refresh(modelContext: ModelContext) {
+        let properties = (try? modelContext.fetch(FetchDescriptor<Property>(predicate: #Predicate { !$0.isDeleted }))) ?? []
+        let payouts = (try? modelContext.fetch(FetchDescriptor<PayoutRecord>(predicate: #Predicate { !$0.isDeleted }))) ?? []
+        sync(properties: properties, payouts: payouts, modelContext: modelContext, force: true)
+    }
+
+    func sync(properties: [Property], payouts: [PayoutRecord],
+              modelContext: ModelContext? = nil, force: Bool = false) {
+        let hub = NotifyHub.shared
+        let available = hub.isBound && hub.channelEnabled && hub.businessModuleEnabled
+        guard available else {
+            let wasReady = remoteReady
+            remoteReady = false
+            lastFingerprint = nil
+            if wasReady, let modelContext {
+                LocalNotificationManager.shared.rebuildAll(
+                    modelContext: modelContext, syncTodoRemote: false,
+                    syncBusinessRemote: false)
+            }
+            return
+        }
+
+        let items = BusinessReminderPlanner.reminders(
+            properties: properties, payouts: payouts,
+            now: Date(), horizonDays: 90, maxCount: 5000)
+        let payload: [[String: Any]] = items.map { item in
+            ["id": item.id, "dueAt": item.fireDate.timeIntervalSince1970,
+             "title": item.title, "body": item.body]
+        }
+        let fingerprint = items.map {
+            "\($0.id):\(Int($0.fireDate.timeIntervalSince1970))"
+        }.joined(separator: "|")
+        if !force && fingerprint == lastFingerprint { return }
+
+        syncTask?.cancel()
+        syncTask = Task { [weak self] in
+            // 合并短时间连续保存，避免每改一笔租金就打一次服务器
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            guard !Task.isCancelled, let self else { return }
+            let error = await hub.replaceBusinessReminders(payload)
+            guard !Task.isCancelled else { return }
+            let wasReady = self.remoteReady
+            self.remoteReady = (error == nil)
+            self.lastFingerprint = error == nil ? fingerprint : nil
+            if wasReady != self.remoteReady, let modelContext {
+                LocalNotificationManager.shared.rebuildAll(
+                    modelContext: modelContext, syncTodoRemote: false,
+                    syncBusinessRemote: false)
+            }
+        }
+    }
 }
 
 // MARK: - 待办远程提醒同步（Bark 远程优先 / 本机本地兜底）

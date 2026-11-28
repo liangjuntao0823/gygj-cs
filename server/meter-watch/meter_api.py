@@ -25,6 +25,7 @@ HTTPS 反代/证书作为随后的加固项，不在本文件内硬编码证书�
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import logging
 import sys
@@ -112,10 +113,19 @@ class CloudHandler(BaseHTTPRequestHandler):
 
     def _send(self, obj: dict, code: int = 200, extra_headers: dict[str, str] | None = None) -> None:
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        # 房源列表等大响应按客户端能力 gzip；小响应不压缩，避免无谓开销。
+        accept = (self.headers.get("Accept-Encoding") or "").lower()
+        encoded = False
+        if len(body) >= 1024 and "gzip" in accept:
+            body = gzip.compress(body, 5)
+            encoded = True
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if encoded:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
@@ -538,8 +548,9 @@ def serve(store: mw.Store, engine: mw.Engine) -> int:
         mw.log.exception("启动首轮值守异常（不影响同步 API）")
     try:
         hub.run_due_reminders()
+        ha.ops_tick(house_store, hub)
     except Exception:
-        mw.log.exception("启动首轮待办提醒扫描异常")
+        mw.log.exception("启动首轮待办提醒/运维任务异常")
 
     while not stop.is_set():
         awakened = wake.wait(timeout=tick_seconds)
@@ -576,6 +587,7 @@ def serve(store: mw.Store, engine: mw.Engine) -> int:
             try:
                 engine.run_all(startup=False, only_due=True)
                 ha.deliver_pending(house_store, hub)  # 兜底：异步投递失败的 outbox 下轮补发
+                ha.ops_tick(house_store, hub)        # 磁盘余量 / 每日服务器库备份 / 失败告警
                 hub.run_due_reminders()
             except Exception:
                 mw.log.exception("值守调度异常，下一 tick 重试")

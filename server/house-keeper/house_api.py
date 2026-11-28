@@ -21,8 +21,12 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import os
+import shutil
+import sqlite3
 import threading
 import time
 import urllib.parse
@@ -150,6 +154,96 @@ def _spawn_deliver(store: Any, hub: Any) -> None:
         return
     t = threading.Thread(target=deliver_pending, args=(store, hub), daemon=True)
     t.start()
+
+
+def _ops_alert(store: Any, hub: Any, key: str, title: str, body: str,
+               cooldown: int = 3600) -> bool:
+    """服务器运维告警：同一 key 冷却期内只推一次，状态落 app_config。"""
+    try:
+        state = store.config_get("ops_alerts")
+    except Exception:
+        state = {}
+    if not isinstance(state, dict):
+        state = {}
+    last = float(state.get(key) or 0)
+    now = time.time()
+    if now - last < cooldown:
+        return False
+    try:
+        hub.broadcast("house", "ops_" + key[:20], title, body,
+                      data={"alert": key})
+    except Exception:
+        logging.getLogger("house-api").exception("运维告警推送失败 key=%s", key)
+        return False
+    state[key] = now
+    try:
+        store.config_set("ops_alerts", state)
+    except Exception:
+        pass
+    return True
+
+
+def ops_tick(store: Any, hub: Any) -> None:
+    """worker 每 tick 调用：磁盘余量告警 + 每日服务器库备份。
+
+    * 磁盘：每 6 小时检查一次，剩余 < 2GB 或使用率 > 90% 告警（1 小时冷却）。
+    * 备份：每天 03:00 后备份一次 house_v2.db，保留最近 7 份；失败立即告警。
+    * 备份与主库同机仅作快速回滚，不解决整机磁盘故障（用户已确认先不管）。
+    """
+    import datetime as dt
+    now = dt.datetime.now()
+    state = store.config_get("ops_state")
+    if not isinstance(state, dict):
+        state = {}
+    # 磁盘
+    last_disk = float(state.get("lastDiskCheckAt") or 0)
+    if time.time() - last_disk > 6 * 3600:
+        try:
+            usage = shutil.disk_usage("/")
+            free_gb = usage.free / (1024 ** 3)
+            percent = usage.used / usage.total * 100 if usage.total else 0
+            if usage.free < 2 * 1024 ** 3 or percent > 90:
+                _ops_alert(store, hub, "disk_low", "服务器磁盘余量不足",
+                           f"剩余 {free_gb:.1f} GB（已用 {percent:.0f}%），请清理媒体或扩容。",
+                           cooldown=3600)
+        except OSError:
+            pass
+        state["lastDiskCheckAt"] = time.time()
+    # 每日数据库备份
+    today = now.strftime("%Y-%m-%d")
+    if state.get("lastBackupDay") != today and now.hour >= 3:
+        try:
+            dest_dir = store.path.parent / "backups" / "db"
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            target = dest_dir / f"house_v2-{today}.db"
+            tmp = target.with_suffix(".db.part")
+            src = sqlite3.connect(str(store.path))
+            dst = sqlite3.connect(str(tmp))
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+                src.close()
+            tmp.replace(target)
+            state["lastBackupDay"] = today
+            state["lastBackupAt"] = time.time()
+            state["lastBackupFile"] = str(target)
+            # 只保留最近 7 份
+            files = sorted(dest_dir.glob("house_v2-*.db"), key=lambda p: p.stat().st_mtime,
+                           reverse=True)
+            for old in files[7:]:
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
+        except Exception as exc:
+            logging.getLogger("house-api").exception("服务器数据库备份失败")
+            _ops_alert(store, hub, "backup_failed", "服务器备份失败",
+                       f"house_v2.db 备份失败：{str(exc)[:160]}", cooldown=3600)
+    try:
+        store.config_set("ops_state", state)
+    except Exception:
+        pass
 
 
 def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) -> bool:
@@ -389,6 +483,17 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
             return send(200, {"ok": True, "service": "house-keeper", **store.stats()})
 
         # b29：设置页服务器磁盘用量（鉴权后返回；后台看板早就有同一口径）
+        if path == f"{PREFIX}/audit" and method == "GET":
+            if not auth_house():
+                return True
+            q = _q(handler)
+            try:
+                limit = int(q.get("limit") or 100)
+            except ValueError:
+                limit = 100
+            return send(200, {"ok": True,
+                              "logs": store.audit_log(q.get("roomKey") or "", limit)})
+
         if path == f"{PREFIX}/storage" and method == "GET":
             if not auth_house():
                 return True
@@ -686,20 +791,26 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
                 # 同名/无后缀先唯一化：返回给客户端的 fileName 与实际落盘名必须一致，
                 # 不能出现“第一张被后一张同名文件覆盖、账本却仍指旧名”的静默丢图。
                 file_name = store.media.unique_house_file_name(room_key, file_name, kind=kind)
+                sha_header = (handler.headers.get("X-Content-SHA256") or "").strip().lower()
+                if sha_header and len(sha_header) != 64:
+                    handler.close_connection = True
+                    return send(400, {"ok": False, "error": "bad_sha256"})
                 try:
                     # 文件名后缀白名单只用于常规落盘；HTTP 上传入口放宽未知后缀，
                     # 避免历史/跨端文件名（.heif/.avi/编码差异）让整次媒体上传 400。
-                    rel = store.media.save_house_media_stream(
+                    # SHA-256 用于同房源幂等/去重；客户端重试不会产生第二份实体。
+                    saved = store.save_media_upload(
                         room_key, file_name, handler.rfile, length,
-                        allow_unknown_ext=True, kind=kind)
+                        kind=kind, sha256=sha_header, allow_unknown_ext=True)
                 except ValueError as e:
                     print(f"[media] fail room={room_key!r} file={file_name!r} kind={kind!r} length={length} error={e!r}", flush=True)
                     # 出错时请求体可能仍未读完，关闭连接，避免 Bad request version 噪声
                     handler.close_connection = True
                     return send(400, {"ok": False, "error": str(e)})
-                return send(200, {"ok": True, "objectKey": rel,
-                                  "fileName": store.media.safe_file_name(file_name),
-                                  "kind": kind})
+                return send(200, {"ok": True, "objectKey": saved["objectKey"],
+                                  "fileName": store.media.safe_file_name(str(saved["fileName"])),
+                                  "kind": kind, "sha256": saved.get("sha256", ""),
+                                  "deduplicated": bool(saved.get("deduplicated"))})
             if len(segs) == 2 and method == "GET":
                 room_key, file_name = segs[0], segs[1]
                 data = store.media.read_house_media(room_key, file_name)
@@ -708,7 +819,8 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
                 return send_file(200, data, store.media.guess_content_type(rel_path=store.media.rel_house(room_key, file_name)))
             if len(segs) == 2 and method == "DELETE":
                 room_key, file_name = segs[0], segs[1]
-                store.media.delete_house_media(room_key, file_name)
+                # 先删 DB 引用/哈希，再删磁盘文件；中间失败也不会留下“账本指向已删文件”。
+                store.delete_media_ref_and_file(room_key, file_name)
                 return send(200, {"ok": True, "deleted": file_name})
             return send(405, {"ok": False, "error": "method_not_allowed"})
 
@@ -763,8 +875,30 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
             q = _q(handler)
             since = int(q["since"]) if q.get("since", "").isdigit() else None
             include_deleted = q.get("includeDeleted") in ("1", "true")
-            payload = store.list_houses(since=since, include_deleted=include_deleted)
-            return send(200, {"ok": True, **payload})
+            try:
+                page = max(1, int(q.get("page") or 1))
+            except ValueError:
+                page = 1
+            try:
+                page_size = int(q.get("pageSize") or 0)
+            except ValueError:
+                page_size = 0
+            page_size = max(1, min(500, page_size or 200))
+            offset = (page - 1) * page_size
+            payload = store.list_houses(since=since, include_deleted=include_deleted,
+                                        offset=offset, limit=page_size)
+            envelope = {"ok": True, **payload}
+            # ETag 必须基于稳定内容；serverTime 每次请求都变，不能参与摘要。
+            canonical = {k: v for k, v in envelope.items() if k != "serverTime"}
+            raw = json.dumps(canonical, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            etag = '"' + hashlib.sha1(raw).hexdigest() + '"'
+            if (handler.headers.get("If-None-Match") or "").strip() == etag:
+                handler.send_response(304)
+                handler.send_header("ETag", etag)
+                handler.send_header("Cache-Control", "no-store")
+                handler.end_headers()
+                return True
+            return handler._send(envelope, 200, {"ETag": etag, "Cache-Control": "no-store"})
 
         if path in (f"{PREFIX}/houses", f"{PREFIX}/houses:batch") and method == "POST":
             if not auth_house():
@@ -791,7 +925,8 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
                     doc = store.upsert_house(
                         it, operator=operator, origin_device_id=origin,
                         expected_revision=expected,
-                        create_only=bool(it.get("createOnly") or body.get("createOnly")))
+                        create_only=bool(it.get("createOnly") or body.get("createOnly")),
+                        force=bool(it.get("force") or body.get("force")))
                     # 带回完整权威 doc，客户端一次请求即拿到服务器回写的 revision/
                     # 时间戳/媒体，无需再 getObject，单条与 batch 结构一致
                     results.append({"ok": True, "roomKey": doc["roomKey"],
@@ -803,7 +938,7 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
                         detail = f"房号 {it.get('roomKey') or ''} 已存在，同一座同一房号不能重复添加"
                     elif "FieldConflict" in name:
                         code = "field_conflict"
-                        detail = "同一字段已被其他设备修改"
+                        detail = "同一字段已被其他设备修改，请确认是否仍然覆盖"
                         results.append({"ok": False, "error": code, "detail": detail,
                                         "conflicts": getattr(e, "conflicts", [])})
                         continue
@@ -823,6 +958,42 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
         if rest and method == "GET" and not rest.startswith("/"):
             return send(404, {"ok": False, "error": "not_found"})
         segs = [s for s in rest.strip("/").split("/") if s]
+
+        if len(segs) == 2 and segs[1] == "move" and method == "POST":
+            if not auth_house():
+                return True
+            body = handler._read_json()
+            if body is None:
+                return send(400, {"ok": False, "error": "bad_json"})
+            try:
+                doc = store.move_house(
+                    segs[0], body,
+                    operator=str(body.get("operator") or "未知用户"),
+                    origin_device_id=str(body.get("originDeviceId") or ""),
+                    force=bool(body.get("force")),
+                    expected_revision=(int(body["expectedRevision"])
+                                       if isinstance(body.get("expectedRevision"), int) else None),
+                    notify_scope=str(body.get("notifyScope") or "all"),
+                    notify_user_token=str(body.get("notifyUserToken") or ""))
+                _spawn_deliver(store, hub)
+                return send(200, {"ok": True, "roomKey": doc["roomKey"],
+                                  "revision": doc["revision"], "house": doc})
+            except Exception as e:
+                name = type(e).__name__
+                if "DuplicateHouse" in name:
+                    return send(409, {"ok": False, "error": "duplicate_room",
+                                      "detail": f"房号 {body.get('roomKey') or ''} 已存在"})
+                if "FieldConflict" in name:
+                    return send(409, {"ok": False, "error": "field_conflict",
+                                      "detail": "同一字段已被其他设备修改",
+                                      "conflicts": getattr(e, "conflicts", [])})
+                if "HouseNotFound" in name:
+                    return send(404, {"ok": False, "error": "not_found"})
+                if "RevisionConflict" in name:
+                    return send(409, {"ok": False, "error": "revision_conflict",
+                                      "detail": str(e)[:200]})
+                return send(400, {"ok": False, "error": "move_failed",
+                                  "detail": str(e)[:200]})
 
         if len(segs) == 1 and method == "GET":
             if not auth_house():

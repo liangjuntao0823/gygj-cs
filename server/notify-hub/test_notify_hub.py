@@ -451,3 +451,41 @@ class TestMeterTemplates(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class TestBusinessReminders(unittest.TestCase):
+    def setUp(self):
+        self.tmp, self.hub, self.sender = make_hub()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _user(self):
+        view, err = self.hub.register(code="123456", username="涛", bark_key=KEY_A,
+                                      device_name="我的 iPhone")
+        self.assertIsNone(err)
+        return view["token"]
+
+    def test_business_module_and_cross_device_dedupe(self):
+        token = self._user()
+        due = __import__("time").time() - 1
+        item = [{"id": "biz-expiry-20261120-p1", "dueAt": due,
+                 "title": "租期到期提醒", "body": "🟢1-2059房20号到期，还剩5天"}]
+        self.hub.replace_reminders(token, "dev1", item, module="business")
+        self.hub.replace_reminders(token, "dev2", item, module="business")
+        # 两台设备上报同一条业务提醒：同一 id 本轮只发一次
+        sent = self.hub.run_due_reminders(now=due + 1, limit=10)
+        self.assertEqual(sent, 1)
+        self.assertEqual(len(self.sender.calls), 1)
+
+    def test_business_module_off_clears_and_skips(self):
+        token = self._user()
+        due = __import__("time").time() - 1
+        self.hub.replace_reminders(token, "dev1", [
+            {"id": "biz-rent-20261120-p1", "dueAt": due,
+             "title": "收租提醒", "body": "交租"}], module="business")
+        self.hub.set_prefs(token, modules={"business": False})
+        user = self.hub.store.get_user(token)
+        self.assertFalse(user["reminders"].get("dev1"))
+        self.hub.run_due_reminders(now=due + 1, limit=10)
+        self.assertEqual(self.sender.calls, [])

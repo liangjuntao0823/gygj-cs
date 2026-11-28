@@ -43,7 +43,7 @@ log = logging.getLogger("notify-hub")
 MAX_DEVICES_PER_USER = 10
 MAX_EVENTS_PER_USER = 50       # 磁盘每用户最多保留事件
 EVENTS_RETURN = 20             # API 最近事件返回条数
-MAX_REMINDERS_PER_SOURCE = 100 # 每台设备最多上报的未来待办提醒
+MAX_REMINDERS_PER_SOURCE = 5000 # 每台设备最多上报的未来提醒（经营提醒按房量放大）
 REMINDER_EXPIRE_SEC = 6 * 3600 # 到点超过 6 小时未投递则视为过期，避免离线补推轰炸
 REMINDER_INFLIGHT_SEC = 180    # 投递中的租约，进程异常后 3 分钟可重试
 REMINDER_MAX_ATTEMPTS = 5      # 单条提醒最多尝试 5 轮，避免 Bark 故障时无限重试
@@ -449,7 +449,7 @@ class HubRuntime:
                 "created_at": now,
                 "updated_at": now,
                 "devices": [],
-                "prefs": {"enabled": True, "modules": {"meter": True, "house": True, "todo": True}},
+                "prefs": {"enabled": True, "modules": {"meter": True, "house": True, "todo": True, "business": True}},
                 "events": [],
             }
             self._upsert_device(user, key, dname, plat, sbase, source_device_id)
@@ -481,20 +481,38 @@ class HubRuntime:
                     if isinstance(v, bool):
                         cur[kk] = v
                 prefs["modules"] = cur
-            # 待办模块或通道总开关关闭时，清掉本账号所有设备的待发提醒；
-            # 重新打开后由 App 的待办同步重新上报，避免关闭期间/重开后补推旧提醒。
-            if enabled is False or (isinstance(modules, dict) and modules.get("todo") is False):
+            # 通道总开关关闭时清掉全部待发提醒；单模块关闭只清该模块，
+            # 重新打开后由 App 重新上报，避免关闭期间/重开后补推旧提醒。
+            if enabled is False:
                 user["reminders"] = {}
+            elif isinstance(modules, dict):
+                all_rem = user.get("reminders") if isinstance(user.get("reminders"), dict) else {}
+                for off in ("todo", "business"):
+                    if modules.get(off) is False:
+                        for src in [k for k, v in all_rem.items()
+                                    if isinstance(v, list) and v
+                                    and isinstance(v[0], dict)
+                                    and str(v[0].get("module") or "todo") == off]:
+                            all_rem.pop(src, None)
+                user["reminders"] = all_rem
             user["updated_at"] = iso_now()
             doc["users"][token] = user
             self.store.save(doc)
             return self.public_view(user), None
 
     # ---- 待办提醒：App 上报未来到点的提醒，服务端到点经 Bark 投递 ----
-    def replace_reminders(self, token: str, source: str, raw: Any) -> tuple[dict[str, Any] | None, str | None]:
-        """按设备来源替换提醒清单；同一账号多台手机互不覆盖各自待办。"""
+    def replace_reminders(self, token: str, source: str, raw: Any,
+                          module: str = "todo") -> tuple[dict[str, Any] | None, str | None]:
+        """按设备来源替换提醒清单；同一账号多台手机互不覆盖各自提醒。
+
+        module=todo 待办提醒；module=business 经营提醒（收租/租期/包租/水电）。
+        服务端只存到点要推的文案与时间，不存经营台账本身。
+        """
         if not isinstance(raw, list):
             return None, "bad_reminders"
+        mod = str(module or "todo").strip().lower()
+        if mod not in ("todo", "business"):
+            return None, "bad_module"
         src = str(source or "").strip()[:64] or "default"
         now = now_ts()
         clean: list[dict[str, Any]] = []
@@ -534,7 +552,7 @@ class HubRuntime:
                 if old and abs(float(old.get("due_at") or 0) - due) <= 1:
                     sent_at = old.get("sent_at")
                 clean.append({"id": rid, "due_at": due, "title": title, "body": body,
-                              "sent_at": sent_at, "updated_at": now})
+                              "module": mod, "sent_at": sent_at, "updated_at": now})
             all_rem[src] = clean
             user["reminders"] = all_rem
             # 待办上报也带本机 source；旧账号只有一台设备时可顺手补上房源去重映射。
@@ -548,7 +566,7 @@ class HubRuntime:
     def run_due_reminders(self, now: float | None = None, limit: int = 50) -> int:
         """到点扫描待办提醒并投递；由 meter-watch 常驻 worker 每 tick 调用。"""
         now = float(now if now is not None else time.time())
-        claimed: list[tuple[str, str, str, str]] = []
+        claimed: list[tuple[str, str, str, str, str]] = []
         with self.store.lock:
             doc = self.store.doc()
             changed = False
@@ -559,16 +577,23 @@ class HubRuntime:
                 if prefs.get("enabled") is False:
                     continue
                 modules = prefs.get("modules") if isinstance(prefs.get("modules"), dict) else {}
-                if modules.get("todo", True) is False:
-                    continue
                 all_rem = user.get("reminders")
                 if not isinstance(all_rem, dict):
                     continue
+                # 同一账号多台设备会各自上报同一批经营提醒；id 是业务键（房号+日期+类型），
+                # 本轮按 id 只允许一个来源领取，避免同一条 Bark 推两次。
+                seen_ids: set[str] = set()
                 for src, items in all_rem.items():
-                    if not isinstance(items, list):
+                    if not isinstance(items, list) or not items:
+                        continue
+                    mod = str(items[0].get("module") or "todo") if isinstance(items[0], dict) else "todo"
+                    if modules.get(mod, True) is False:
                         continue
                     for r in items:
                         if not isinstance(r, dict) or r.get("sent_at"):
+                            continue
+                        rid = str(r.get("id") or "")
+                        if rid and rid in seen_ids:
                             continue
                         try:
                             due = float(r.get("due_at") or 0)
@@ -594,9 +619,12 @@ class HubRuntime:
                         r["attempts"] = attempts
                         r["status"] = "sending"
                         changed = True
-                        claimed.append((token, str(r.get("id") or ""),
+                        if rid:
+                            seen_ids.add(rid)
+                        claimed.append((token, rid,
                                         str(r.get("title") or "待办提醒"),
-                                        str(r.get("body") or "")))
+                                        str(r.get("body") or ""),
+                                        mod))
                         break  # 每 tick 每个来源只取一条，避免一次 tick 长时间阻塞
                     if len(claimed) >= limit:
                         break
@@ -606,10 +634,10 @@ class HubRuntime:
                 self.store.save(doc)
 
         sent = 0
-        for token, rid, title, body in claimed:
+        for token, rid, title, body, mod in claimed:
             try:
-                # event_type 带上提醒 ID，避免两条同文案待办被 5 分钟指纹去重
-                res = self.dispatch(token, "todo", "todo_" + rid[:20], title, body,
+                # event_type 带上提醒 ID，避免两条同文案提醒被 5 分钟指纹去重
+                res = self.dispatch(token, mod, mod + "_" + rid[:20], title, body,
                                     data={"reminderId": rid})
             except Exception:
                 log.exception("待办提醒投递异常 user=%s id=%s", mask_key(token), rid)
@@ -758,7 +786,8 @@ class HubRuntime:
     @staticmethod
     def _group(module: str) -> str:
         return {"system": "公寓管家-通道", "meter": "公寓管家-电表",
-                "house": "公寓管家-房源", "todo": "公寓管家-待办"}.get(
+                "house": "公寓管家-房源", "todo": "公寓管家-待办",
+                "business": "公寓管家-经营提醒"}.get(
                     module, f"公寓管家-{module}")
 
     def broadcast(self, module: str, event_type: str, title: str, body: str,
@@ -1193,6 +1222,7 @@ def route_request(handler: Any, method: str, path: str, hub: HubRuntime) -> bool
                 token,
                 str(body.get("source") or ""),
                 body.get("reminders") if isinstance(body.get("reminders"), list) else None,
+                module=str(body.get("module") or "todo"),
             )
             if err:
                 status = 401 if err == "unauthorized" else 400

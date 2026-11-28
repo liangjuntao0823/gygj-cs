@@ -84,9 +84,11 @@ final class HouseRepository {
     // MARK: - 服务器同步（视图不直接碰引擎/客户端）
 
     func push(_ house: House, mediaFileNames: Set<String>? = nil,
-              changedFields: Set<String>? = nil) async throws -> RemoteHouse {
+              changedFields: Set<String>? = nil,
+              oldRoomKey: String? = nil, force: Bool = false) async throws -> RemoteHouse {
         try await HouseSyncEngine.shared.pushHouse(house, mediaFileNames: mediaFileNames,
-                                                   changedFields: changedFields)
+                                                   changedFields: changedFields,
+                                                   oldRoomKey: oldRoomKey, force: force)
     }
 
     func pushHousesBatch(_ houses: [House]) async throws -> [String: Error] {

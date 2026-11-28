@@ -711,6 +711,7 @@ struct NotifyHubSettingsView: View {
         case "meter": return "电表"
         case "house": return "房源"
         case "todo": return "待办"
+        case "business": return "经营"
         case "system": return "通道"
         default: return module ?? "通知"
         }
@@ -776,6 +777,22 @@ struct CloudPushSettingsView: View {
                 .disabled(!hub.isBound || !hub.channelEnabled)
 
                 Toggle(isOn: Binding(
+                    get: { hub.businessModuleEnabled },
+                    set: { on in
+                        Task {
+                            await hub.updatePrefs(businessEnabled: on)
+                            // 经营数据仍只在本机：开关切换后立即重算提醒清单，
+                            // 开则未来提醒交给服务器 Bark，关则本机本地通知兜底。
+                            BusinessReminderSync.shared.refresh(modelContext: modelContext)
+                        }
+                    }
+                )) {
+                    Label("经营提醒", systemImage: "calendar.badge.clock")
+                        .font(.system(size: 14))
+                }
+                .disabled(!hub.isBound || !hub.channelEnabled)
+
+                Toggle(isOn: Binding(
                     get: { hub.houseModuleEnabled },
                     set: { on in Task { await hub.updatePrefs(houseEnabled: on) } }
                 )) {
@@ -786,7 +803,7 @@ struct CloudPushSettingsView: View {
             } header: {
                 Text("通知开关")
             } footer: {
-                Text([meterFooter, todoFooter, houseFooter].joined(separator: "\n\n"))
+                Text([meterFooter, todoFooter, businessFooter, houseFooter].joined(separator: "\n\n"))
             }
 
             Section {
@@ -874,6 +891,16 @@ struct CloudPushSettingsView: View {
             return "待办提醒：推送通道总开关已关闭，当前由本机本地通知兜底。"
         }
         return "待办提醒：开启后，未来待办到点由服务器经 Bark 推送，本机不再为同一条未来待办排本地通知，避免 Bark 与公寓管家各弹一次；服务器不可达/未绑定时自动回退本机本地通知，已过点的待办仍保留本机每小时兜底。"
+    }
+
+    private var businessFooter: String {
+        if !hub.isBound {
+            return "经营提醒：未绑定 Bark 时由本机本地通知提醒；绑定并打开本开关后，收租、包租付租与租期到期提醒改由服务器经 Bark 推送，本机不再重复排未来通知。"
+        }
+        if !hub.channelEnabled {
+            return "经营提醒：推送通道总开关已关闭，当前由本机本地通知兜底。"
+        }
+        return "经营提醒：开启后，本机只把提醒清单（房号、文案、到点时间）上报服务器，经营台账仍只存本机、不上传；服务器按到点时间经 Bark 推送。租期到期为到期前 35 天起每 5 天一次；收租/包租付租保持提前 3 天起每日。服务器不可达/未绑定时自动回退本机本地通知。"
     }
 
     private var houseFooter: String {
