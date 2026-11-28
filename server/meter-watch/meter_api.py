@@ -403,6 +403,10 @@ class CloudHandler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0].rstrip("/") or "/"
         if self._admin_route("PUT", path):
             return
+        if (path == ha.PREFIX or path.startswith(ha.PREFIX + "/")
+                or path == ha.PUBLIC_PREFIX or path.startswith(ha.PUBLIC_PREFIX + "/")):
+            ha.route_request(self, "PUT", path, self.ctx.house_store, self.ctx.hub)
+            return
         if path != "/api/meter/config":
             self._send({"ok": False, "error": "not_found"}, 404)
             return
