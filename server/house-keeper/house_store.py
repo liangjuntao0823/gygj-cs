@@ -435,15 +435,16 @@ class HouseStore:
 
             deleted: list[dict[str, Any]] = []
             deleted_total = 0
-            if since is not None:
-                dcond, dparams = ["deleted_revision > ?"], [int(since)]
+            if since is not None or deleted_only:
+                dcond, dparams = (["deleted_revision > ?"], [int(since)]) if since is not None else ([], [])
                 if until is not None:
                     dcond.append("deleted_revision <= ?")
                     dparams.append(int(until))
+                dwhere = (" WHERE " + " AND ".join(dcond)) if dcond else ""
                 deleted_total = int(self._conn.execute(
-                    "SELECT COUNT(*) AS c FROM house_tombstones WHERE " + " AND ".join(dcond),
+                    "SELECT COUNT(*) AS c FROM house_tombstones" + dwhere,
                     dparams).fetchone()["c"])
-                dsql = ("SELECT * FROM house_tombstones WHERE " + " AND ".join(dcond)
+                dsql = ("SELECT * FROM house_tombstones" + dwhere
                         + " ORDER BY deleted_revision, room_key")
                 # 墓碑通常很少；为防极端情况一次拉爆，最多回 500 条，并在下一页继续
                 # （deleted 与 houses 共用 offset 会导致复杂；这里用独立 deletedOffset）。

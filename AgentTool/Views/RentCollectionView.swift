@@ -814,7 +814,6 @@ struct LeaseRenewalSheet: View {
             if !existing.contains(key) {
                 let rec = RentMonthRecord(year: y, month: m, amount: amount, isPaid: false)
                 modelContext.insert(rec)
-                rec.property = property
                 property.monthlyRentRecords.append(rec)
             }
             m += 1

@@ -380,3 +380,78 @@ class BroadcastTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class IncrementalSyncTests(unittest.TestCase):
+    """b41：增量 since / 墓碑 / 改号旧号清理。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "house.db"
+        self.store = hs_mod.HouseStore(self.db)
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def test_since_only_returns_newer_and_tombstone_on_delete(self):
+        a = self.store.upsert_house(make_house("1-1001"), operator="涛(iPhone)")
+        b = self.store.upsert_house(make_house("1-1002"), operator="涛(iPhone)")
+        self.assertGreaterEqual(b["revision"], a["revision"] + 1)
+        page = self.store.list_houses(since=a["revision"])
+        self.assertEqual([h["roomKey"] for h in page["houses"]], ["1-1002"])
+        self.assertEqual(page["topRevision"], b["revision"])
+        self.store.hard_delete("1-1001", operator="涛(iPhone)", origin_device_id="dev")
+        after = self.store.list_houses(since=b["revision"])
+        self.assertEqual([x["roomKey"] for x in after["deleted"]], ["1-1001"])
+        self.assertEqual(after["deletedTotal"], 1)
+
+    def test_deleted_only_tombstone_page(self):
+        self.store.upsert_house(make_house("1-1003"), operator="涛(iPhone)")
+        self.store.hard_delete("1-1003", operator="涛(iPhone)", origin_device_id="dev")
+        out = self.store.list_houses(deleted_only=True)
+        self.assertEqual([x["roomKey"] for x in out["deleted"]], ["1-1003"])
+        self.assertEqual(out["houses"], [])
+
+    def test_move_writes_old_room_tombstone(self):
+        self.store.upsert_house(make_house("1-1004"), operator="涛(iPhone)")
+        top = self.store.list_houses()["topRevision"]
+        moved = self.store.move_house("1-1004", make_house("2-1004", tower=2),
+                                      operator="涛(iPhone)", origin_device_id="dev")
+        self.assertEqual(moved["roomKey"], "2-1004")
+        self.assertIsNone(self.store.get_house("1-1004"))
+        out = self.store.list_houses(since=top)
+        self.assertIn("1-1004", [x["roomKey"] for x in out["deleted"]])
+        self.assertIn("2-1004", [h["roomKey"] for h in out["houses"]])
+
+
+class BackupConsoleTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.store = hs_mod.HouseStore(self.root / "house.db")
+        import sys
+        sys.path.insert(0, str(HERE.parent / "admin-console"))
+        import admin_backup
+        self.console = admin_backup.BackupConsole(self.store)
+
+    def tearDown(self):
+        self.store.close()
+        self.tmp.cleanup()
+
+    def test_create_list_restore_roundtrip(self):
+        self.store.upsert_house(make_house("1-3001"), operator="涛(iPhone)")
+        created = self.console.create()
+        self.assertTrue(created["ok"])
+        name = created["item"]["name"]
+        listing = self.console.list()
+        self.assertIn(name, [x["name"] for x in listing["items"]])
+        stats = listing["items"][0]["stats"]["tables"]
+        self.assertEqual(stats.get("houses"), 1)
+        # 再写一套后还原备份，房源应回到 1 套
+        self.store.upsert_house(make_house("1-3002"), operator="涛(iPhone)")
+        self.assertEqual(len(self.store.list_houses()["houses"]), 2)
+        res = self.console.restore(name, actor="涛")
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(self.store.list_houses()["houses"]), 1)
+        self.assertTrue((self.console.dir / res["safety"]).exists())
