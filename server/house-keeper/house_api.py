@@ -560,7 +560,6 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
         if path == f"{PREFIX}/release" and method == "POST":
             if not auth_house():
                 return True
-            import hashlib
             file_name = urllib.parse.unquote(handler.headers.get("X-File-Name") or "app.ipa")
             raw = read_raw(300 * 1024 * 1024)
             if raw is None:

@@ -38,6 +38,7 @@ struct HouseEditView: View {
     @State private var conflictFields: [HouseFieldConflict] = []
     /// 冲突弹窗点“仍然覆盖”时重放本次推送（force=true）
     @State private var conflictRetry: (() -> Void)?
+    @State private var conflictAbandon: (() -> Void)?
     @State private var conflictServerRoomKey: String = ""
 
     /// 用户是否手动改过座号（改过后不再被房号前缀自动覆盖）
@@ -143,14 +144,11 @@ struct HouseEditView: View {
                     retry?()
                 }
                 Button("放弃修改", role: .cancel) {
-                    let key = conflictServerRoomKey
+                    let abandon = conflictAbandon
                     conflictFields = []
                     conflictRetry = nil
-                    if !key.isEmpty {
-                        Task { @MainActor in
-                            _ = try? await HouseRepository.shared.pull(deep: true)
-                        }
-                    }
+                    conflictAbandon = nil
+                    abandon?()
                 }
             } message: {
                 Text(conflictTip ?? "")
@@ -1239,6 +1237,14 @@ struct HouseEditView: View {
                                              opAction: opAction, opDetail: opDetail,
                                              rollback: rollback, changedFields: changedFields,
                                              force: true)
+                        }
+                        conflictAbandon = {
+                            guard let rollback else { return }
+                            Task { @MainActor in
+                                _ = await SyncTaskCenter.shared.abandon(rollback: rollback)
+                                NotificationCenter.default.post(
+                                    name: HouseListView.houseStoreChanged, object: nil)
+                            }
                         }
                         HouseRepository.shared.clearPending(logRoomKey)
                     } else {

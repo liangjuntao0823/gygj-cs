@@ -516,6 +516,11 @@ func begin(id: UUID,
         transient = nil
     }
 
+    /// 用户在冲突弹窗选择“放弃修改”：把本次保存整套撤回（改名包含目录/主键回退）。
+    func abandon(rollback: HouseUploadRollback) async -> Bool {
+        await Self.performRollback(rollback)
+    }
+
     // MARK: 手动重试（唯一的重试入口，绝不自动触发）
 
     func retry(id: UUID) {
