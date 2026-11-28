@@ -353,10 +353,24 @@ enum CloudUser {
         return t.isEmpty ? "未设置" : t
     }
 
-    /// b41：本机房源按账号分库。文件名只用账号名的 SHA256 前 16 位，
-    /// 避免中文/斜杠/空格进入路径；切账号只切换库文件，旧库原样保留、不清空。
+    /// b41：本机房源按服务器账号（租户令牌）分库，而不是按用户名字。
+    /// 用户名只是展示名，改名不能把房源库改名；换一个服务器令牌才是真正换账号。
+    /// 文件名只用令牌的 SHA256 前 16 位，旧库原样保留、不清空，只保证当前账号读不到。
+    static var accountIdentity: String {
+        if let t = KeychainStore.load(MeterCloudConfig.tokenKey), !t.isEmpty { return t }
+        let fm = FileManager.default
+        if let dir = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            let url = dir.appendingPathComponent("meter-cloud-token")
+            if let s = try? String(contentsOf: url, encoding: .utf8) {
+                let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !t.isEmpty { return t }
+            }
+        }
+        return "local"
+    }
+
     static var storeFileComponent: String {
-        let data = Data(safeName.utf8)
+        let data = Data(accountIdentity.utf8)
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined().prefix(16).description
     }
 }

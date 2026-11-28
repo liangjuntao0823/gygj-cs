@@ -156,22 +156,29 @@ struct AgentToolApp: App {
         let main = try ModelContainer(for: mainSchema, configurations: [
             ModelConfiguration("MainStore", schema: mainSchema, url: MainStoreLocation.perAppURL())
         ])
-        // b41：房源本机库按账号分文件（housekeeper-<账号hash>.store）。
-        // 旧版单库 housekeeper.store 在升级后首次启动时归到当前账号：
-        // 复制而不是删除，确保旧文件仍可作为兜底；之后切账号各自读写自己的库，
-        // 不清空任何账号的数据，只保证当前账号读不到别的账号。
+        // b41：房源本机库按服务器账号（租户令牌 hash）分文件。
+        // 升级首次启动只迁移一次：优先旧单库 housekeeper.store，其次旧用户名库，
+        // 再次 local 库；复制而不是删除。迁移完成后换令牌就是另一份空库，
+        // 旧库原样保留但当前账号读不到。
         let root = DataRoot.url()
         let accountURL = root.appendingPathComponent("housekeeper-\(CloudUser.storeFileComponent).store")
         let legacyURL = root.appendingPathComponent("housekeeper.store")
+        let localURL = root.appendingPathComponent("housekeeper-\(SHA256.hash(data: Data("local".utf8)).map { String(format: "%02x", $0) }.joined().prefix(16)).store")
+        let oldNameURL = root.appendingPathComponent("housekeeper-\(SHA256.hash(data: Data(CloudUser.safeName.utf8)).map { String(format: "%02x", $0) }.joined().prefix(16)).store")
         let fm = FileManager.default
-        if !fm.fileExists(atPath: accountURL.path), fm.fileExists(atPath: legacyURL.path) {
-            for suffix in ["", "-shm", "-wal"] {
-                let from = URL(fileURLWithPath: legacyURL.path + suffix)
-                let to = URL(fileURLWithPath: accountURL.path + suffix)
-                if fm.fileExists(atPath: from.path) {
-                    try? fm.copyItem(at: from, to: to)
+        let migrationKey = "house.storeMigratedToAccount.v1"
+        if !fm.fileExists(atPath: accountURL.path), !UserDefaults.standard.bool(forKey: migrationKey) {
+            for source in [legacyURL, oldNameURL, localURL] where fm.fileExists(atPath: source.path) {
+                for suffix in ["", "-shm", "-wal"] {
+                    let from = URL(fileURLWithPath: source.path + suffix)
+                    let to = URL(fileURLWithPath: accountURL.path + suffix)
+                    if fm.fileExists(atPath: from.path) {
+                        try? fm.copyItem(at: from, to: to)
+                    }
                 }
+                break
             }
+            UserDefaults.standard.set(true, forKey: migrationKey)
         }
         let house = try ModelContainer(for: houseSchema, configurations: [
             ModelConfiguration("HouseStore", schema: houseSchema, url: accountURL)
