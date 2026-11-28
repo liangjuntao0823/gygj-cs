@@ -571,7 +571,7 @@ final class HouseRemoteClient {
               let url = URL(string: "/api/house/backups", relativeTo: base) else {
             throw HouseAPIError(message: "服务器地址无效")
         }
-        let sha = SHA256.hash(data: uploadData).map { String(format: "%02x", $0) }.joined()
+        let sha = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.timeoutInterval = 300
