@@ -302,7 +302,7 @@ final class BusinessReminderSync {
 
         let items = BusinessReminderPlanner.reminders(
             properties: properties, payouts: payouts,
-            now: Date(), horizonDays: 90, maxCount: 5000)
+            now: Date(), horizonDays: 365, maxCount: 5000)
         let payload: [[String: Any]] = items.map { item in
             ["id": item.id, "dueAt": item.fireDate.timeIntervalSince1970,
              "title": item.title, "body": item.body]
