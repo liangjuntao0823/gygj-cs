@@ -357,7 +357,7 @@ enum CloudUser {
     /// 用户名只是展示名，改名不能把房源库改名；换一个服务器令牌才是真正换账号。
     /// 文件名只用令牌的 SHA256 前 16 位，旧库原样保留、不清空，只保证当前账号读不到。
     static var accountIdentity: String {
-        if let t = KeychainStore.load(MeterCloudConfig.tokenKey), !t.isEmpty { return t }
+        if let t = KeychainStore.load("meter.cloud.token"), !t.isEmpty { return t }
         let fm = FileManager.default
         if let dir = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
             let url = dir.appendingPathComponent("meter-cloud-token")
