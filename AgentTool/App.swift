@@ -3,6 +3,7 @@ import SwiftData
 import UserNotifications
 import CoreData
 import Combine
+import CryptoKit
 
 // Tab 路由，用于工作台快捷操作跳转
 final class TabRouter: ObservableObject {
