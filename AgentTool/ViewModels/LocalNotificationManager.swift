@@ -164,6 +164,9 @@ enum BusinessReminderPlanner {
         let cal = Calendar.current
         let today = cal.startOfDay(for: now)
         let horizonEnd = cal.date(byAdding: .day, value: max(1, horizonDays), to: today) ?? today
+        // 租期到期后的“每天一条”不受 90 天经营提醒窗口限制：向后滚动 365 天，
+        // 每次 App 重建提醒会继续顺延；直到续租、退租或删除房源才停止。
+        let leaseHorizonEnd = cal.date(byAdding: .day, value: 365, to: today) ?? horizonEnd
         var items: [BusinessReminderItem] = []
 
         func fireDate(_ day: Date) -> Date? {
@@ -204,7 +207,7 @@ enum BusinessReminderPlanner {
                         title: "租期到期提醒", body: body, fireDate: fire, tab: 3))
                 }
                 var day = max(today, cal.date(byAdding: .day, value: 1, to: endDay) ?? today)
-                while day < horizonEnd {
+                while day < leaseHorizonEnd {
                     if let fire = fireDate(day) {
                         let overdue = cal.dateComponents([.day], from: endDay, to: day).day ?? 1
                         let body = "🔴\(p.roomNumber)房\(cal.component(.day, from: end))号到期，房东\(p.landlord)，已超期\(overdue)天，请关注！"

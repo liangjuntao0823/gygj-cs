@@ -489,3 +489,42 @@ class TestBusinessReminders(unittest.TestCase):
         self.assertFalse(user["reminders"].get("dev1"))
         self.hub.run_due_reminders(now=due + 1, limit=10)
         self.assertEqual(self.sender.calls, [])
+
+
+class TestAdminPushCustomization(unittest.TestCase):
+    def setUp(self):
+        self.tmp, self.hub, self.sender = make_hub()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_templates_group_mode_and_icon(self):
+        self.hub.register(code="123456", username="涛", bark_key=KEY_A)
+        token = next(iter(self.hub.store.doc()["users"]))
+        d = self.hub.store.doc()
+        d["adminPush"] = {
+            "templates": {"house:change": {"title": "改房提醒-{event}",
+                                            "body": "原：{body}", "group": "自定义组"}},
+            "groupMode": "custom", "icon": "https://x/icon.png",
+            "groupIcons": {"自定义组": "https://x/group.png"},
+        }
+        self.hub.store.save(d)
+        title, body, _sub, group, icon = self.hub._customize(
+            "house", "change", "原标题", "原正文", "")
+        self.assertEqual(title, "改房提醒-change")
+        self.assertEqual(body, "原：原正文")
+        self.assertEqual(group, "自定义组")
+        self.assertEqual(icon, "https://x/group.png")
+
+    def test_wechat_config_roundtrip(self):
+        self.hub.register(code="123456", username="涛", bark_key=KEY_A)
+        token = next(iter(self.hub.store.doc()["users"]))
+        res = self.hub.set_wechat(token, {"enabled": True, "providers": {
+            "serverChan": {"enabled": True, "sendKey": "SCT123"},
+            "miao": {"enabled": True, "id": "ABC"},
+        }})
+        self.assertTrue(res["ok"])
+        view = self.hub.get_wechat(token)
+        self.assertTrue(view["enabled"])
+        self.assertTrue(view["providers"]["serverChan"]["enabled"])
+        self.assertEqual(view["providers"]["miao"]["id"], "ABC")
