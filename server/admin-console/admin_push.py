@@ -133,6 +133,9 @@ class PushConsole:
             user_enabled = prefs.get("enabled", True) is not False
             user_modules = self._modules_for_user(user)
             tenant = tenant_by_hub.get(str(token), {})
+            if not tenant and isinstance(tenants.get(str(token)), dict):
+                # 有些老租户没有写 notify_user_token，但令牌本身就是用户令牌。
+                tenant = tenants.get(str(token), {})
             house_access = tenant.get("house_access", True) is not False if tenant else False
             devices: list[dict[str, Any]] = []
             for d in user.get("devices", []):
