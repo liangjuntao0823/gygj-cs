@@ -1076,11 +1076,36 @@ class HouseStore:
             # 不能把旧房的分享/访问/审计痕迹挂到新记录上。
             conn.execute("DELETE FROM house_audit_log WHERE room_key=?", (room_key,))
             conn.execute("DELETE FROM share_visits WHERE room_key=?", (room_key,))
-            share_ids = [r["id"] for r in conn.execute(
-                "SELECT id FROM share_records WHERE room_key=?", (room_key,)).fetchall()]
-            for sid in share_ids:
+            # 单房分享整条删；合集/公开选房只从 room_keys 里摘掉这套房，
+            # 摘空后整条记录删掉，避免已删房号继续挂在历史分享里。
+            share_rows = conn.execute(
+                "SELECT id,room_key,room_keys FROM share_records "
+                "WHERE room_key=? OR room_keys LIKE ?",
+                (room_key, f'%"{room_key}"%')).fetchall()
+            for sr in share_rows:
+                sid = int(sr["id"])
+                if str(sr["room_key"] or "") == room_key:
+                    conn.execute("DELETE FROM share_assets WHERE share_id=?", (sid,))
+                    conn.execute("DELETE FROM share_visits WHERE share_id=?", (sid,))
+                    conn.execute("DELETE FROM share_records WHERE id=?", (sid,))
+                    continue
+                try:
+                    keys = [str(k) for k in (json.loads(sr["room_keys"] or "[]") or [])]
+                except Exception:
+                    keys = []
+                if room_key not in keys:
+                    continue
+                conn.execute("DELETE FROM share_visits WHERE share_id=? AND room_key=?",
+                             (sid, room_key))
+                remaining = [k for k in keys if k != room_key]
                 conn.execute("DELETE FROM share_assets WHERE share_id=?", (sid,))
-            conn.execute("DELETE FROM share_records WHERE room_key=?", (room_key,))
+                if remaining:
+                    conn.execute(
+                        "UPDATE share_records SET room_keys=? WHERE id=?",
+                        (json.dumps(remaining, ensure_ascii=False), sid))
+                else:
+                    conn.execute("DELETE FROM share_visits WHERE share_id=?", (sid,))
+                    conn.execute("DELETE FROM share_records WHERE id=?", (sid,))
             conn.execute("DELETE FROM houses WHERE room_key=?", (room_key,))
             self._write_outbox(conn, event_id, room_key, action, operator, title, body,
                                {"deleted": True, "hardDelete": True,

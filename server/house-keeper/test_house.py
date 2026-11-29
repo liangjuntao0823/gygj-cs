@@ -284,6 +284,21 @@ class HouseStoreTests(unittest.TestCase):
                                    expected_revision=1)
         self.assertIsNone(self.store.get_house("1-2059"))
 
+    def test_hard_delete_prunes_multi_room_share(self):
+        """合集/公开选房分享里也要摘掉已删房号，摘空后整条删除。"""
+        self.store.upsert_house(make_house("1-2059"), operator="A")
+        self.store.upsert_house(make_house("1-1001"), operator="A")
+        rec = self.store.share_records_add(
+            "", "wechat", "合集", "A", kind="collection",
+            room_keys=["1-2059", "1-1001"])
+        self.store.register_share_asset(int(rec["id"]), "shares/cover.jpg")
+        self.store.hard_delete("1-2059", "A")
+        left = self.store.share_record_get(int(rec["id"]))
+        self.assertIsNotNone(left)
+        self.assertEqual(left["roomKeys"], ["1-1001"])
+        self.store.hard_delete("1-1001", "A")
+        self.assertIsNone(self.store.share_record_get(int(rec["id"])))
+
     def test_hard_delete_is_idempotent(self):
         self.store.upsert_house(make_house(), operator="A")
         self.assertTrue(self.store.hard_delete("1-2059", "A")["hardDelete"])
