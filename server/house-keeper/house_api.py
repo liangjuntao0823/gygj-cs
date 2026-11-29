@@ -266,7 +266,8 @@ def ops_tick(store: Any, hub: Any) -> None:
 
 
 def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) -> bool:
-    if not (path.startswith(PREFIX) or path.startswith(PUBLIC_PREFIX)):
+    # b44：短链 /s/<token> 不属于 API 前缀，必须在入口放行，否则会被当成 404 直接拒绝。
+    if not (path.startswith(PREFIX) or path.startswith(PUBLIC_PREFIX) or path.startswith("/s/")):
         return False
     method = method.upper()
 

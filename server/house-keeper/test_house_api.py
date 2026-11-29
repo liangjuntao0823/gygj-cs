@@ -137,6 +137,32 @@ class FakeAuthHandler:
     def _send(self, obj, code):
         self.sent.append((code, obj))
 
+    def send_response(self, code):
+        self.sent.append((code, None))
+
+    def send_header(self, key, value):
+        pass
+
+    def end_headers(self):
+        pass
+
+    class _W:
+        def write(self, data):
+            pass
+
+    wfile = _W()
+
+
+class FakeShareStore:
+    class _Signer:
+        def verify(self, token):
+            return None
+
+    share_signer = _Signer()
+
+    def share_record_by_token(self, token):
+        return None
+
 
 class StatsStore:
     def stats(self):
@@ -162,6 +188,14 @@ class HouseAuthTests(unittest.TestCase):
         done = house_api.route_request(h, "GET", "/api/house/stats", StatsStore(), None)
         self.assertTrue(done)
         self.assertEqual(h.sent[0][0], 401)
+
+    def test_short_link_path_is_accepted(self):
+        # b44 回归：/s/<token> 不属 API 前缀，入口不能提前 return False。
+        h = FakeAuthHandler(None)
+        h.path = "/s/bogus"
+        done = house_api.route_request(h, "GET", "/s/bogus", FakeShareStore(), None)
+        self.assertTrue(done)
+        self.assertEqual(h.sent[0][0], 410)
 
 
 if __name__ == "__main__":
