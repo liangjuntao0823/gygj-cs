@@ -1000,6 +1000,7 @@ struct AIToolExecutor {
                 return "快速备份失败（请到设置→备份数据手动重试）"
             }
             logAI(category: "备份", action: "快速备份", result: "成功", detail: url.lastPathComponent)
+            Task { await CloudBackupService.autoUploadFastBackup(zipURL: url) }
             return "快速备份成功：\(url.lastPathComponent)，已自动上传云端（失败会在下次打开自动重试），时间 \(dateText(Date()))"
 
         case "create_full_backup":

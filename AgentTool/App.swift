@@ -370,7 +370,7 @@ extension EnvironmentValues {
 struct MainTabView: View {
     @EnvironmentObject private var tabRouter: TabRouter
     @Environment(\.modelContext) private var modelContext
-    // v1.12：自动备份快速备份需要房源容器（保存快照中的房源 JSON）
+    // v1.12：自动备份调用快速备份；快速备份不含房源（房源统一从服务器恢复），房源容器仅用于生成媒体清单
     @Environment(\.houseModelContext) private var houseModelContext
     // v2.22：在线更新——启动检查到新版本弹一次窗（开关关掉就不查）
     @ObservedObject private var updateCenter = UpdateCenter.shared
@@ -551,6 +551,9 @@ struct MainTabView: View {
             MeterStore.shared.startAutoRefreshIfNeeded()
             refreshAutoBackupTimer()
             checkAutoBackup()
+            // v1.12：启动重试上次没上传成功的备份，并执行云端自动备份保留策略
+            Task { await CloudBackupService.retryPendingUploads() }
+            Task { await CloudBackupService.enforceCloudRetention() }
             // v2.68：分享扩展配套——镜像非敏感配置进 App Group + 合并扩展写的本机日志
             SharedBridge.writeMirrors()
             BackupLogStore.mergeExtensionLogs()
@@ -585,6 +588,8 @@ struct MainTabView: View {
             LocalNotificationManager.shared.deliverMissedNotifications()
             LocalNotificationManager.shared.rebuildAll(modelContext: modelContext)
             checkAutoBackup()
+            // v1.12：回前台重试未上传的云端备份
+            Task { await CloudBackupService.retryPendingUploads() }
             // v2.68：回前台刷新配置镜像 + 合并分享扩展写的本机日志
             SharedBridge.writeMirrors()
             BackupLogStore.mergeExtensionLogs()
@@ -853,9 +858,12 @@ struct MainTabView: View {
             defaults.set(slotKey, forKey: "autoBackupCompletedSlot")
             defaults.synchronize()
             BackupLogStore.log(category: "备份", action: "自动快速备份", result: "成功", detail: url.lastPathComponent, checksum: BackupV5Manager.sha1OfFile(at: url) ?? "")
-            // 备份落本机磁盘；旧桶自动上传已下线
-            Task { @MainActor in
-                automaticBackupMessage = "自动备份成功：\(url.lastPathComponent)"
+            // 自动上传云端（后台；失败入队下次启动/回前台重试）
+            Task {
+                await CloudBackupService.autoUploadFastBackup(zipURL: url)
+                await MainActor.run {
+                    automaticBackupMessage = "自动备份成功：\(url.lastPathComponent)\n" + CloudBackupService.uploadState(of: url.lastPathComponent)
+                }
             }
             // 按保留天数清理旧自动备份（v1.12：只清理自动快速备份，手动备份不参与）
             cleanupAutoFastBackups(days: retentionDays())

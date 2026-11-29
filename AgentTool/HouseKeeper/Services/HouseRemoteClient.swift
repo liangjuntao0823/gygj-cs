@@ -795,16 +795,18 @@ final class HouseRemoteClient {
         return try decode(RemoteBackupList.self, data: data).backups
     }
 
-    /// 上传备份 zip 到服务器；isAuto 标记快速自动备份（云端保留策略据此裁剪）
-    func uploadBackup(name: String, data: Data, isAuto: Bool) async throws {
+    /// 上传备份 zip 到服务器；isAuto 标记快速自动备份（云端保留策略据此裁剪）。
+    /// v2.72 对齐：zip 从文件流式上传并回报真实进度，不再整包读进内存（全量备份含照片视频，避免 OOM）。
+    func uploadBackup(fileURL: URL, name: String, isAuto: Bool,
+                      progress: @escaping (Double) -> Void) async throws {
         guard let base = URL(string: endpoint),
               let url = URL(string: "/api/house/backups", relativeTo: base) else {
             throw HouseAPIError(message: "服务器地址无效")
         }
-        let sha = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let sha = try Self.sha256HexOfFile(fileURL)
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 300
+        req.timeoutInterval = 600
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         req.setValue(sha, forHTTPHeaderField: "X-Content-SHA256")
         req.setValue(name, forHTTPHeaderField: "X-Backup-Name")
@@ -812,21 +814,25 @@ final class HouseRemoteClient {
         if let t = token, !t.isEmpty {
             req.setValue("Bearer \(t)", forHTTPHeaderField: "Authorization")
         }
-        req.httpBody = data
-        let (_, resp) = try await URLSession.shared.data(for: req)
-        guard let http = resp as? HTTPURLResponse else {
-            throw HouseAPIError(message: "备份上传失败（服务器响应无效）")
-        }
-        if http.statusCode == 403 {
-            throw HouseAPIError(message: "暂无房源访问权限，请联系管理员开通", forbidden: true)
-        }
-        guard http.statusCode == 200 else {
-            throw HouseAPIError(message: "备份上传失败（服务器 \(http.statusCode)）")
+        let delegate = BackupUploadProgressDelegate(onProgress: progress)
+        let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        let task = session.uploadTask(with: req, fromFile: fileURL)
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            delegate.onCompletion = { result in
+                switch result {
+                case .success:
+                    cont.resume()
+                case .failure(let error):
+                    cont.resume(throwing: error)
+                }
+            }
+            task.resume()
         }
     }
 
-    /// 从服务器下载备份 zip 二进制（落盘与 CRC 校验由调用方完成）
-    func downloadBackup(name: String) async throws -> Data {
+    /// 从服务器下载备份 zip 到指定文件（流式落盘，不整包进内存；CRC 校验由调用方完成）。
+    func downloadBackup(name: String, to destination: URL) async throws {
         let path = "/api/house/backups/\(encodedRoomKey(name))"
         guard let base = URL(string: endpoint),
               let url = URL(string: path, relativeTo: base) else {
@@ -834,21 +840,45 @@ final class HouseRemoteClient {
         }
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
-        req.timeoutInterval = 300
+        req.timeoutInterval = 600
         if let t = token, !t.isEmpty {
             req.setValue("Bearer \(t)", forHTTPHeaderField: "Authorization")
         }
-        let (data, resp) = try await URLSession.shared.data(for: req)
+        let (tempURL, resp) = try await URLSession.shared.download(for: req)
         guard let http = resp as? HTTPURLResponse else {
+            try? FileManager.default.removeItem(at: tempURL)
             throw HouseAPIError(message: "备份下载失败（服务器响应无效）")
         }
         if http.statusCode == 403 {
+            try? FileManager.default.removeItem(at: tempURL)
             throw HouseAPIError(message: "暂无房源访问权限，请联系管理员开通", forbidden: true)
         }
         guard http.statusCode == 200 else {
+            try? FileManager.default.removeItem(at: tempURL)
             throw HouseAPIError(message: "备份下载失败（服务器 \(http.statusCode)）")
         }
-        return data
+        try? FileManager.default.removeItem(at: destination)
+        try FileManager.default.moveItem(at: tempURL, to: destination)
+    }
+
+    /// 从服务器下载备份 zip 二进制（少量调用方使用；大文件请走 downloadBackup(name:to:)）
+    func downloadBackup(name: String) async throws -> Data {
+        let temp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("backup-\(UUID().uuidString).zip")
+        defer { try? FileManager.default.removeItem(at: temp) }
+        try await downloadBackup(name: name, to: temp)
+        return try Data(contentsOf: temp)
+    }
+
+    /// 流式计算备份文件 SHA256（不整包读入内存）。
+    private static func sha256HexOfFile(_ url: URL) throws -> String {
+        var hasher = SHA256()
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        while let chunk = try handle.read(upToCount: 1_048_576), !chunk.isEmpty {
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     /// 删除服务器上的备份 zip
@@ -1397,5 +1427,55 @@ struct HouseSyncPayload {
         if let changedFields { d["changed"] = changedFields }
         if force { d["force"] = true }
         return d
+    }
+}
+
+
+// MARK: - 备份上传进度 Delegate
+
+private final class BackupUploadProgressDelegate: NSObject, URLSessionDataDelegate {
+    private let onProgress: (Double) -> Void
+    var onCompletion: ((Result<Void, Error>) -> Void)?
+    private var lastReported: Double = -1
+    private var statusCode: Int?
+
+    init(onProgress: @escaping (Double) -> Void) {
+        self.onProgress = onProgress
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didSendBodyData bytesSent: Int64, totalBytesSent: Int64,
+                    totalBytesExpectedToSend: Int64) {
+        guard totalBytesExpectedToSend > 0 else { return }
+        let p = min(Double(totalBytesSent) / Double(totalBytesExpectedToSend), 1.0)
+        if p - lastReported >= 0.01 || p >= 1.0 {
+            lastReported = p
+            onProgress(p)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        statusCode = (response as? HTTPURLResponse)?.statusCode
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didCompleteWithError error: Error?) {
+        if let error {
+            onCompletion?(.failure(error))
+            return
+        }
+        let code = statusCode ?? (task.response as? HTTPURLResponse)?.statusCode
+        if let code, code == 403 {
+            onCompletion?(.failure(HouseAPIError(message: "暂无房源访问权限，请联系管理员开通", forbidden: true)))
+            return
+        }
+        if let code, code != 200 {
+            onCompletion?(.failure(HouseAPIError(message: "备份上传失败（服务器 \(code)）")))
+            return
+        }
+        onCompletion?(.success(()))
     }
 }

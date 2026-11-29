@@ -20,10 +20,11 @@ HTTP 直传 / 直出下载 / 删除。替代旧桶 backups/<用户>/ 目录与 L
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 
 def _clean_segment(value: str) -> str:
@@ -84,6 +85,53 @@ class BackupStore:
         self._meta_path(path).write_text(
             json.dumps(record, ensure_ascii=False), encoding="utf-8")
         return record
+
+    def save_stream(self, owner: str, name: str, stream: BinaryIO,
+                    length: int, is_auto: bool) -> dict[str, Any]:
+        """把请求体按块写入磁盘，避免全量备份 zip 整包进内存。
+
+        - 写入同目录 .part 文件，长度完整后才原子替换为正式 zip；
+        - 中途断开/长度不足时删除 .part，不留下半个备份；
+        - 元数据口径与 save() 完全一致。
+        """
+        fn = _clean_file_name(name)
+        if not fn.lower().endswith(".zip"):
+            raise ValueError("unsupported backup extension")
+        path = self._zip_path(owner, fn)
+        if path is None:
+            raise ValueError("invalid backup path")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        part = path.with_name(path.name + ".part")
+        remaining = int(length)
+        try:
+            with open(part, "wb") as f:
+                while remaining > 0:
+                    chunk = stream.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        raise ValueError("incomplete upload")
+                    f.write(chunk)
+                    remaining -= len(chunk)
+            os.replace(part, path)
+        except Exception:
+            try:
+                part.unlink()
+            except OSError:
+                pass
+            raise
+        record = {
+            "name": fn,
+            "size": int(length),
+            "date": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime()),
+            "isAuto": bool(is_auto),
+        }
+        self._meta_path(path).write_text(
+            json.dumps(record, ensure_ascii=False), encoding="utf-8")
+        return record
+
+    def public_path(self, owner: str, name: str) -> Path | None:
+        """返回可流式下载的 zip 实体路径（不存在返回 None）。"""
+        path = self._zip_path(owner, name)
+        return path if path is not None and path.is_file() else None
 
     def list_backups(self, owner: str) -> list[dict[str, Any]]:
         d = self._owner_dir(owner)

@@ -15,6 +15,7 @@ enum SyncTaskKind: String, Codable, CaseIterable {
     case retry       // 补漏与失败重试
     case mediaDelete // 删云端媒体（本地已删，云端对象没删掉）
     case ledgerPull  // 只读取某套房的服务器账本
+    case ledgerUpload // 只上传某套房的待确认账本（不推房源）
 
     var displayName: String {
         switch self {
@@ -26,6 +27,7 @@ enum SyncTaskKind: String, Codable, CaseIterable {
         case .retry: return "重试失败任务"
         case .mediaDelete: return "清理服务器多余媒体"
         case .ledgerPull: return "读取服务器房源账本"
+        case .ledgerUpload: return "上传收租账本"
         }
     }
 
@@ -39,6 +41,7 @@ enum SyncTaskKind: String, Codable, CaseIterable {
         case .retry: return "wrench.and.screwdriver"
         case .mediaDelete: return "trash.slash"
         case .ledgerPull: return "list.bullet.rectangle"
+        case .ledgerUpload: return "arrow.up.doc"
         }
     }
 
@@ -873,6 +876,8 @@ final class TaskRetryPerformer {
             await retryMediaDownload(item, completion: completion)
         case .ledgerPull:
             await retryLedgerPull(item, completion: completion)
+        case .ledgerUpload:
+            await retryLedgerUpload(item, completion: completion)
         case .media, .retry:
             if item.isHouseUpload == true {
                 await retryHouseUpload(item, completion: completion)
@@ -904,6 +909,31 @@ final class TaskRetryPerformer {
             completion(.success(note: "已重新读取 \(total) 条账本，请返回房源页查看"))
         } else {
             completion(.failure(message: failed.joined(separator: "；")))
+        }
+    }
+
+    /// 账本上传失败后重试：直接重跑账本上行，不能再走 retryPushUp（那只推房源，账本永远上不去）。
+    private func retryLedgerUpload(_ item: TaskRecord,
+                                   completion: @escaping (TaskRetryOutcome) -> Void) async {
+        let keys = item.roomKeys
+        guard !keys.isEmpty else {
+            completion(.failure(message: "任务里没有房号，请回房源页重新保存账本"))
+            return
+        }
+        var failures: [String] = []
+        var uploaded = 0
+        for key in keys {
+            let result = await HouseLedgerStore.syncPending(roomKey: key, existingTaskID: item.id)
+            if result.success {
+                uploaded += 1
+            } else {
+                failures.append("\(key)：\(result.message)")
+            }
+        }
+        if failures.isEmpty {
+            completion(.success(note: "已重新上传 \(uploaded) 套房的账本"))
+        } else {
+            completion(.failure(message: failures.joined(separator: "；")))
         }
     }
 

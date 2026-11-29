@@ -36,8 +36,8 @@ PREFIX = "/api/house"
 PUBLIC_PREFIX = "/api/public"
 # 媒体上传上限 500MB（图片 / 视频）
 MEDIA_BODY_LIMIT = 500 * 1024 * 1024
-# 备份 zip 上传上限 200MB（全量备份含媒体镜像，体积大于单条媒体）
-BACKUP_BODY_LIMIT = 200 * 1024 * 1024
+# 备份 zip 上传上限 8GB（全量备份含照片视频，整包可能数 GB；按块落盘，不整包进内存）
+BACKUP_BODY_LIMIT = 8 * 1024 * 1024 * 1024
 # 备份目录归属：当前单库固定 default；阶段 D 可按令牌隔离
 BACKUP_OWNER = "default"
 # 对外分享域名（微信抓取只用 80/443）。由 systemd 注入，例如 http://114.132.93.85；
@@ -1039,14 +1039,22 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
                 return True
             file_name = handler.headers.get("X-Backup-Name") or _q(handler).get("name", "")
             is_auto = (handler.headers.get("X-Is-Auto") or "").lower() in ("1", "true", "yes")
-            data = read_raw(BACKUP_BODY_LIMIT)
-            if data is None:
-                return send(400, {"ok": False, "error": "bad_or_too_large"})
+            try:
+                length = int(handler.headers.get("Content-Length") or 0)
+            except (TypeError, ValueError):
+                length = 0
+            if length <= 0 or length > BACKUP_BODY_LIMIT:
+                handler.close_connection = True
+                return send(400, {"ok": False, "error": "bad_or_too_large",
+                                  "length": length, "limit": BACKUP_BODY_LIMIT})
             if not file_name:
                 file_name = f"backup-{int(time.time())}.zip"
             try:
-                record = store.backups.save(BACKUP_OWNER, file_name, data, is_auto)
+                # 大文件按块直接落盘，不能 read_raw 整包读进内存（全量备份含照片视频）
+                record = store.backups.save_stream(
+                    BACKUP_OWNER, file_name, handler.rfile, length, is_auto)
             except ValueError as e:
+                handler.close_connection = True
                 return send(400, {"ok": False, "error": str(e)})
             return send(200, {"ok": True, "record": record})
 
@@ -1059,10 +1067,11 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
                 return send(404, {"ok": False, "error": "not_found"})
             name = segs[0]
             if method == "GET":
-                data = store.backups.read(BACKUP_OWNER, name)
-                if data is None:
+                path = store.backups.public_path(BACKUP_OWNER, name)
+                if path is None:
                     return send(404, {"ok": False, "error": "not_found"})
-                return send_file(200, data, "application/zip", download_name=name)
+                # 流式发送，避免大备份整包读入内存
+                return send_path(200, path, "application/zip", download_name=name)
             if method == "DELETE":
                 deleted = store.backups.delete(BACKUP_OWNER, name)
                 if not deleted:

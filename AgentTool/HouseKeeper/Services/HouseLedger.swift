@@ -339,22 +339,39 @@ enum HouseLedgerStore {
         return loadPendingUnlocked(roomKey: roomKey)
     }
 
-    /// 把某房待确认事件逐条上报服务器；成功并入本地正式账本并清 pending，失败保留 + markDirty
-    static func syncPending(roomKey: String) async {
-        guard HouseServerMode.ready else { markDirty(roomKey); return }
-        guard await HouseLedgerSyncGate.shared.begin(roomKey) else { return }
+    /// 把某房待确认事件逐条上报服务器；成功并入本地正式账本并清 pending，失败保留 + markDirty。
+    /// - Parameter existingTaskID: 任务中心「手动重试」传当前任务 id，复用该任务展示进度，
+    ///   不在重试过程中再新建一条任务；为 nil 时按正常上行新建任务。
+    /// - Returns: 是否全部成功 + 给任务中心的说明，供手动重试分支结算原任务。
+    @discardableResult
+    static func syncPending(roomKey: String, existingTaskID: UUID? = nil) async -> (success: Bool, message: String) {
+        guard HouseServerMode.ready else {
+            markDirty(roomKey)
+            return (false, "尚未绑定账号令牌")
+        }
+        guard await HouseLedgerSyncGate.shared.begin(roomKey) else {
+            return (false, "这套房的账本正在上传，请稍后再试")
+        }
         defer { Task { await HouseLedgerSyncGate.shared.end(roomKey) } }
         let pending = pendingEvents(roomKey: roomKey)
-        guard !pending.isEmpty else { clearDirty(roomKey); return }
+        guard !pending.isEmpty else {
+            clearDirty(roomKey)
+            return (true, "没有待上传的账本，已清零")
+        }
         // b42：账本上行统一挂任务中心；成功/失败都在任务中心可见。
-        let taskID = await MainActor.run {
-            SyncTaskCenter.shared.begin(kind: .pushUp, title: "上传收租账本",
-                                        roomKeys: [roomKey], total: pending.count,
-                                        note: "准备上传 \(pending.count) 条账本",
-                                        subject: roomKey,
-                                        detail: pending.prefix(3).map { $0.action }.joined(separator: "、")
-                                            + (pending.count > 3 ? " 等 \(pending.count) 条" : ""),
-                                        source: "本机账本")
+        let taskID: UUID
+        if let existingTaskID {
+            taskID = existingTaskID
+        } else {
+            taskID = await MainActor.run {
+                SyncTaskCenter.shared.begin(kind: .ledgerUpload, title: "上传收租账本",
+                                            roomKeys: [roomKey], total: pending.count,
+                                            note: "准备上传 \(pending.count) 条账本",
+                                            subject: roomKey,
+                                            detail: pending.prefix(3).map { $0.action }.joined(separator: "、")
+                                                + (pending.count > 3 ? " 等 \(pending.count) 条" : ""),
+                                            source: "本机账本")
+            }
         }
         var uploaded: [HouseLedgerEvent] = []
         var failed = false
@@ -376,18 +393,23 @@ enum HouseLedgerStore {
         }
         if failed {
             markDirty(roomKey)
-            await MainActor.run {
-                SyncTaskCenter.shared.finish(id: taskID, success: false,
-                                             failure: "\(roomKey) 有账本没传上，点重试")
+            if existingTaskID == nil {
+                await MainActor.run {
+                    SyncTaskCenter.shared.finish(id: taskID, success: false,
+                                                 failure: "\(roomKey) 有账本没传上，点重试")
+                }
             }
-        } else {
-            clearDirty(roomKey)
+            return (false, "\(roomKey) 有账本没传上，点重试")
+        }
+        clearDirty(roomKey)
+        if existingTaskID == nil {
             await MainActor.run {
                 SyncTaskCenter.shared.finish(id: taskID, success: true,
                                              note: "已上传 \(uploaded.count) 条账本",
                                              result: "服务器已接收 \(uploaded.count) 条，待上传清零")
             }
         }
+        return (true, "已上传 \(uploaded.count) 条账本")
     }
 
     /// 补传所有 dirty 房号的待确认账本事件（全量同步时调用）

@@ -94,7 +94,7 @@ struct BackupFileBrowseViewV5: View {
                     if mode == .browse {
                         Section {
                             Button {
-                                // 快速备份（含账本+房源+清单，自动上传云端）
+                                // 快速备份（账本 + 媒体清单，不含房源与媒体文件；成功后自动上传云端）
                                 performBackup(kind: .fast)
                             } label: {
                                 Label("新建快速备份", systemImage: "bolt.circle")
@@ -470,6 +470,10 @@ struct BackupFileBrowseViewV5: View {
 
     /// 实时刷新服务器备份清单并同步显示
     private func refreshCloud() {
+        guard HouseServerMode.ready else {
+            showMessageInContext("未连接服务器。请先到「账号与服务器」绑定账号后再刷新。")
+            return
+        }
         isRefreshingCloud = true
         Task {
             do {
@@ -531,13 +535,17 @@ struct BackupFileBrowseViewV5: View {
 
     /// 手动上传备份到服务器。快速/全量均整体上传 zip（媒体已含在全量 zip 内）。
     private func uploadBackup(url: URL, kind: BackupKindV5) {
+        guard HouseServerMode.ready else {
+            showMessageInContext("未连接服务器。请先到「账号与服务器」绑定账号后再上传。")
+            return
+        }
         uploadingName = url.lastPathComponent
         uploadProgress = 0
         uploadStage = "正在上传备份文件…"
         let isFast = (kind == .fast)
         Task {
             do {
-                try await CloudBackupService.uploadZip(url: url) { p in
+                try await CloudBackupService.uploadZip(url: url, isAuto: false) { p in
                     Task { @MainActor in self.uploadProgress = p }
                 }
                 await MainActor.run {
@@ -558,6 +566,10 @@ struct BackupFileBrowseViewV5: View {
     }
 
     private func downloadCloud(_ record: CloudBackupService.CloudRecord) {
+        guard HouseServerMode.ready else {
+            showMessageInContext("未连接服务器。请先到「账号与服务器」绑定账号。")
+            return
+        }
         // 本地已有该备份 → 提示无需下载，不重复下载
         if let existing = CloudBackupService.localCopyIfExists(name: record.name) {
             showMessageInContext("本地已存在该备份：\(existing.lastPathComponent)\n无需重复下载，可直接在本地备份中恢复。")
@@ -586,6 +598,10 @@ struct BackupFileBrowseViewV5: View {
     private func performDelete() {
         guard let target = deleteTarget else { return }
         if target.isCloud {
+            guard HouseServerMode.ready else {
+                showMessageInContext("未连接服务器。请先到「账号与服务器」绑定账号。")
+                return
+            }
             Task {
                 do {
                     try await CloudBackupService.deleteRemoteBackup(name: target.name)
@@ -622,6 +638,9 @@ struct BackupFileBrowseViewV5: View {
         Task {
             do {
                 if let cloudName = target.cloudName {
+                    guard HouseServerMode.ready else {
+                        throw BackupV5Error.invalidBackup("未连接服务器，请先到「账号与服务器」绑定账号")
+                    }
                     // 云端：先查本地是否已有该备份（有 → 直接按本地恢复，无 → 自动下载到本地后恢复）
                     let localHit = CloudBackupService.localCopyIfExists(name: cloudName)
                     restoreStage = (localHit != nil)

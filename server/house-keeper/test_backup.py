@@ -74,6 +74,23 @@ class BackupStoreTests(unittest.TestCase):
     def test_delete_missing_returns_false(self):
         self.assertFalse(self.store.delete("default", "nope.zip"))
 
+    def test_save_stream_writes_complete_file(self):
+        import io
+        payload = b"x" * (2 * 1024 * 1024 + 7)
+        rec = self.store.save_stream("default", "全量_big.zip", io.BytesIO(payload),
+                                     len(payload), is_auto=False)
+        self.assertEqual(rec["size"], len(payload))
+        self.assertEqual(self.store.read("default", "全量_big.zip"), payload)
+        self.assertFalse((self.store._owner_dir("default") / "全量_big.zip.part").exists())
+
+    def test_save_stream_rejects_incomplete_body(self):
+        import io
+        with self.assertRaises(ValueError):
+            self.store.save_stream("default", "快速_bad.zip", io.BytesIO(b"short"),
+                                   100, is_auto=True)
+        self.assertEqual(self.store.list_backups("default"), [])
+        self.assertFalse((self.store._owner_dir("default") / "快速_bad.zip.part").exists())
+
 
 class HouseStoreBackupMountTests(unittest.TestCase):
     def test_backups_attached_to_house_store(self):
