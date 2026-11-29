@@ -1077,8 +1077,8 @@ final class HouseRemoteClient {
         req.setValue(asciiName, forHTTPHeaderField: "X-File-Name")
         req.setValue(String(data.count), forHTTPHeaderField: "Content-Length")
         req.httpBody = data
-        let (resp, http) = try await URLSession.shared.data(for: req)
-        guard let http = resp as? HTTPURLResponse else {
+        let (resp, response) = try await URLSession.shared.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
             throw HouseAPIError(message: "服务器无响应")
         }
         if http.statusCode == 403 {
