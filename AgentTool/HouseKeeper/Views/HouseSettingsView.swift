@@ -112,9 +112,19 @@ struct ServerConfigView: View {
     @State private var authTip: String?
     @State private var authPositive = true
     @State private var tokenVersion = 0
+    @ObservedObject private var meterStore = MeterStore.shared
 
     private var sync: MeterCloudSync { MeterCloudSync.shared }
-    private var bound: Bool { _ = tokenVersion; return sync.hasToken }
+    /// 地址栏里保存过的地址非空才算“已配置”；不能只看 token，
+    /// 否则新装 App 的 Keychain 旧令牌会让本页显示“已绑定授权令牌”。
+    private var hasConfiguredEndpoint: Bool {
+        !((meterStore.settings.cloudEndpointRaw ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
+    private var bound: Bool {
+        _ = tokenVersion
+        return sync.hasToken && hasConfiguredEndpoint
+    }
 
     init() {
         _username = State(initialValue: CloudUser.username)
@@ -268,6 +278,7 @@ struct ServerConfigView: View {
         }
         MeterStore.shared.settings.cloudEndpoint = v
         MeterStore.shared.saveSettings()
+        tokenVersion += 1   // 触发连接状态/绑定行重算（saveSettings 已写入 configured 标记）
         busy = true
         serverTip = nil
         Task {
@@ -282,6 +293,7 @@ struct ServerConfigView: View {
     private func disconnect() {
         MeterStore.shared.settings.cloudEndpointRaw = nil
         MeterStore.shared.saveSettings()
+        tokenVersion += 1
         endpointInput = ""
         serverTip = "已断开：服务器地址已清空（账号令牌保留）"
         tipPositive = false

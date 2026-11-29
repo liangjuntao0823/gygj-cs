@@ -319,6 +319,9 @@ class HubRuntime:
             "ok": True,
             "token": user.get("token", ""),
             "username": user.get("username", ""),
+            # b50：后台角色（admin/normal/single）。App 用它决定「后台与运营」里
+            # 只对管理员展示“远程配置 / 后台密码”，缺省按普通用户处理。
+            "role": str(user.get("role") or "normal"),
             "createdAt": user.get("created_at", ""),
             "updatedAt": user.get("updated_at", ""),
             "prefs": prefs,

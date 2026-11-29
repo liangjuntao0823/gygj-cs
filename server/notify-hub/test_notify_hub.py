@@ -91,6 +91,13 @@ class TestRegisterAndProfile(unittest.TestCase):
 
         me = self.hub.public_view(self.hub.store.get_user(view["token"]))
         self.assertEqual(me["devices"][0]["name"], "我的 iPhone")
+        self.assertEqual(me["role"], "normal")
+        doc = self.hub.store.doc()
+        doc["users"][view["token"]]["role"] = "admin"
+        self.hub.store.save(doc)
+        self.assertEqual(
+            self.hub.public_view(self.hub.store.get_user(view["token"]))["role"],
+            "admin")
 
     def test_source_device_mapping_for_single_device(self):
         view, err = self.hub.register(code="123456", username="涛", bark_key=KEY_A,

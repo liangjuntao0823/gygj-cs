@@ -872,7 +872,9 @@ struct SettingsView: View {
                                     ? "\(notifyHub.username.isEmpty ? "已绑定" : notifyHub.username) · \(notifyHub.devices.count) 台设备 · 业务通知\(notifyHub.channelEnabled ? "开" : "关")"
                                     : "未绑定 · BARK / 微信公众号 · 板块双开关") { CloudPushSettingsView() }
                     settingsRow("后台与运营", icon: "chart.bar.xaxis",
-                                subtitle: "远程配置 · 获客分析 · 分享记录 · 后台密码") { AdminOpsSettingsPage() }
+                                subtitle: notifyHub.isAdmin
+                                    ? "远程配置 · 获客分析 · 分享记录 · 后台密码"
+                                    : "获客分析 · 分享记录") { AdminOpsSettingsPage() }
                     settingsRow("存储与清理", icon: "internaldrive",
                                 subtitle: "数据文件夹 · AI 产物 · 下载的安装包 · 服务器孤儿媒体") { StorageSettingsPage() }
                 } header: {
@@ -3407,18 +3409,24 @@ struct AdminPasswordView: View {
 
 
 struct AdminOpsSettingsPage: View {
+    @ObservedObject private var hub = NotifyHub.shared
+
     var body: some View {
         List {
-            NavigationLink {
-                RemoteConfigAdminView()
-            } label: {
-                Label {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("远程配置")
-                        Text("公告 · 功能开关 · 数值参数 · 提示文案 · 在线更新 · AI 模型 · 版本记录")
-                            .font(.caption2).foregroundStyle(.secondary)
-                    }
-                } icon: { Image(systemName: "slider.horizontal.3") }
+            // b50：「远程配置」「后台密码」只对后台角色为管理员的用户展示。
+            // 角色由 /api/notify/me 的 role 字段下发；未绑定/拉取失败时按普通用户处理（fail closed）。
+            if hub.isAdmin {
+                NavigationLink {
+                    RemoteConfigAdminView()
+                } label: {
+                    Label {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("远程配置")
+                            Text("公告 · 功能开关 · 数值参数 · 提示文案 · 在线更新 · AI 模型 · 版本记录")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                    } icon: { Image(systemName: "slider.horizontal.3") }
+                }
             }
             NavigationLink {
                 ShareInsightView()
@@ -3442,20 +3450,25 @@ struct AdminOpsSettingsPage: View {
                     }
                 } icon: { Image(systemName: "link.badge.plus") }
             }
-            NavigationLink {
-                AdminPasswordView()
-            } label: {
-                Label {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("后台密码")
-                        Text("修改网页管理后台 admin 的登录密码")
-                            .font(.caption2).foregroundStyle(.secondary)
-                    }
-                } icon: { Image(systemName: "key.fill") }
+            if hub.isAdmin {
+                NavigationLink {
+                    AdminPasswordView()
+                } label: {
+                    Label {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("后台密码")
+                            Text("修改网页管理后台 admin 的登录密码")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                    } icon: { Image(systemName: "key.fill") }
+                }
             }
         }
         .navigationTitle("后台与运营")
         .navigationBarTitleDisplayMode(.inline)
+        .task {
+            if hub.isBound { await hub.refreshMe() }
+        }
     }
 }
 

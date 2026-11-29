@@ -35,6 +35,9 @@ final class MeterStore: ObservableObject {
     // MARK: - 加载 / 保存
 
     private func load() {
+        // 先按未配置处理；只有读到有效的 settings.json 且地址非空才置 true，
+        // 避免文件缺失/损坏时沿用上一次的已配置标记。
+        SharedBridge.defaults.set(false, forKey: MeterCloudConfig.endpointConfiguredKey)
         do {
             if let data = try? Data(contentsOf: fileURL) {
                 meters = try JSONDecoder().decode([MeterLedger].self, from: data)
@@ -45,6 +48,8 @@ final class MeterStore: ObservableObject {
             // 非 MainActor 的 CloudOps/分享扩展需要读服务器地址：设置加载后同步到共享区。
             SharedBridge.defaults.set(settings.cloudEndpoint, forKey: MeterCloudConfig.endpointCacheKey)
             SharedBridge.defaults.set(settings.cloudEndpoint, forKey: SharedBridge.kEndpoint)
+            SharedBridge.defaults.set(!(settings.cloudEndpointRaw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                                      forKey: MeterCloudConfig.endpointConfiguredKey)
             if settings.openId.isEmpty, let link = parseOpenId(from: settings.queryLink) {
                 settings.openId = link
             }
@@ -72,6 +77,8 @@ final class MeterStore: ObservableObject {
             try data.write(to: settingsURL, options: .atomic)
             SharedBridge.defaults.set(settings.cloudEndpoint, forKey: MeterCloudConfig.endpointCacheKey)
             SharedBridge.defaults.set(settings.cloudEndpoint, forKey: SharedBridge.kEndpoint)
+            SharedBridge.defaults.set(!(settings.cloudEndpointRaw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                                      forKey: MeterCloudConfig.endpointConfiguredKey)
         } catch {
         }
         // v1.95：设置变化后立即按新开关/间隔重建定时器
@@ -733,6 +740,8 @@ private struct NotifyHubResponse: Codable {
     let ok: Bool?
     let token: String?
     let username: String?
+    /// b50：后台角色（admin / normal / single）；旧服务器无此字段时为 nil，按普通用户处理。
+    let role: String?
     let prefs: NotifyHubPrefs?
     let devices: [NotifyHubDevice]?
     let events: [NotifyHubEvent]?
@@ -775,6 +784,8 @@ final class NotifyHub: ObservableObject {
 
     @Published var isBound = false
     @Published var username = ""
+    /// b50：后台角色，只由服务器档案刷新；失败/未绑定时按普通用户（隐藏管理员入口）。
+    @Published var role = "normal"
     @Published var devices: [NotifyHubDevice] = []
     @Published var events: [NotifyHubEvent] = []
     @Published var prefs = NotifyHubPrefs(enabled: true, modules: ["meter": true, "house": true, "todo": true, "business": true])
@@ -794,6 +805,8 @@ final class NotifyHub: ObservableObject {
     }
 
     var token: String? { KeychainStore.load(NotifyHubConfig.tokenKey) }
+    /// 只有后台角色为管理员才展示远程配置 / 后台密码；角色未知一律按普通用户处理。
+    var isAdmin: Bool { role == "admin" }
     var channelEnabled: Bool { prefs.enabled ?? true }
     var meterModuleEnabled: Bool { prefs.modules?["meter"] ?? true }
     var houseModuleEnabled: Bool { prefs.modules?["house"] ?? true }
@@ -905,6 +918,9 @@ final class NotifyHub: ObservableObject {
         if let name = obj.username, !name.isEmpty {
             username = name
             defaults.set(name, forKey: NotifyHubConfig.usernameCacheKey)
+        }
+        if let newRole = obj.role {
+            role = newRole
         }
         if let p = obj.prefs { prefs = p }
         if let d = obj.devices { devices = d }

@@ -144,6 +144,9 @@ enum MeterCloudConfig {
     /// 非 MainActor 可读的服务器地址缓存（MeterStore 加载/保存设置时同步写入），
     /// 供 CloudOps / 分享扩展等后台路径使用，避免跨 actor 读 @Published 设置。
     static let endpointCacheKey = "meter.cloud.endpoint"
+    /// 是否由用户显式填写过服务器地址（不是 defaultEndpoint 兜底值）。
+    /// 新装/断开后为 false，用于避免“地址为空却显示已接入服务器/已绑定令牌”。
+    static let endpointConfiguredKey = "meter.cloud.endpointConfigured"
 
     nonisolated static func persistedEndpoint() -> String {
         var s = (SharedBridge.defaults.string(forKey: endpointCacheKey) ?? "")

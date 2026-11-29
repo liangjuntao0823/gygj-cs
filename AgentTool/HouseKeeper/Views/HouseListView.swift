@@ -84,6 +84,8 @@ struct HouseListView: View {
     /// 点左上角刷新时的确认弹窗：有本地隐藏房源时先问“恢复还是保持隐藏”，
     /// 没有隐藏房源时确认“是否从服务器同步”，避免点一下就直接拉取。
     @State private var refreshPrompt: RefreshPrompt?
+    /// b50：未配置服务器时，「去配置」直接打开服务器配置页。
+    @State private var showServerConfig = false
     @State private var isBatchDelete = false
     @State private var deleteRunning = false
     @State private var deleteDone = 0
@@ -131,10 +133,12 @@ struct HouseListView: View {
     /// 手势会拦截 confirmationDialog 按钮点击，删除确认因此无反应）——统一改用单一 alert 呈现所有确认/提示
     /// v1.16 需求2：枚举仅保留「分享方式选择」两类（multiShare/singleShare）；删除/批量删除走独立 showDeleteConfirm
     enum RefreshPrompt: Identifiable {
+        case notConfigured
         case confirm(deep: Bool, summary: String)
         case hidden(count: Int, deep: Bool, summary: String?)
         var id: String {
             switch self {
+            case .notConfigured: return "notConfigured"
             case .confirm: return "confirm"
             case .hidden: return "hidden"
             }
@@ -379,6 +383,10 @@ struct HouseListView: View {
             .sheet(item: $showEditHouse) { house in
                 HouseEditView(house: house)
             }
+            // b50：刷新时发现未配置服务器，点「去配置」直接进服务器配置页
+            .sheet(isPresented: $showServerConfig) {
+                NavigationStack { ServerConfigView() }
+            }
             .navigationDestination(item: $showDetailHouse) { house in
                 HouseDetailView(house: house)
             }
@@ -467,6 +475,14 @@ struct HouseListView: View {
             // 点左上角总刷新才触发；自动对账（进页/45 秒）不弹，避免打断当前操作。
             .alert(item: $refreshPrompt) { prompt in
                 switch prompt {
+                case .notConfigured:
+                    return Alert(
+                        title: Text("请先配置服务器"),
+                        message: Text("还没有配置服务器地址或绑定授权令牌。请先到服务器配置页填写地址并连接，再刷新房源。"),
+                        primaryButton: .default(Text("去配置")) {
+                            showServerConfig = true
+                        },
+                        secondaryButton: .cancel(Text("取消")))
                 case .confirm(let deep, let summary):
                     return Alert(
                         title: Text("与服务器同步房源？"),
@@ -1457,6 +1473,12 @@ struct HouseListView: View {
             showToast("正在同步中，请稍候")
             return
         }
+        // b50：地址为空/未绑定令牌时不再发 preview（原来会 401 后弹“仍可继续同步”），
+        // 直接引导去服务器配置页。
+        guard HouseServerMode.ready else {
+            refreshPrompt = .notConfigured
+            return
+        }
         let hidden = HouseLocalDeletionStore.count()
         isSyncing = true
         Task {
@@ -1507,7 +1529,7 @@ struct HouseListView: View {
             return await runServerSync(retryTaskID: retryTaskID, deep: deep)
         }
         // 旧对象存储直连兜底链路已下线：未连接服务器时仅返回失败，本地数据可离线查看
-        return .failed("服务器未连接，请检查网络后重试")
+        return .failed("请先配置服务器，再刷新房源")
     }
 
 
