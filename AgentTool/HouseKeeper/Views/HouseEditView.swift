@@ -1120,6 +1120,7 @@ struct HouseEditView: View {
     /// 后台全程只看值类型小抄，不读 SwiftData 模型对象。
     /// 服务器模式推送：媒体文件经服务器 HTTP 落服务器磁盘，文本与媒体引用走服务器权威接口。
     /// 本机沿用现有本地通知文案；服务器再向其他接入设备广播。
+    @MainActor
     private func launchServerPush(target: House, mediaSnapshots: [MediaUploadSnapshot],
                                   kind: CloudPushKind, oldRoomKey: String,
                                   opAction: String, opDetail: String,
@@ -1130,25 +1131,19 @@ struct HouseEditView: View {
         let logRoomKey = target.mediaRoomKey
         let taskSubject = "\(logRoomKey) · \(target.layout) · \(target.price)元 · \(target.landlord)"
         let taskDetail = opDetail.isEmpty ? opAction : opDetail
-        if !mediaSnapshots.isEmpty {
-            Task { @MainActor in
-                SyncTaskCenter.shared.begin(
-                    id: taskID, kind: .media, title: "上传房源实拍媒体",
-                    roomKeys: [target.mediaRoomKey], total: mediaSnapshots.count,
-                    note: "准备上传", files: mediaSnapshots.map { $0.fileName },
-                    isHouseUpload: true, rollback: rollback,
-                    subject: taskSubject, detail: taskDetail, source: "本机房源编辑 · 媒体")
-            }
-        }
-        if mediaSnapshots.isEmpty, let rollback {
-            Task { @MainActor in
-                SyncTaskCenter.shared.begin(
-                    id: taskID, kind: .pushUp, title: "保存房源到服务器",
-                    roomKeys: [logRoomKey], total: 1,
-                    note: "准备上传", files: [], isHouseUpload: true, rollback: rollback,
-                    subject: taskSubject, detail: taskDetail, source: "本机房源编辑")
-            }
-        }
+        // 必须在工作 Task 创建前同步建任务：以前包在 Task { @MainActor } 里异步排队，
+        // 工作 Task 快速失败时 finish 找不到任务，随后 begin 才把任务加进来，永久卡“进行中”。
+        SyncTaskCenter.shared.begin(
+            id: taskID,
+            kind: mediaSnapshots.isEmpty ? .pushUp : .media,
+            title: mediaSnapshots.isEmpty ? "保存房源到服务器" : "上传房源实拍媒体",
+            roomKeys: mediaSnapshots.isEmpty ? [logRoomKey] : [target.mediaRoomKey],
+            total: max(1, mediaSnapshots.count),
+            note: "准备上传",
+            files: mediaSnapshots.isEmpty ? [] : mediaSnapshots.map { $0.fileName },
+            isHouseUpload: true, rollback: rollback,
+            subject: taskSubject, detail: taskDetail,
+            source: mediaSnapshots.isEmpty ? "本机房源编辑" : "本机房源编辑 · 媒体")
         let work = Task {
             // 媒体实体落服务器磁盘：服务器模式下直传服务器 HTTP；
             // 媒体失败不阻塞文本权威同步，未传成功的文件由媒体补传队列后续重试。
@@ -1159,9 +1154,17 @@ struct HouseEditView: View {
                 defer { Task { await MediaActivityGate.shared.endUpload() } }
                 // 新增房源的媒体成功并入「新增房源」一条；普通编辑/改名仍按旧版
                 // 单独写「新增图片/新增视频（本地→服务器）」。
-                uploadResult = try? await uploadMedia(snapshots: mediaSnapshots,
-                                                       writeSuccessLog: (kind != .newHouse),
-                                                       taskID: taskID)
+                do {
+                    uploadResult = try await uploadMedia(snapshots: mediaSnapshots,
+                                                         writeSuccessLog: (kind != .newHouse),
+                                                         taskID: taskID)
+                } catch {
+                    if Self.isCancellation(error) {
+                        SyncTaskCenter.shared.cancel(id: taskID, note: "已取消上传，未改服务器")
+                        return
+                    }
+                    throw error
+                }
                 // 服务器可能把同名/无后缀文件唯一化；把真实落盘名回写到本地记录，
                 // 后续 pushHouse 的 media_refs 才能和服务器磁盘对得上。
                 if let pairs = uploadResult?.uploaded, !pairs.isEmpty {
@@ -1246,13 +1249,12 @@ struct HouseEditView: View {
                                    detail: failureDetail,
                                    room: logRoomKey, cloud: false)
                 await MainActor.run {
-                    // 有 rollback 的任务保留在失败区，允许「撤回本次改动」
-                    if mediaSnapshots.isEmpty, rollback == nil {
-                        SyncTaskCenter.shared.finish(
-                            id: taskID, success: false,
-                            failure: failureDetail,
-                            result: "本机已保存；服务器未更新")
-                    }
+                    // 失败一律进「待处理」：有 rollback 的可「撤回本次改动」，
+                    // 没有 rollback 的也能手动重试；不再静默卡在进行中。
+                    SyncTaskCenter.shared.finish(
+                        id: taskID, success: false,
+                        failure: failureDetail,
+                        result: "本机已保存；服务器未更新")
                     if let api = error as? HouseAPIError, api.fieldConflict {
                         // 同字段冲突：保留本机内容，弹窗让用户选择“仍然覆盖/放弃修改”。
                         let lines = api.fieldConflicts.map { c in
@@ -1264,6 +1266,7 @@ struct HouseEditView: View {
                             ? "服务器已有另一版改动，本次未上传；本机内容已保留。"
                             : "本次未上传，本机内容已保留。\n\(lines)"
                         conflictRetry = {
+                            SyncTaskCenter.shared.purge(id: taskID)
                             launchServerPush(target: target, mediaSnapshots: mediaSnapshots,
                                              kind: kind, oldRoomKey: oldRoomKey,
                                              opAction: opAction, opDetail: opDetail,
@@ -1274,6 +1277,7 @@ struct HouseEditView: View {
                             guard let rollback else { return }
                             Task { @MainActor in
                                 _ = await SyncTaskCenter.shared.abandon(rollback: rollback)
+                                SyncTaskCenter.shared.purge(id: taskID)
                                 NotificationCenter.default.post(
                                     name: HouseListView.houseStoreChanged, object: nil)
                                 abandonTip = "已撤回本次改动，本机恢复为服务器当前值，本次没有保存任何改动。\n如需继续修改，可先到房源详情页点右上角「单房刷新」，核对新旧值后再改。"
@@ -1334,11 +1338,11 @@ struct HouseEditView: View {
                 continue
             }
             do {
-                let data = try Data(contentsOf: url)
                 HouseSyncProgress.shared.updateStage(roomKey: snap.localRoomKey, direction: .upload, label: "正在上传")
+                // 流式上传：不再先 Data(contentsOf:) 把整个视频读进内存。
                 let result = try await HouseRepository.shared.uploadMedia(
                     roomKey: snap.roomKey, fileName: snap.fileName,
-                    kind: snap.kind, data: data)
+                    kind: snap.kind, fileURL: url)
                 // 本地文件名/后缀保持不动（原名原后缀），服务器唯一化/转码后的真实名
                 // 已由 HouseRemoteClient 写入 HouseMediaNameMap；media_refs 照映射取。
                 // 这里不再改本地文件或模型文件名，避免磁盘与账本对不上。

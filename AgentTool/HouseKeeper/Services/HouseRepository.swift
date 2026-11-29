@@ -223,7 +223,7 @@ final class HouseRepository {
 
     /// b42：账本读取也统一走任务中心；失败留在任务中心可重试。
     func ledgerTask(roomKey: String) async throws -> [RemoteLedgerEvent] {
-        let taskID = SyncTaskCenter.shared.begin(kind: .cloudPull, title: "读取服务器账本",
+        let taskID = SyncTaskCenter.shared.begin(kind: .ledgerPull, title: "读取服务器账本",
                                                  roomKeys: [roomKey], total: 1,
                                                  note: "准备读取账本",
                                                  subject: roomKey, detail: "拉取这套房的收租/续租/退租流水",
@@ -286,6 +286,12 @@ final class HouseRepository {
                      data: Data) async throws -> (objectKey: String, fileName: String) {
         try await HouseRemoteClient.shared.uploadMedia(roomKey: roomKey, fileName: fileName,
                                                        kind: kind, data: data)
+    }
+
+    func uploadMedia(roomKey: String, fileName: String, kind: String,
+                     fileURL: URL) async throws -> (objectKey: String, fileName: String) {
+        try await HouseRemoteClient.shared.uploadMedia(fileURL: fileURL, roomKey: roomKey,
+                                                       fileName: fileName, kind: kind)
     }
 
     func deleteMedia(roomKey: String, fileName: String) async throws {

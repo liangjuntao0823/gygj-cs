@@ -14,6 +14,7 @@ enum SyncTaskKind: String, Codable, CaseIterable {
     case cloudDelete // 删云端
     case retry       // 补漏与失败重试
     case mediaDelete // 删云端媒体（本地已删，云端对象没删掉）
+    case ledgerPull  // 只读取某套房的服务器账本
 
     var displayName: String {
         switch self {
@@ -24,6 +25,7 @@ enum SyncTaskKind: String, Codable, CaseIterable {
         case .cloudDelete: return "从服务器删除房源"
         case .retry: return "重试失败任务"
         case .mediaDelete: return "清理服务器多余媒体"
+        case .ledgerPull: return "读取服务器房源账本"
         }
     }
 
@@ -36,6 +38,7 @@ enum SyncTaskKind: String, Codable, CaseIterable {
         case .cloudDelete: return "trash"
         case .retry: return "wrench.and.screwdriver"
         case .mediaDelete: return "trash.slash"
+        case .ledgerPull: return "list.bullet.rectangle"
         }
     }
 
@@ -195,6 +198,7 @@ final class SyncTaskCenter: ObservableObject {
 
     private let failedKey = "taskCenter.failed.v1"
     private let doneKey = "taskCenter.done.v1"
+    private let runningKey = "taskCenter.running.v1"
     private let maxFailed = 100
     // b44：最近完成保留更多条，方便回溯“传了什么、改了什么”；上限仍防无限膨胀。
     private let maxDone = 100
@@ -222,6 +226,7 @@ final class SyncTaskCenter: ObservableObject {
         item.detail = detail.isEmpty ? nil : detail
         item.source = source.isEmpty ? nil : source
         running.append(item)
+        persist()
         return item.id
     }
 
@@ -239,6 +244,9 @@ func begin(id: UUID,
                subject: String = "",
                detail: String = "",
                source: String = "") -> UUID {
+        // 同一个 id 重复 begin（快速连点、冲突重试）只保留一条，避免 finish 只移除第一条、
+        // 第二条永远卡在“进行中”。
+        if running.contains(where: { $0.id == id }) { return id }
         var item = TaskRecord(id: id, kind: kind, title: title, roomKeys: roomKeys,
                               note: note, files: files, total: max(1, total), state: .running)
         item.isHouseUpload = isHouseUpload
@@ -247,6 +255,7 @@ func begin(id: UUID,
         item.detail = detail.isEmpty ? nil : detail
         item.source = source.isEmpty ? nil : source
         running.append(item)
+        persist()
         return id
     }
 
@@ -297,6 +306,7 @@ func begin(id: UUID,
             return
         }
         var item = running.remove(at: idx)
+        running.removeAll { $0.id == id }
         item.finishedAt = Date()
         item.currentFileFraction = nil
         item.bytesPerSecond = nil
@@ -372,7 +382,7 @@ func begin(id: UUID,
     func cancel(id: UUID, note: String) {
         if let idx = running.firstIndex(where: { $0.id == id }) {
             var item = running.remove(at: idx)
-            item.state = .finished
+            item.state = .cancelled
             item.finishedAt = Date()
             item.note = note
             pushDone(item)
@@ -428,8 +438,16 @@ func begin(id: UUID,
                 item.failure = "取消未完全完成：服务器不可达或部分媒体未清，点重试继续撤回"
                 item.finishedAt = Date()
                 failed.insert(item, at: 0)
-                persist()
+            } else {
+                // 撤回成功也要在任务中心留一条「已取消」，不能只在操作日志里看得到。
+                item.state = .cancelled
+                item.finishedAt = Date()
+                item.note = "已取消，本次改动已完整撤回"
+                item.currentFileFraction = nil
+                item.bytesPerSecond = nil
+                pushDone(item)
             }
+            persist()
         }
     }
 
@@ -464,6 +482,20 @@ func begin(id: UUID,
                                  ? "已把「\(item.title)」的本次改动撤回：本机与服务器都恢复到保存前"
                                  : "「\(item.title)」已尽量撤回；服务器不可达或部分媒体已被替换，请刷新房源核对",
                                room: rollback.roomKey, cloud: true)
+            var settled = item
+            settled.finishedAt = Date()
+            settled.currentFileFraction = nil
+            settled.bytesPerSecond = nil
+            if ok {
+                settled.state = .cancelled
+                settled.note = "已撤回本次改动"
+                pushDone(settled)
+            } else {
+                settled.state = .failed
+                settled.failure = "撤回未完成：服务器不可达或部分媒体未清，点「继续撤回」再试"
+                failed.insert(settled, at: 0)
+            }
+            persist()
             NotificationCenter.default.post(name: NSNotification.Name("HouseStoreChanged"), object: nil)
         }
     }
@@ -759,6 +791,12 @@ func begin(id: UUID,
            let list = try? JSONDecoder().decode([TaskRecord].self, from: data) {
             done = list
         }
+        // running 也要落盘：进程在上传/同步/删除中途被杀，重进 App 时 bootstrap
+        // 才能把它们转成“已中断”，而不是任务凭空消失。
+        if let data = UserDefaults.standard.data(forKey: runningKey),
+           let list = try? JSONDecoder().decode([TaskRecord].self, from: data) {
+            running = list
+        }
     }
 
     private func persist() {
@@ -767,6 +805,9 @@ func begin(id: UUID,
         }
         if let data = try? JSONEncoder().encode(done) {
             UserDefaults.standard.set(data, forKey: doneKey)
+        }
+        if let data = try? JSONEncoder().encode(running) {
+            UserDefaults.standard.set(data, forKey: runningKey)
         }
     }
 
@@ -830,12 +871,39 @@ final class TaskRetryPerformer {
             await retryMediaDelete(item, completion: completion)
         case .mediaDownload:
             await retryMediaDownload(item, completion: completion)
+        case .ledgerPull:
+            await retryLedgerPull(item, completion: completion)
         case .media, .retry:
             if item.isHouseUpload == true {
                 await retryHouseUpload(item, completion: completion)
             } else {
                 await retryMedia(item, completion: completion)
             }
+        }
+    }
+
+    /// 账本读取失败：只重读这一套的服务器账本，不再触发整次云端同步。
+    private func retryLedgerPull(_ item: TaskRecord,
+                                 completion: @escaping (TaskRetryOutcome) -> Void) async {
+        let keys = item.roomKeys
+        guard !keys.isEmpty else {
+            completion(.failure(message: "任务里没有房号，请回房源页重新打开账本"))
+            return
+        }
+        var total = 0
+        var failed: [String] = []
+        for key in keys {
+            do {
+                let events = try await HouseRepository.shared.ledger(roomKey: key)
+                total += events.count
+            } catch {
+                failed.append("\(key)：\(error.localizedDescription)")
+            }
+        }
+        if failed.isEmpty {
+            completion(.success(note: "已重新读取 \(total) 条账本，请返回房源页查看"))
+        } else {
+            completion(.failure(message: failed.joined(separator: "；")))
         }
     }
 
@@ -848,21 +916,25 @@ final class TaskRetryPerformer {
         let local = (try? ctx.fetch(FetchDescriptor<House>())) ?? []
         var byKey: [String: House] = [:]
         for h in local where !h.isTrashed { byKey[h.mediaRoomKey] = h }
-        let total = max(item.total, 1)
+        let houses = item.roomKeys.compactMap { byKey[$0] }
+        let total = max(1, houses.reduce(0) { $0 + $1.mediaItems.count })
+        var processed = 0
         var downloaded = 0
         var failed = 0
-        SyncTaskCenter.shared.advance(id: item.id, done: item.done, total: total, note: "重新下载媒体…")
-        for key in item.roomKeys {
-            guard let house = byKey[key] else { continue }
+        SyncTaskCenter.shared.advance(id: item.id, done: 0, total: total, note: "重新下载媒体…")
+        for house in houses {
+            let key = house.mediaRoomKey
             let records = house.mediaItems.map { ($0.fileName, $0.kind) }
             guard !records.isEmpty else { continue }
+            let base = processed
             let result = await HouseRepository.shared.downloadMissingMedia(
                 roomKey: key,
                 records: records,
                 onProgress: { fileDone, _, name in
                     Task { @MainActor in
+                        // 第二套开始不能再从 1 涨：processed 是前几套已处理的总数。
                         SyncTaskCenter.shared.advance(id: item.id,
-                                                     done: min(total, item.done + fileDone),
+                                                     done: min(total, base + fileDone),
                                                      total: total,
                                                      note: "下载 \(name)")
                     }
@@ -872,6 +944,7 @@ final class TaskRetryPerformer {
                 media.house = house
                 ctx.insert(media)
             }
+            processed += records.count
             downloaded += result.files.count
             failed += result.failedFiles.count
             try? ctx.save()
@@ -894,6 +967,7 @@ final class TaskRetryPerformer {
             completion(.failure(message: "没有记录到具体文件，请到这套房编辑页重新操作")); return
         }
         var failures: [String] = []
+        var missing: [String] = []
         let progress = HouseSyncProgress.shared
         progress.begin(roomKey: roomKey, direction: .upload, progress: 0, label: "准备重试")
         defer { progress.end() }
@@ -904,15 +978,15 @@ final class TaskRetryPerformer {
             let localURL = MediaStore.url(for: fileName, roomKey: roomKey)
             SyncTaskCenter.shared.advance(id: item.id, done: index, total: files.count, note: "上传中…", currentFileFraction: 0)
             do {
-                guard FileManager.default.fileExists(atPath: localURL.path),
-                      let data = try? Data(contentsOf: localURL) else {
-                    // 本地文件已失：清队列条目，不再阻塞整房重试
+                guard FileManager.default.fileExists(atPath: localURL.path) else {
+                    // 本地文件已失：清队列条目，但必须让任务失败，不能最后报“已补传 N 个”。
                     HouseMediaUploadQueue.remove(roomKey: roomKey, fileName: fileName)
-                    SyncTaskCenter.shared.advance(id: item.id, done: index + 1, total: files.count, note: "已跳过本地缺失文件")
+                    missing.append(fileName)
+                    SyncTaskCenter.shared.advance(id: item.id, done: index + 1, total: files.count, note: "本地缺失：\(fileName)")
                     continue
                 }
                 _ = try await HouseRepository.shared.uploadMedia(
-                    roomKey: roomKey, fileName: fileName, kind: kind, data: data)
+                    roomKey: roomKey, fileName: fileName, kind: kind, fileURL: localURL)
                 HouseMediaUploadQueue.remove(roomKey: roomKey, fileName: fileName)
                 SyncTaskCenter.shared.advance(id: item.id, done: index + 1, total: files.count, note: "已上传 \(index + 1)/\(files.count)", currentFileFraction: 1)
                 progress.update(roomKey: roomKey, direction: .upload,
@@ -920,6 +994,10 @@ final class TaskRetryPerformer {
             } catch {
                 failures.append(fileName)
             }
+        }
+        if !missing.isEmpty {
+            completion(.failure(message: "有 \(missing.count) 个文件本地已经找不到（\(missing.prefix(3).joined(separator: "、"))），已从待传队列移除；请到房源里重新拍/重新选"))
+            return
         }
         if failures.isEmpty {
             // 文件全传上后，按本地记录重推服务器房源（带上媒体引用数组），清单与旧账本镜像不再补写
@@ -1030,9 +1108,12 @@ final class TaskRetryPerformer {
         var byKey: [String: House] = [:]
         for h in local where !h.isTrashed { byKey[h.mediaRoomKey] = h }
         var failures: [String] = []
+        var missing: [String] = []
         for key in item.roomKeys {
             guard let house = byKey[key] else {
+                // 本地已经没这套房：清标记，但必须报失败，不能报“已传到服务器 N 套”。
                 SyncFailStore.clear(key)
+                missing.append(key)
                 continue
             }
             do {
@@ -1046,7 +1127,9 @@ final class TaskRetryPerformer {
             }
         }
         try? ctx.save()
-        if failures.isEmpty {
+        if !missing.isEmpty {
+            completion(.failure(message: "这几套本地已经不存在（\(missing.joined(separator: "、"))），已清掉待传标记；请确认是否已被删"))
+        } else if failures.isEmpty {
             completion(.success(note: "已传到服务器 \(item.roomKeys.count) 套"))
         } else {
             completion(.failure(message: "这几套没传上：\(failures.joined(separator: "、"))"))
@@ -1061,21 +1144,25 @@ final class TaskRetryPerformer {
         var byKey: [String: House] = [:]
         for h in local where !h.isTrashed { byKey[h.mediaRoomKey] = h }
         var failures: [String] = []
+        var missingFiles: [String] = []
         for key in item.roomKeys {
-            guard let house = byKey[key] else { continue }
+            guard let house = byKey[key] else {
+                missingFiles.append("\(key)（本地房源不存在）")
+                continue
+            }
             let files = house.mediaItems.map { ShareMediaFile(name: $0.fileName, kind: $0.kind) }
             guard !files.isEmpty else { continue }
             do {
                 for media in files {
                     let localURL = MediaStore.url(for: media.name, roomKey: key)
-                    guard FileManager.default.fileExists(atPath: localURL.path),
-                          let data = try? Data(contentsOf: localURL) else {
-                        // 本地文件已失：清队列条目，不再阻塞整房重试
+                    guard FileManager.default.fileExists(atPath: localURL.path) else {
+                        // 本地文件已失：清队列条目，但最后必须如实报失败。
                         HouseMediaUploadQueue.remove(roomKey: key, fileName: media.name)
+                        missingFiles.append("\(key)/\(media.name)")
                         continue
                     }
                     _ = try await HouseRepository.shared.uploadMedia(
-                        roomKey: key, fileName: media.name, kind: media.kind, data: data)
+                        roomKey: key, fileName: media.name, kind: media.kind, fileURL: localURL)
                     // 只把这条任务里的文件从待上传登记簿摘掉，别一把清空（同房其他文件可能还没传）
                     HouseMediaUploadQueue.remove(roomKey: key, fileName: media.name)
                 }
@@ -1090,7 +1177,9 @@ final class TaskRetryPerformer {
                 failures.append("\(key)：\(String(describing: error))")
             }
         }
-        if failures.isEmpty {
+        if !missingFiles.isEmpty {
+            completion(.failure(message: "有 \(missingFiles.count) 个文件本地已找不到（\(missingFiles.prefix(3).joined(separator: "、"))），已从待传队列移除"))
+        } else if failures.isEmpty {
             completion(.success(note: "媒体已全部传完"))
         } else {
             completion(.failure(message: "这几套媒体没传上：\(failures.joined(separator: "；"))"))
@@ -1299,13 +1388,21 @@ struct TaskCenterView: View {
                         ForEach(center.failed) { record in
                             VStack(alignment: .leading, spacing: 6) {
                                 TaskRowView(record: record)
+                                // 撤回没完成的失败任务，主按钮必须继续撤回，不能又走“重试上传”。
+                                let continueRevoke = record.rollback != nil
+                                    && (record.failure.contains("撤回") || record.failure.contains("取消未完全"))
                                 // v2.56：主操作「重试」+ 一个「更多」菜单——放弃类操作收进菜单，
                                 // 不再三个按钮挤在一起；每个动作写清后果，破坏性操作二次确认，purge 保证任务一定删得掉
                                 HStack(spacing: 10) {
                                     Button {
-                                        center.retry(id: record.id)
+                                        if continueRevoke {
+                                            center.revoke(id: record.id, houseContext: houseModelContext)
+                                        } else {
+                                            center.retry(id: record.id)
+                                        }
                                     } label: {
-                                        Label("重试", systemImage: "arrow.clockwise")
+                                        Label(continueRevoke ? "继续撤回" : "重试",
+                                              systemImage: continueRevoke ? "arrow.uturn.backward" : "arrow.clockwise")
                                             .font(.subheadline.weight(.semibold))
                                             .frame(maxWidth: .infinity)
                                             .padding(.vertical, 8)

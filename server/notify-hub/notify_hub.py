@@ -24,6 +24,7 @@ BaseHTTPRequestHandler（复用其 `_send/_read_json`），单测可用 FakeHand
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import hmac
 import json
@@ -46,7 +47,10 @@ EVENTS_RETURN = 20             # API 最近事件返回条数
 # 超过这个时间仍是 pending 的历史事件视为“旧记录未回写”，界面不再显示“发送中”。
 STALE_PENDING_SECONDS = 600
 MAX_REMINDERS_PER_SOURCE = 5000 # 每台设备最多上报的未来提醒（经营提醒按房量放大）
-REMINDER_EXPIRE_SEC = 6 * 3600 # 到点超过 6 小时未投递则视为过期，避免离线补推轰炸
+# 超过 7 天才彻底丢弃；6 小时～7 天之间的提醒照常补发，正文标【补发】，
+# 避免电脑关机一晚/周末离线后，第二天的收租提醒被静默吞掉。
+REMINDER_EXPIRE_SEC = 7 * 24 * 3600
+REMINDER_LATE_SEC = 6 * 3600   # 超过这个时间才补发的，标题加【补发】
 REMINDER_INFLIGHT_SEC = 180    # 投递中的租约，进程异常后 3 分钟可重试
 REMINDER_MAX_ATTEMPTS = 5      # 单条提醒最多尝试 5 轮，避免 Bark 故障时无限重试
 DEDUP_WINDOW_SEC = 300         # 同用户同文案 5 分钟内指纹去重（防重启/多出口重复推）
@@ -604,7 +608,7 @@ class HubRuntime:
     def run_due_reminders(self, now: float | None = None, limit: int = 50) -> int:
         """到点扫描待办提醒并投递；由 meter-watch 常驻 worker 每 tick 调用。"""
         now = float(now if now is not None else time.time())
-        claimed: list[tuple[str, str, str, str, str]] = []
+        claimed: list[tuple[str, str, str, str, str, str]] = []
         with self.store.lock:
             doc = self.store.doc()
             changed = False
@@ -661,11 +665,18 @@ class HubRuntime:
                         changed = True
                         if rid:
                             seen_ids.add(rid)
-                        claimed.append((token, rid,
-                                        str(r.get("title") or "待办提醒"),
-                                        str(r.get("body") or ""),
-                                        mod))
-                        break  # 每 tick 每个来源只取一条，避免一次 tick 长时间阻塞
+                        title = str(r.get("title") or "待办提醒")
+                        body = str(r.get("body") or "")
+                        if now - due > REMINDER_LATE_SEC:
+                            title = "【补发】" + title
+                            if body:
+                                body = "（补发：原定 " + time.strftime(
+                                    "%m-%d %H:%M", time.localtime(due)) + "）\n" + body
+                        claimed.append((token, rid, title, body, mod, str(src)))
+                        # 不再每来源只取一条：同来源几十条同时到点时，旧逻辑 30 秒一条
+                        # 会把当天收租提醒拖到第二天。这里按 limit 批量领取，发送在锁外。
+                        if len(claimed) >= limit:
+                            break
                     if len(claimed) >= limit:
                         break
                 if len(claimed) >= limit:
@@ -674,7 +685,7 @@ class HubRuntime:
                 self.store.save(doc)
 
         sent = 0
-        for token, rid, title, body, mod in claimed:
+        for token, rid, title, body, mod, src in claimed:
             try:
                 # event_type 带上提醒 ID，避免两条同文案提醒被 5 分钟指纹去重
                 res = self.dispatch(token, mod, mod + "_" + rid[:20], title, body,
@@ -691,9 +702,9 @@ class HubRuntime:
                 if isinstance(user, dict):
                     all_rem = user.get("reminders")
                     if isinstance(all_rem, dict):
-                        for items in all_rem.values():
-                            if not isinstance(items, list):
-                                continue
+                        # 只回写领取它的来源，避免两个来源同 id 时后写覆盖前一个。
+                        items = all_rem.get(src)
+                        if isinstance(items, list):
                             for r in items:
                                 if not isinstance(r, dict) or str(r.get("id") or "") != rid:
                                     continue
@@ -1203,7 +1214,8 @@ class HubRuntime:
     def broadcast(self, module: str, event_type: str, title: str, body: str,
                   exclude_device_id: str = "", data: dict[str, Any] | None = None,
                   level: str | None = None, subtitle: str = "",
-                  exclude_source_device_id: str = "") -> dict[str, Any]:
+                  exclude_source_device_id: str = "",
+                  idem_key: str | None = None) -> dict[str, Any]:
         """房源板块广播：投给所有 enabled、模块未禁用、有设备的用户名下设备；
         exclude_device_id 为发起本次修改的设备，exclude_source_device_id 为 App 的本机安装标识；
         两者任一命中都跳过该设备（本机走本地通知，其他设备走 Bark）。
@@ -1231,10 +1243,21 @@ class HubRuntime:
                 if prefs.get("enabled") is False:
                     continue
                 bark_on, wechat_on = self._module_channels(user, module)
+                # 幂等：同一 outbox 事件已经投递成功过（进程崩溃在 mark_outbox 前），
+                # 下一轮直接跳过该用户，不再重复响铃。失败/部分失败仍允许重试。
+                if idem_key:
+                    duplicated = any(
+                        isinstance(ev, dict) and ev.get("idem_key") == idem_key
+                        and ev.get("status") in ("sent", "partial", "wechat")
+                        for ev in (user.get("events") or []))
+                    if duplicated:
+                        continue
                 # b44：微信公众号只是 Bark 的补充副本，不参与“要不要发”的判定。
-                # 原逻辑完全保留：Bark 板块关掉或没有可用设备就不建事件；
-                # 只有 Bark 正常成立时，微信才作为额外副本一并尝试。
+                # 但“为什么没收到”也要留痕：板块关、无设备时各落一条 suppressed 事件，
+                # 不再像旧版那样连事件都不建，用户事后完全查不到。
                 if not bark_on:
+                    self._suppressed_locked(doc, user, module, event_type, title, body, data,
+                                            "module_disabled")
                     continue
                 wechat_ready = wechat_on and self._wechat_ready(user)
                 ex_dev = str(exclude_device_id or "").strip()
@@ -1244,11 +1267,14 @@ class HubRuntime:
                            and (not ex_dev or str(d.get("device_id") or "") != ex_dev)
                            and (not ex_src or str(d.get("source_device_id") or "") != ex_src)]
                 if not devices:
+                    self._suppressed_locked(doc, user, module, event_type, title, body, data,
+                                            "no_device")
                     continue
                 event = {
                     "id": "ev_" + secrets.token_hex(8), "ts": now_ts(), "at": iso_now(),
                     "module": module, "type": event_type, "title": title, "body": body,
                     "data": data if isinstance(data, dict) else {},
+                    "idem_key": idem_key or "",
                     "status": "pending", "sent": 0, "total": len(devices), "results": [],
                 }
                 user.setdefault("events", []).append(event)
@@ -1327,9 +1353,10 @@ class HubRuntime:
                 wechat_users += 1
         log.info("房源广播 %s/%s 投递 %d/%d，微信触达用户 %d，总触达用户 %d",
                  module, event_type, total_sent, total_dev, wechat_users, reach_users)
-        return {"ok": total_sent > 0 or wechat_users > 0, "sent": total_sent,
-                "total": total_dev, "users": len(targets), "reachUsers": reach_users,
-                "wechatUsers": wechat_users}
+        # ok 只认所有实际目标设备都成功；部分成功也保留 outbox pending 继续补发失败设备。
+        return {"ok": total_dev > 0 and total_sent == total_dev,
+                "sent": total_sent, "total": total_dev, "users": len(targets),
+                "reachUsers": reach_users, "wechatUsers": wechat_users}
 
     def dispatch(self, user_token: str, module: str, event_type: str, title: str, body: str,
                  data: dict[str, Any] | None = None, idem_key: str | None = None,
@@ -1385,12 +1412,17 @@ class HubRuntime:
             fp = self._fingerprint(user_token, module, event_type, title, body)
             ts_now = now_ts()
             for ev in reversed(list(user.get("events", []))[-DEDUP_LOOKBACK:]):
-                if (isinstance(ev, dict) and ev.get("fingerprint") == fp
-                        and ts_now - float(ev.get("ts") or 0) < DEDUP_WINDOW_SEC
-                        and ev.get("status") in ("sent", "partial", "ok", "wechat")):
-                    return {"ok": int(ev.get("sent") or 0) > 0 or bool((ev.get("wechat") or {}).get("ok")),
-                            "dedup": True,
-                            "sent": int(ev.get("sent") or 0), "total": int(ev.get("total") or 0),
+                if not isinstance(ev, dict):
+                    continue
+                same_idem = bool(idem_key) and ev.get("idem_key") == idem_key
+                same_fp = (ev.get("fingerprint") == fp
+                           and ts_now - float(ev.get("ts") or 0) < DEDUP_WINDOW_SEC)
+                if (same_idem or same_fp) and ev.get("status") in (
+                        "sent", "partial", "ok", "wechat", "pending"):
+                    total = int(ev.get("total") or 0)
+                    sent_n = int(ev.get("sent") or 0)
+                    return {"ok": ev.get("status") != "pending" and total > 0 and sent_n == total,
+                            "dedup": True, "sent": sent_n, "total": total,
                             "event_id": ev.get("id")}
 
             event = {
@@ -1471,7 +1503,10 @@ class HubRuntime:
 
         log.info("通知事件 %s/%s 投递 %d/%d，微信=%s：%s", module, event_type, sent, total,
                  wx.get("sent") if wx else 0, title)
-        return {"ok": sent > 0 or bool(wx.get("ok")), "sent": sent, "total": total,
+        # ok 只代表 Bark 主通道全部成功。微信是补充副本，不能把 0 台/部分失败“救活”，
+        # 否则 outbox 和待办提醒会标 sent，失败设备永远不再补发。
+        return {"ok": total > 0 and sent == total, "sent": sent, "total": total,
+                "barkOk": total > 0 and sent == total,
                 "event_id": event_id, "results": results, "wechat": wx}
 
     # ---- b41：微信公众号推送（Server酱 / PushPlus / WxPusher / 喵提醒）----
@@ -1494,19 +1529,43 @@ class HubRuntime:
     def set_wechat(self, user_token: str, payload: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(payload, dict):
             return {"ok": False, "error": "bad_request"}
-        doc = self.store.doc()
-        user = doc["users"].get(str(user_token or ""))
-        if not isinstance(user, dict):
-            return {"ok": False, "error": "unknown_user"}
-        providers_in = payload.get("providers") if isinstance(payload.get("providers"), dict) else {}
-        providers = {}
-        for key in self.WECHAT_PROVIDERS:
-            p = providers_in.get(key) if isinstance(providers_in.get(key), dict) else {}
-            providers[key] = {"enabled": bool(p.get("enabled")), **{
-                k: str(v or "")[:300] for k, v in p.items() if k != "enabled"}}
-        user["wechat"] = {"enabled": bool(payload.get("enabled")), "providers": providers,
-                          "updatedAt": iso_now()}
-        self.store.save(doc)
+        with self.store.lock:
+            doc = self.store.doc()
+            user = doc["users"].get(str(user_token or ""))
+            if not isinstance(user, dict):
+                return {"ok": False, "error": "unknown_user"}
+            old = user.get("wechat") if isinstance(user.get("wechat"), dict) else {}
+            old_providers = old.get("providers") if isinstance(old.get("providers"), dict) else {}
+            providers_in = payload.get("providers") if isinstance(payload.get("providers"), dict) else {}
+            # 合并而不是覆盖：客户端只提交一个渠道时，其余已配渠道保持原样；
+            # 渠道内只传 enabled 时也保留原来的 key/token，避免设置一个开关把凭据清空。
+            providers: dict[str, Any] = {}
+            for key in self.WECHAT_PROVIDERS:
+                prev = old_providers.get(key) if isinstance(old_providers.get(key), dict) else {}
+                if key in providers_in:
+                    p = providers_in.get(key) if isinstance(providers_in.get(key), dict) else {}
+                    if p.get("remove") is True:
+                        continue
+                    merged = dict(prev)
+                    for k, v in p.items():
+                        if k in ("remove",):
+                            continue
+                        if k == "enabled":
+                            merged["enabled"] = bool(v)
+                        else:
+                            merged[k] = str(v or "")[:300]
+                    providers[key] = {"enabled": bool(merged.get("enabled")), **{
+                        k: str(v or "")[:300] for k, v in merged.items() if k != "enabled"}}
+                elif prev:
+                    providers[key] = {"enabled": bool(prev.get("enabled")), **{
+                        k: str(v or "")[:300] for k, v in prev.items() if k != "enabled"}}
+            enabled = payload.get("enabled")
+            user["wechat"] = {
+                "enabled": bool(old.get("enabled")) if enabled is None else bool(enabled),
+                "providers": providers,
+                "updatedAt": iso_now(),
+            }
+            self.store.save(doc)
         return self.get_wechat(user_token)
 
     def _wechat_send_one(self, provider: str, cfg: dict[str, Any], title: str,
@@ -1577,15 +1636,26 @@ class HubRuntime:
         if not cfg.get("ok") or not cfg.get("enabled"):
             return {"ok": False, "skipped": True}
         sent, errors = 0, []
+        jobs = []
         for key in self.WECHAT_PROVIDERS:
             p = (cfg.get("providers") or {}).get(key) or {}
-            if not p.get("enabled"):
-                continue
-            ok, err = self._wechat_send_one(key, p, title, body)
-            if ok:
-                sent += 1
-            elif err:
-                errors.append(f"{key}:{err}")
+            if p.get("enabled"):
+                jobs.append((key, p))
+        # 四个渠道并行，最坏 8 秒，不再串行 4×8=32 秒阻塞 dispatch/broadcast 线程。
+        if jobs:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+                futures = {pool.submit(self._wechat_send_one, key, p, title, body): key
+                           for key, p in jobs}
+                for fut in concurrent.futures.as_completed(futures):
+                    key = futures[fut]
+                    try:
+                        ok, err = fut.result()
+                    except Exception as exc:
+                        ok, err = False, str(exc)[:160]
+                    if ok:
+                        sent += 1
+                    elif err:
+                        errors.append(f"{key}:{err}")
         with self.store.lock:
             d = self.store.doc()
             u = d["users"].get(str(user_token or ""))
@@ -1600,6 +1670,9 @@ class HubRuntime:
         cfg = self.get_wechat(user_token)
         if not cfg.get("ok"):
             return cfg
+        if not cfg.get("enabled"):
+            return {"ok": False, "error": "wechat_disabled",
+                    "message": "微信总开关未打开，先打开再测试"}
         results = {}
         for key in self.WECHAT_PROVIDERS:
             p = (cfg.get("providers") or {}).get(key) or {}

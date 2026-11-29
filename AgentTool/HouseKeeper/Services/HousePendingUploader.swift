@@ -266,14 +266,14 @@ final class HousePendingUploader {
         for item in items {
             let localKey = item.localRoomKey ?? item.roomKey
             let localURL = MediaStore.url(for: item.fileName, roomKey: localKey)
-            guard FileManager.default.fileExists(atPath: localURL.path),
-                  let data = try? Data(contentsOf: localURL) else {
+            guard FileManager.default.fileExists(atPath: localURL.path) else {
                 HouseMediaUploadQueue.remove(roomKey: item.roomKey, fileName: item.fileName)
                 continue
             }
             do {
                 let result = try await HouseRepository.shared.uploadMedia(
-                    roomKey: item.roomKey, fileName: item.fileName, kind: item.kind, data: data)
+                    roomKey: item.roomKey, fileName: item.fileName, kind: item.kind,
+                    fileURL: localURL)
                 // 服务器可能唯一化文件名 / 视频转 .mp4。本地文件与文件名保持原样不动，
                 // 由 objectKey ↔ 本地名映射承接；media_refs 取映射里的真实服务器名。
                 HouseMediaNameMap.set(roomKey: item.roomKey, objectKey: result.objectKey,

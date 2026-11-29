@@ -40,6 +40,12 @@ MEDIA_BODY_LIMIT = 500 * 1024 * 1024
 BACKUP_BODY_LIMIT = 200 * 1024 * 1024
 # 备份目录归属：当前单库固定 default；阶段 D 可按令牌隔离
 BACKUP_OWNER = "default"
+# 对外分享域名（微信抓取只用 80/443）。由 systemd 注入，例如 http://114.132.93.85；
+# 为空时仍按请求 Host 生成，保持旧行为。
+PUBLIC_ORIGIN = (os.environ.get("HOUSE_PUBLIC_ORIGIN") or "").strip().rstrip("/")
+# 是否信任反向代理写入的 X-Forwarded-For。默认不信任，避免客户端伪造随机 IP
+# 绕过公开接口限流；确认前面有 nginx/反代时在 .env 设 HOUSE_TRUST_PROXY=1。
+TRUST_PROXY = (os.environ.get("HOUSE_TRUST_PROXY") or "").strip().lower() in ("1", "true", "yes")
 
 
 def _q(handler: Any) -> dict[str, str]:
@@ -57,9 +63,10 @@ _RATE_BUCKETS: dict[str, list[float]] = {}
 
 
 def _client_ip(handler: Any) -> str:
-    forwarded = (handler.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-    if forwarded:
-        return forwarded
+    if TRUST_PROXY:
+        forwarded = (handler.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+        if forwarded:
+            return forwarded
     return str((getattr(handler, "client_address", None) or ("",))[0])
 
 
@@ -68,6 +75,11 @@ def _rate_limit(handler: Any, bucket: str, limit: int, window: float = 60.0) -> 
     key = f"{bucket}:{_client_ip(handler)}"
     now = time.monotonic()
     with _RATE_LOCK:
+        # 防内存无限增长：桶太多时顺手清掉所有已过窗的 key。
+        if len(_RATE_BUCKETS) > 4096:
+            for k in [k for k, v in _RATE_BUCKETS.items()
+                      if not v or now - v[-1] >= window]:
+                _RATE_BUCKETS.pop(k, None)
         items = [t for t in _RATE_BUCKETS.get(key, []) if now - t < window]
         if len(items) >= limit:
             _RATE_BUCKETS[key] = items
@@ -110,6 +122,7 @@ def deliver_pending(store: Any, hub: Any) -> None:
         return
     try:
         for item in store.pending_outbox(limit=50):
+            event_key = str(item.get("eventId") or f"outbox-{item['id']}")
             data = item.get("data") if isinstance(item.get("data"), dict) else {}
             scope = str(data.get("notifyScope") or "all").lower()
             public_data = _public_event_data(data)
@@ -127,13 +140,15 @@ def deliver_pending(store: Any, hub: Any) -> None:
                     target, "house", item["action"], item["title"], item["body"],
                     data=public_data,
                     exclude_device_id=item["originDeviceId"],
-                    exclude_source_device_id=item["originDeviceId"])
+                    exclude_source_device_id=item["originDeviceId"],
+                    idem_key=f"house:{event_key}")
             else:
                 res = hub.broadcast(
                     "house", item["action"], item["title"], item["body"],
                     exclude_device_id=item["originDeviceId"],
                     exclude_source_device_id=item["originDeviceId"],
-                    data=public_data)
+                    data=public_data,
+                    idem_key=f"house:{event_key}")
 
             # broadcast 没有目标设备时允许标记 sent（账本已可追溯，不永久堆积）。
             # 全部目标失败则保留 pending，交由值守 tick 下一轮重试。
@@ -170,8 +185,13 @@ def _ops_alert(store: Any, hub: Any, key: str, title: str, body: str,
     if now - last < cooldown:
         return False
     try:
-        hub.broadcast("house", "ops_" + key[:20], title, body,
-                      data={"alert": key})
+        res = hub.broadcast("house", "ops_" + key[:20], title, body,
+                            data={"alert": key})
+        if not isinstance(res, dict) or not res.get("ok"):
+            # 没有推送目标/全部设备失败时不写冷却时间，下一轮仍会尝试。
+            logging.getLogger("house-api").warning(
+                "运维告警未送达 key=%s res=%s", key, res)
+            return False
     except Exception:
         logging.getLogger("house-api").exception("运维告警推送失败 key=%s", key)
         return False
@@ -199,12 +219,15 @@ def ops_tick(store: Any, hub: Any) -> None:
     last_disk = float(state.get("lastDiskCheckAt") or 0)
     if time.time() - last_disk > 6 * 3600:
         try:
-            usage = shutil.disk_usage("/")
+            # 媒体/数据库/备份实际所在盘：媒体目录优先，其次数据库目录。
+            # 以前固定检查 "/"，挂独立数据盘时会误报“磁盘充足”。
+            disk_root = getattr(getattr(store, "media", None), "root", None) or store.path.parent
+            usage = shutil.disk_usage(str(disk_root))
             free_gb = usage.free / (1024 ** 3)
             percent = usage.used / usage.total * 100 if usage.total else 0
             if usage.free < 2 * 1024 ** 3 or percent > 90:
                 _ops_alert(store, hub, "disk_low", "服务器磁盘余量不足",
-                           f"剩余 {free_gb:.1f} GB（已用 {percent:.0f}%），请清理媒体或扩容。",
+                           f"{disk_root} 剩余 {free_gb:.1f} GB（已用 {percent:.0f}%），请清理媒体或扩容。",
                            cooldown=3600)
         except OSError:
             pass
@@ -213,7 +236,7 @@ def ops_tick(store: Any, hub: Any) -> None:
     today = now.strftime("%Y-%m-%d")
     if state.get("lastBackupDay") != today and now.hour >= 3:
         try:
-            dest_dir = store.path.parent / "backups" / "db"
+            dest_dir = store.db_backup_dir
             dest_dir.mkdir(parents=True, exist_ok=True)
             target = dest_dir / f"house_v2-{today}.db"
             tmp = target.with_suffix(".db.part")
@@ -259,6 +282,20 @@ def ops_tick(store: Any, hub: Any) -> None:
             logging.getLogger("house-api").exception("服务器数据库备份失败")
             _ops_alert(store, hub, "backup_failed", "服务器备份失败",
                        f"house_v2.db 备份失败：{str(exc)[:160]}", cooldown=3600)
+    # 历史表保留策略：每天一次，防止 outbox/ops/audit/visit 无限增长。
+    if state.get("lastPruneDay") != today:
+        try:
+            removed = store.prune_history(
+                outbox_days=int(os.environ.get("HOUSE_OUTBOX_KEEP_DAYS", "30")),
+                ops_days=int(os.environ.get("HOUSE_OPS_KEEP_DAYS", "180")),
+                audit_days=int(os.environ.get("HOUSE_AUDIT_KEEP_DAYS", "365")),
+                visit_days=int(os.environ.get("HOUSE_VISIT_KEEP_DAYS", "365")),
+            )
+            state["lastPruneDay"] = today
+            state["lastPruneAt"] = time.time()
+            state["lastPruneRemoved"] = removed
+        except Exception:
+            logging.getLogger("house-api").exception("历史表清理失败")
     try:
         store.config_set("ops_state", state)
     except Exception:
@@ -286,6 +323,73 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
         handler.end_headers()
         try:
             handler.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        return True
+
+    def send_path(code: int, path: Any, content_type: str,
+                  download_name: str = "") -> bool:
+        """流式发送磁盘文件，支持单段 Range。
+
+        iOS Safari / 微信 H5 的 <video> 会先发 Range: bytes=0- 并拖动进度；
+        以前整段 read_bytes 再一次性写出，大视频既占内存又无法拖动。
+        """
+        import os
+        try:
+            total = os.path.getsize(path)
+        except OSError:
+            return send(404, {"ok": False, "error": "not_found"})
+        start, end = 0, max(0, total - 1)
+        status = code
+        range_header = (handler.headers.get("Range") or "").strip()
+        if range_header.startswith("bytes="):
+            spec = range_header[6:].split(",", 1)[0].strip()
+            try:
+                if spec.startswith("-"):
+                    # 后缀范围：最后 N 字节
+                    suffix = int(spec[1:] or 0)
+                    if suffix <= 0:
+                        raise ValueError
+                    start = max(0, total - suffix)
+                    end = total - 1
+                else:
+                    a, _, b = spec.partition("-")
+                    start = int(a or 0)
+                    end = int(b) if b else total - 1
+                    if start < 0 or start >= total or end < start:
+                        raise ValueError
+                    end = min(end, total - 1)
+                status = 206
+            except (TypeError, ValueError):
+                handler.send_response(416)
+                handler.send_header("Content-Range", f"bytes */{total}")
+                handler.send_header("Content-Length", "0")
+                handler.end_headers()
+                return True
+        length = max(0, end - start + 1)
+        handler.send_response(status)
+        handler.send_header("Content-Type", content_type)
+        handler.send_header("Content-Length", str(length))
+        handler.send_header("Accept-Ranges", "bytes")
+        handler.send_header("Cache-Control", "no-store")
+        if status == 206:
+            handler.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+        if download_name:
+            handler.send_header("Content-Disposition",
+                                 f'inline; filename="{download_name}"')
+        handler.end_headers()
+        if getattr(handler, "command", "GET") == "HEAD" or length == 0:
+            return True
+        try:
+            with open(path, "rb") as f:
+                f.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = f.read(min(256 * 1024, remaining))
+                    if not chunk:
+                        break
+                    handler.wfile.write(chunk)
+                    remaining -= len(chunk)
         except (BrokenPipeError, ConnectionResetError):
             pass
         return True
@@ -560,10 +664,10 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
                     pass
                 else:
                     return send(403, {"ok": False, "error": "forbidden"})
-                data = store.media.read_rel(rel)
-                if data is None:
+                path_file = store.media.path_rel(rel)
+                if path_file is None:
                     return send(404, {"ok": False, "error": "not_found"})
-                return send_file(200, data, store.media.guess_content_type(rel))
+                return send_path(200, path_file, store.media.guess_content_type(rel))
 
         if path == f"{PREFIX}/health" and method == "GET":
             return send(200, {"ok": True, "service": "house-keeper", **store.stats()})
@@ -725,7 +829,9 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
                 name=name, phone=phone, revoke_list=(kind == "list"), owner=owner())
             exp = store.share_signer.expires(days)
             token = store.share_signer.sign(int(rec["id"]), exp)
-            origin = (handler.headers.get("X-Public-Origin") or "").rstrip("/")
+            # 分享域名只认服务端配置（PUBLIC_ORIGIN）或本次请求 Host；
+            # 不再接受客户端 X-Public-Origin，避免已鉴权客户端写进任意域名。
+            origin = PUBLIC_ORIGIN
             if not origin:
                 proto = (handler.headers.get("X-Forwarded-Proto") or "http").split(",")[0].strip()
                 host = handler.headers.get("Host") or ""
@@ -736,7 +842,8 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
             wm = body.get("watermark")
             if kind == "single":
                 url = (f"{origin}/api/public/h5?roomKey={urllib.parse.quote(keys[0])}"
-                       f"&n={urllib.parse.quote(name)}&p={urllib.parse.quote(phone)}")
+                       f"&n={urllib.parse.quote(name)}&p={urllib.parse.quote(phone)}"
+                       f"&v={int(time.time())}")
             else:
                 url = f"{origin}/s/{urllib.parse.quote(token)}?v={int(time.time())}"
             if isinstance(wm, dict) and wm:
@@ -907,10 +1014,12 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
                                   "deduplicated": bool(saved.get("deduplicated"))})
             if len(segs) == 2 and method == "GET":
                 room_key, file_name = segs[0], segs[1]
-                data = store.media.read_house_media(room_key, file_name)
-                if data is None:
+                media_path = store.media.house_media_path(room_key, file_name)
+                if media_path is None:
                     return send(404, {"ok": False, "error": "not_found"})
-                return send_file(200, data, store.media.guess_content_type(rel_path=store.media.rel_house(room_key, file_name)))
+                return send_path(
+                    200, media_path,
+                    store.media.guess_content_type(rel_path=store.media.rel_house(room_key, file_name)))
             if len(segs) == 2 and method == "DELETE":
                 room_key, file_name = segs[0], segs[1]
                 # 先删 DB 引用/哈希，再删磁盘文件；中间失败也不会留下“账本指向已删文件”。

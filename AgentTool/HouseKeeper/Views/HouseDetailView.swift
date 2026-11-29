@@ -1038,7 +1038,8 @@ struct HouseDetailView: View {
             isDeletingCloud = true
             Task {
                 do {
-                    try await HouseRepository.shared.pushDelete(house)
+                    // 走任务中心：成功也留一条“删除服务器房源”，失败自动进待处理可重试。
+                    try await HouseRepository.shared.deleteRemoteTask(roomKey, title: "删除服务器房源")
                     HouseLocalDeletionStore.remove(roomKey)
                     await MainActor.run {
                         MediaStore.deleteHouseDirectory(roomKey: roomKey)

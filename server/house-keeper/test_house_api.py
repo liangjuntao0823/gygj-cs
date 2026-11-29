@@ -22,10 +22,12 @@ class FakeHub:
         self.calls = []
 
     def broadcast(self, module, action, title, body,
-                  exclude_device_id="", data=None, exclude_source_device_id=""):
+                  exclude_device_id="", data=None, exclude_source_device_id="",
+                  idem_key=None):
         self.calls.append({"kind": "broadcast", "module": module, "action": action,
                            "exclude": exclude_device_id,
-                           "exclude_source": exclude_source_device_id, "data": data})
+                           "exclude_source": exclude_source_device_id, "data": data,
+                           "idem_key": idem_key})
         return dict(self._result)
 
     def dispatch(self, user_token, module, event_type, title, body,
@@ -309,6 +311,22 @@ class ShareCreateUrlTests(unittest.TestCase):
         self.assertIn("n=%E6%A2%81%E6%B6%9B", url)
         self.assertIn("p=13288251132", url)
         self.assertNotIn("/s/", url)
+
+    def test_public_origin_overrides_request_host(self):
+        store = FakeShareCreateStore()
+        h = FakeAuthHandler({"house_access": True})
+        h.path = "/api/house/share/create"
+        h.headers = {"Host": "114.132.93.85:8082"}
+        h._read_json = lambda: {"kind": "single", "roomKey": "1-0123测试",
+                                "name": "梁涛", "phone": "13288251132"}
+        old = house_api.PUBLIC_ORIGIN
+        house_api.PUBLIC_ORIGIN = "http://114.132.93.85"
+        try:
+            house_api.route_request(h, "POST", "/api/house/share/create", store, None)
+        finally:
+            house_api.PUBLIC_ORIGIN = old
+        self.assertTrue(store.url.startswith("http://114.132.93.85/api/public/h5?roomKey="))
+        self.assertNotIn(":8082", store.url)
 
     def test_collection_share_keeps_short_link(self):
         store = FakeShareCreateStore()

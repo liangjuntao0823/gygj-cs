@@ -610,6 +610,127 @@ final class HouseRemoteClient {
         return (objectKey, actualName)
     }
 
+    /// 从本地文件流式上传：大视频不再先 Data(contentsOf:) 全读进内存。
+    /// 只有确实需要转码的 QuickTime 原片、以及 >2.5MB 的 JPG 才回退到内存优化路径。
+    func uploadMedia(fileURL: URL, roomKey: String, fileName: String,
+                     kind: String) async throws -> (objectKey: String, fileName: String) {
+        var uploadURL = fileURL
+        var uploadName = MediaNaming.remoteName(fileName: fileName, kind: kind)
+        var tempURL: URL?
+        defer { if let tempURL { try? FileManager.default.removeItem(at: tempURL) } }
+        let ext = (fileName as NSString).pathExtension.lowercased()
+        let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path)
+        let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+
+        if kind == "video" {
+            // 只有容器确实是 QuickTime 才需要整段读入转码；已是 mp4 的本地 .mov 直接流式上传。
+            let container = MediaNaming.videoExtension(forFile: fileURL)
+            if container == "mov" {
+                guard let data = try? Data(contentsOf: fileURL),
+                      let mp4 = await MediaOptimizer.optimizedVideoDataForUpload(
+                        from: data, compress: shareCompressionEnabled) else {
+                    // 转码失败时退回旧路径，保证“能传上去”优先于内存优化。
+                    return try await uploadMedia(roomKey: roomKey, fileName: fileName,
+                                                 kind: kind, data: Data(contentsOf: fileURL))
+                }
+                let tmp = FileManager.default.temporaryDirectory
+                    .appendingPathComponent(UUID().uuidString + ".mp4")
+                try mp4.write(to: tmp)
+                tempURL = tmp
+                uploadURL = tmp
+                uploadName = (uploadName as NSString).deletingPathExtension + ".mp4"
+            }
+        } else if ["jpg", "jpeg"].contains(ext), size > 2_500_000 {
+            // 大图需要压缩后再传，回退旧路径；普通照片全部流式。
+            return try await uploadMedia(roomKey: roomKey, fileName: fileName,
+                                         kind: kind, data: Data(contentsOf: fileURL))
+        }
+
+        // 流式算 SHA-256，避免为算哈希再整文件读一遍。
+        var hasher = SHA256()
+        let handle = try FileHandle(forReadingFrom: uploadURL)
+        defer { try? handle.close() }
+        while true {
+            let chunk = try handle.read(upToCount: 1_048_576) ?? Data()
+            if chunk.isEmpty { break }
+            hasher.update(data: chunk)
+        }
+        let sha = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+
+        let path = "/api/house/media/\(encodedRoomKey(roomKey))"
+        guard let base = URL(string: endpoint),
+              let url = URL(string: path, relativeTo: base) else {
+            throw HouseAPIError(message: "服务器地址无效")
+        }
+        let headerName = uploadName.addingPercentEncoding(
+            withAllowedCharacters: CharacterSet(charactersIn:
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")) ?? uploadName
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 300
+        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        req.setValue(sha, forHTTPHeaderField: "X-Content-SHA256")
+        req.setValue(headerName, forHTTPHeaderField: "X-File-Name")
+        req.setValue(kind, forHTTPHeaderField: "X-Kind")
+        if let t = token, !t.isEmpty {
+            req.setValue("Bearer \(t)", forHTTPHeaderField: "Authorization")
+        }
+        let (respData, resp) = try await URLSession.shared.upload(for: req, fromFile: uploadURL)
+        guard let http = resp as? HTTPURLResponse else {
+            throw HouseAPIError(message: "媒体上传失败（服务器响应无效）")
+        }
+        if http.statusCode == 403 {
+            throw HouseAPIError(message: "暂无房源访问权限，请联系管理员开通", forbidden: true)
+        }
+        guard http.statusCode == 200 else {
+            throw HouseAPIError(message: "媒体上传失败（服务器 \(http.statusCode)）")
+        }
+        let envelope = try decode(RemoteMediaUpload.self, data: respData)
+        guard envelope.ok, let objectKey = envelope.objectKey else {
+            throw HouseAPIError(message: "服务器未返回媒体引用")
+        }
+        let actualName = envelope.fileName ?? uploadName
+        HouseMediaNameMap.set(roomKey: roomKey, objectKey: objectKey,
+                              localFileName: fileName)
+        return (objectKey, actualName)
+    }
+
+    /// 流式下载到指定临时文件：大视频不再整段 Data 进内存。
+    func downloadMediaToFile(roomKey: String, fileName: String,
+                             destination: URL) async throws {
+        let remoteName: String
+        if let objectKey = HouseMediaNameMap.objectKey(roomKey: roomKey, localFileName: fileName) {
+            remoteName = (objectKey as NSString).lastPathComponent
+        } else {
+            let kind = ["mov", "m4v", "mp4", "avi"].contains(
+                (fileName as NSString).pathExtension.lowercased()) ? "video" : "image"
+            remoteName = MediaNaming.remoteName(fileName: fileName, kind: kind)
+        }
+        let path = "/api/house/media/\(encodedRoomKey(roomKey))/\(encodedRoomKey(remoteName))"
+        guard let base = URL(string: endpoint),
+              let url = URL(string: path, relativeTo: base) else {
+            throw HouseAPIError(message: "服务器地址无效")
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 300
+        if let t = token, !t.isEmpty {
+            req.setValue("Bearer \(t)", forHTTPHeaderField: "Authorization")
+        }
+        let (tmp, resp) = try await URLSession.shared.download(for: req)
+        guard let http = resp as? HTTPURLResponse else {
+            throw HouseAPIError(message: "媒体下载失败（服务器响应无效）")
+        }
+        if http.statusCode == 403 {
+            throw HouseAPIError(message: "暂无房源访问权限，请联系管理员开通", forbidden: true)
+        }
+        guard http.statusCode == 200 else {
+            throw HouseAPIError(message: "媒体下载失败（服务器 \(http.statusCode)）")
+        }
+        try? FileManager.default.removeItem(at: destination)
+        try FileManager.default.moveItem(at: tmp, to: destination)
+    }
+
     /// 从服务器下载媒体二进制
     func downloadMedia(roomKey: String, fileName: String) async throws -> Data {
         // 服务器可能已把本地名唯一化/转成 .mp4：优先按映射取真实落盘名
@@ -747,6 +868,10 @@ final class HouseRemoteClient {
         var done: [DownloadedMedia] = []
         var failed: [String] = []
         let imageExts = [".jpg", ".jpeg", ".png", ".heic", ".webp", ".gif"]
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("house-dl-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
         for (idx, record) in records.enumerated() {
             defer { onProgress?(idx + 1, records.count, record.fileName) }
             let name = record.fileName
@@ -764,28 +889,30 @@ final class HouseRemoteClient {
             } else {
                 candidates = [name]
             }
-            var data: Data?
+            var downloadedURL: URL?
             var remoteName = name
             for candidate in candidates {
-                if let d = try? await downloadMedia(roomKey: roomKey, fileName: candidate) {
-                    data = d
+                let tmp = tmpDir.appendingPathComponent("\(idx)-\(candidate)")
+                if (try? await downloadMediaToFile(roomKey: roomKey, fileName: candidate,
+                                                   destination: tmp)) != nil {
+                    downloadedURL = tmp
                     remoteName = candidate
                     break
                 }
             }
-            guard let downloaded = data else {
+            guard let downloadedURL else {
                 failed.append(name)
                 continue
             }
 
             let saveName: String
             if isVideo {
-                let ext = MediaNaming.videoExtension(for: downloaded)
+                let ext = MediaNaming.videoExtension(forFile: downloadedURL)
                 saveName = ((remoteName as NSString).deletingPathExtension) + "." + ext
             } else {
                 saveName = remoteName
             }
-            guard MediaStore.write(data: downloaded, fileName: saveName, roomKey: roomKey) else {
+            guard MediaStore.importFile(from: downloadedURL, as: saveName, roomKey: roomKey) else {
                 failed.append(name)
                 continue
             }

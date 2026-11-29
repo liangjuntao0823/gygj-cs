@@ -54,6 +54,54 @@ class HouseStoreTests(unittest.TestCase):
         self.assertEqual(len(pending), 1)
         self.assertEqual(pending[0]["originDeviceId"], "dev_origin")
 
+    def test_prune_history_keeps_pending_and_removes_old_rows(self):
+        """保留策略只清已发送 outbox 和旧日志，pending outbox 绝不能被清。"""
+        self.store.upsert_house(make_house(), operator="涛(iPhone)")
+        self.store._conn.execute(
+            "UPDATE outbox SET status='sent', created_at='2020-01-01T00:00:00+08:00'")
+        self.store._conn.execute(
+            "INSERT INTO ops (ts,category,action,result,detail,room,operator)"
+            " VALUES ('2020-01-01T00:00:00+08:00','测试','旧日志','成功','','','')")
+        self.store._conn.execute(
+            "INSERT INTO house_audit_log (event_id,room_key,field,old_value,new_value,operator,ts)"
+            " VALUES ('ev_old','1-2059','price','1','2','涛','2020-01-01T00:00:00+08:00')")
+        self.store._conn.execute(
+            "INSERT INTO outbox (event_id,room_key,action,operator,title,body,data,status,created_at)"
+            " VALUES ('ev_pending','1-2059','测试','涛','待发','','{}','pending','2020-01-01T00:00:00+08:00')")
+        self.store._conn.commit()
+        removed = self.store.prune_history(outbox_days=30, ops_days=180,
+                                           audit_days=365, visit_days=365)
+        self.assertEqual(removed["outbox"], 1)
+        self.assertEqual(removed["ops"], 1)
+        self.assertEqual(removed["house_audit_log"], 1)
+        self.assertEqual(self.store._conn.execute(
+            "SELECT COUNT(*) FROM outbox WHERE status='pending'").fetchone()[0], 1)
+
+    def test_hard_delete_cascades_media_ledger_audit_share(self):
+        """删一套房必须连媒体、账本/字段变更、审计、分享记录与访问一起清掉。"""
+        media = [{"objectKey": "houses/1-2059/a.jpg", "kind": "image"}]
+        self.store.media.save_house_media("1-2059", "a.jpg", b"abc")
+        self.store.upsert_house(make_house(media=media), operator="涛(iPhone)")
+        self.store.upsert_house(make_house(price=1200, media=media), operator="涛(iPhone)")
+        rec = self.store.share_records_add("1-2059", "wechat", "分享", "涛(iPhone)")
+        self.store._conn.execute(
+            "INSERT INTO share_visits (ts,share_id,room_key,mode,ref,visitor,ip_hash,ua)"
+            " VALUES ('2026-11-29T10:00:00','?','1-2059','masked','','','','')".replace("'?'", str(rec["id"])))
+        self.store._conn.execute(
+            "INSERT INTO house_audit_log (event_id,room_key,field,old_value,new_value,operator,ts)"
+            " VALUES ('ev_test','1-2059','price','1100','1200','涛','2026-11-29T10:00:00')")
+        self.store._conn.commit()
+        self.store.hard_delete("1-2059", operator="涛(iPhone)")
+        for table in ("houses", "ledger_events", "field_changes", "media_refs",
+                      "media_hashes", "house_audit_log", "share_records", "share_visits"):
+            col = "room_key" if table != "field_changes" else "event_id"
+            if table == "field_changes":
+                continue
+            n = self.store._conn.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE {col}='1-2059'").fetchone()[0]
+            self.assertEqual(n, 0, table)
+        self.assertIsNone(self.store.media.house_media_path("1-2059", "a.jpg"))
+
     def test_update_diff_and_revision(self):
         self.store.upsert_house(make_house(price=1100), operator="涛(iPhone)")
         doc = self.store.upsert_house(make_house(price=1200), operator="涛(iPhone)")

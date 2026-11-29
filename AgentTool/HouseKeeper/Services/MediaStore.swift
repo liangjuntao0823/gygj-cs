@@ -215,6 +215,19 @@ enum MediaStore {
         return result
     }
 
+    /// 把已下载到临时路径的文件搬进房源媒体目录（下载不再整段 Data 进内存）
+    static func importFile(from source: URL, as fileName: String, roomKey: String) -> Bool {
+        guard !fileName.isEmpty else { return false }
+        let dest = houseDirectory(roomKey: roomKey).appendingPathComponent(fileName)
+        do {
+            if FileManager.default.fileExists(atPath: dest.path) {
+                try FileManager.default.removeItem(at: dest)
+            }
+            try FileManager.default.moveItem(at: source, to: dest)
+            return true
+        } catch { return false }
+    }
+
     /// v1.37：按指定文件名写入媒体数据（云端同步回补用；已存在则覆盖），返回是否写入成功
     static func write(data: Data, fileName: String, roomKey: String) -> Bool {
         guard !fileName.isEmpty else { return false }

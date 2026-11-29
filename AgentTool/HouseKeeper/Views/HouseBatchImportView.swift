@@ -828,6 +828,12 @@ struct HouseBatchImportView: View {
         Task { @MainActor in
             let scoped = pickedIsFolder ? (pickedZip?.startAccessingSecurityScopedResource() ?? false) : false
             defer { if scoped { pickedZip?.stopAccessingSecurityScopedResource() } }
+            // 扫描补全以前完全不进任务中心，用户只能翻操作日志。这里也建一条可见任务。
+            let scanTask = syncCenter.begin(
+                kind: .media, title: "扫描补全导入",
+                roomKeys: items.map { $0.tower == 2 ? "2-\($0.roomNo)" : "1-\($0.roomNo)" },
+                total: max(1, items.count), note: "正在导入本机媒体",
+                source: "扫描补全")
             let (houses, baseSummary) = await writeLocal(items: items)
             var summary = baseSummary
             summary.skippedDuplicate += items.filter { $0.duplicate && $0.mediaDirKey == nil }.count
@@ -846,8 +852,17 @@ struct HouseBatchImportView: View {
             }
             isImporting = false
             self.summary = summary
-            BackupLogStore.log(category: "房源", action: "扫描补全", result: "成功",
-                              detail: resultText(summary).replacingOccurrences(of: "\n", with: "；"))
+            let scanResult = resultText(summary).replacingOccurrences(of: "\n", with: "；")
+            if summary.errors.isEmpty {
+                syncCenter.finish(id: scanTask, success: true,
+                                  note: "扫描补全完成", result: scanResult)
+            } else {
+                syncCenter.finish(id: scanTask, success: false,
+                                  failure: summary.errors.prefix(3).joined(separator: "；"),
+                                  result: scanResult)
+            }
+            BackupLogStore.log(category: "房源", action: "扫描补全", result: summary.errors.isEmpty ? "成功" : "部分失败",
+                              detail: scanResult)
             showSummary = true
             NotificationCenter.default.post(name: HouseListView.houseStoreChanged, object: nil)
         }
@@ -910,9 +925,15 @@ struct HouseBatchImportView: View {
     private func syncBatchToServer(houses: [House], flowTitle: String,
                                    summary: inout BatchImportSummary) async -> [String] {
         let totalUnits = max(1, houses.reduce(0) { $0 + $1.mediaItems.count } + houses.count)
+        let allFiles = houses.flatMap { h in h.mediaItems.map { "\(h.mediaRoomKey)/\($0.fileName)" } }
         let importID = syncCenter.begin(kind: .media, title: flowTitle,
-                                        roomKeys: houses.map { $0.mediaRoomKey }, total: totalUnits)
+                                        roomKeys: houses.map { $0.mediaRoomKey }, total: totalUnits,
+                                        files: allFiles.isEmpty ? nil : allFiles,
+                                        subject: "\(houses.count) 套房",
+                                        detail: "\(houses.count) 套房、\(allFiles.count) 个媒体",
+                                        source: "批量导入")
         var failedMediaRooms: [String] = []
+        var failedMediaByRoom: [String: [String]] = [:]
         var failedLedgerRooms: [String] = []
         await MediaActivityGate.shared.beginUpload()
         defer { Task { await MediaActivityGate.shared.endUpload() } }
@@ -927,13 +948,13 @@ struct HouseBatchImportView: View {
                     guard FileManager.default.fileExists(atPath: localURL.path) else {
                         throw HouseAPIError(message: "本地媒体不存在：\(mi.fileName)")
                     }
-                    let data = try Data(contentsOf: localURL)
                     _ = try await HouseRepository.shared.uploadMedia(
-                        roomKey: roomKey, fileName: mi.fileName, kind: mi.kind, data: data)
+                        roomKey: roomKey, fileName: mi.fileName, kind: mi.kind, fileURL: localURL)
                     HouseMediaUploadQueue.remove(roomKey: roomKey, fileName: mi.fileName)
                 } catch {
                     HouseMediaUploadQueue.enqueue(roomKey: roomKey, fileName: mi.fileName, kind: mi.kind)
                     if !failedMediaRooms.contains(roomKey) { failedMediaRooms.append(roomKey) }
+                    failedMediaByRoom[roomKey, default: []].append("\(mi.fileName)（\(error.localizedDescription)）")
                 }
                 done += 1
                 syncCenter.advance(id: importID, done: done)
@@ -958,7 +979,7 @@ struct HouseBatchImportView: View {
             try? HouseRepository.shared.save()
             let failedRooms = Array(Set(failedMediaRooms + failedLedgerRooms))
             syncCenter.finish(id: importID, success: false,
-                              failure: "批量提交失败：\(error.localizedDescription)")
+                              failure: "批量提交失败：\(error.localizedDescription)；媒体失败 \(failedMediaRooms.count) 套、文本失败 \(failedLedgerRooms.count) 套")
             return failedRooms
         }
         for house in houses {
@@ -980,10 +1001,27 @@ struct HouseBatchImportView: View {
         if failedRooms.isEmpty {
             syncCenter.finish(id: importID, success: true, note: "导入完成 \(houses.count) 套")
         } else {
-            let roomText = failedRooms.prefix(6).joined(separator: "、")
-            let more = failedRooms.count > 6 ? " 等 \(failedRooms.count) 套" : ""
+            var lines: [String] = []
+            if failedMediaRooms.isEmpty {
+                lines.append("媒体：全部上传成功")
+            } else {
+                let roomText = failedMediaRooms.prefix(6).map { room in
+                    let names = (failedMediaByRoom[room] ?? []).prefix(3).joined(separator: "、")
+                    return "\(room)（\(failedMediaByRoom[room]?.count ?? 0) 个：\(names)）"
+                }.joined(separator: "；")
+                let more = failedMediaRooms.count > 6 ? " 等 \(failedMediaRooms.count) 套" : ""
+                lines.append("媒体失败：\(roomText)\(more)")
+            }
+            if failedLedgerRooms.isEmpty {
+                lines.append("房源文本：全部提交成功")
+            } else {
+                let roomText = failedLedgerRooms.prefix(6).joined(separator: "、")
+                let more = failedLedgerRooms.count > 6 ? " 等 \(failedLedgerRooms.count) 套" : ""
+                lines.append("文本未提交：\(roomText)\(more)")
+            }
             syncCenter.finish(id: importID, success: false,
-                              failure: "这几套没同步上：\(roomText)\(more)，点重试")
+                              failure: lines.joined(separator: "\n") + "\n点重试会逐套补传",
+                              result: "新建 \(summary.created) 套，成功文本 \(summary.cloudLedger) 套")
         }
         return failedRooms
     }

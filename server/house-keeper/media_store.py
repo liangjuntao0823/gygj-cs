@@ -244,9 +244,17 @@ class MediaStore:
             shutil.copy2(source, target)
         return target_name
 
-    def read_house_media(self, room_key: str, file_name: str) -> bytes | None:
+    def house_media_path(self, room_key: str, file_name: str) -> Path | None:
+        """返回媒体真实路径；不存在返回 None。
+
+        播放/下载走这个路径做流式 + Range，不再把整段视频读进内存。
+        """
         path = self.house_path(room_key, safe_file_name(file_name))
-        if not path.is_file():
+        return path if path.is_file() else None
+
+    def read_house_media(self, room_key: str, file_name: str) -> bytes | None:
+        path = self.house_media_path(room_key, file_name)
+        if path is None:
             return None
         return path.read_bytes()
 
@@ -417,9 +425,13 @@ class MediaStore:
         return None
 
     # ---- 通用按 rel_path 读取（公开端点用）----
-    def read_rel(self, rel_path: str) -> bytes | None:
+    def path_rel(self, rel_path: str) -> Path | None:
         path = self._resolve(rel_path)
-        if path and path.is_file():
+        return path if path and path.is_file() else None
+
+    def read_rel(self, rel_path: str) -> bytes | None:
+        path = self.path_rel(rel_path)
+        if path is not None:
             return path.read_bytes()
         return None
 

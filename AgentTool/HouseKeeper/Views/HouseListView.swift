@@ -1153,11 +1153,17 @@ struct HouseListView: View {
     /// 界面马上见效；云端失败的房本地保留（同步不会把它拉回来，因为云端已删/在删），挂任务中心
     /// 「删云端」任务标注失败环节，retryCloudDelete 成功后自动清掉本地残留。
     /// 服务器模式双端硬删：逐套删服务器权威库，成功一套删一套本地；不进回收站；失败的房本地保留可重试
+    @MainActor
     private func runServerDelete(keys: [String]) {
         deleteTotal = keys.count
         deleteDone = 0
         deleteRunning = true
         deleteCurrentRoom = ""
+        let deleteTask = SyncTaskCenter.shared.begin(
+            kind: .cloudDelete, title: "删除服务器房源",
+            roomKeys: keys, total: max(1, keys.count),
+            note: "准备逐套删除", subject: "\(keys.count) 套房",
+            detail: "服务器与本地永久删除", source: "房源列表批量删除")
         Task {
             var ok = 0
             var localDeleted: [House] = []
@@ -1182,8 +1188,16 @@ struct HouseListView: View {
                         failureReasons.append("\(key)：\(error.localizedDescription)")
                         showToast("删除失败 \(key)：\(error.localizedDescription)", isError: true)
                     }
+                } else {
+                    failedKeys.append(key)
+                    failureReasons.append("\(key)：本机已找不到这套房")
                 }
-                await MainActor.run { deleteDone += 1 }
+                await MainActor.run {
+                    deleteDone += 1
+                    SyncTaskCenter.shared.advance(id: deleteTask, done: deleteDone,
+                                                  total: max(1, keys.count),
+                                                  note: "已处理 \(deleteDone)/\(keys.count)")
+                }
             }
             await MainActor.run {
                 for h in localDeleted {
@@ -1200,15 +1214,14 @@ struct HouseListView: View {
                 if isBatchDelete { exitMultiSelect() }
                 isBatchDelete = false
                 for key in keys { HouseMediaUploadQueue.removeRoom(key) }
-                if !failedKeys.isEmpty {
-                    // 云端删除失败统一进任务中心，可点“删云端”重试；本地记录保留
-                    SyncTaskCenter.shared.reportFailure(
-                        kind: .cloudDelete,
-                        title: "删除服务器房源",
-                        roomKeys: failedKeys,
-                        failure: failureReasons.joined(separator: "\n"),
-                        note: "服务器没删掉，本机记录保留"
-                    )
+                if failedKeys.isEmpty {
+                    SyncTaskCenter.shared.finish(id: deleteTask, success: true,
+                                                 note: "已删除 \(ok) 套",
+                                                 result: "服务器与本地永久删除 \(ok) 套")
+                } else {
+                    SyncTaskCenter.shared.finish(
+                        id: deleteTask, success: false,
+                        failure: failureReasons.joined(separator: "\n") + "\n失败的房本机记录保留，可点重试")
                 }
                 NotificationCenter.default.post(name: Self.houseStoreChanged, object: nil)
                 if ok > 0 { showToast("已删除 \(ok) 套（服务器与本地）") }

@@ -269,7 +269,9 @@ class HouseStore:
         self.path = Path(db_path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.media = ms.MediaStore(media_root or (self.path.parent / "media"))
-        self.backups = bs.BackupStore(backup_root or (self.path.parent / "backups"))
+        self.backup_root = Path(backup_root or (self.path.parent / "backups"))
+        self.db_backup_dir = self.backup_root / "db"
+        self.backups = bs.BackupStore(self.backup_root)
         from share_auth import ShareSigner
         self.share_signer = ShareSigner(self.path.parent / "share_secret")
         self._lock = threading.RLock()
@@ -1040,8 +1042,9 @@ class HouseStore:
     def hard_delete(self, room_key: str, operator: str,
                     origin_device_id: str = "", notify_scope: str = "all",
                     notify_user_token: str = "") -> dict[str, Any]:
-        """彻底删除房源：级联清掉账本事件、字段变更、媒体引用与房源行；
-        outbox 仍写一条删除事件，供其他接入设备同步本地删除。"""
+        """彻底删除房源：级联清掉账本事件、字段变更、媒体引用/哈希、审计、
+        分享记录与访问统计、房源行和媒体目录；outbox 仍写一条删除事件，
+        供其他接入设备同步本地删除。删房后重录同一房号视为全新房源。"""
         with self._lock:
             conn = self._conn
             existing = conn.execute(
@@ -1069,6 +1072,15 @@ class HouseStore:
             conn.execute("DELETE FROM ledger_events WHERE room_key=?", (room_key,))
             conn.execute("DELETE FROM media_refs WHERE room_key=?", (room_key,))
             conn.execute("DELETE FROM media_hashes WHERE room_key=?", (room_key,))
+            # 审计、分享记录与访问统计也一并清掉：删房后重录是全新房源，
+            # 不能把旧房的分享/访问/审计痕迹挂到新记录上。
+            conn.execute("DELETE FROM house_audit_log WHERE room_key=?", (room_key,))
+            conn.execute("DELETE FROM share_visits WHERE room_key=?", (room_key,))
+            share_ids = [r["id"] for r in conn.execute(
+                "SELECT id FROM share_records WHERE room_key=?", (room_key,)).fetchall()]
+            for sid in share_ids:
+                conn.execute("DELETE FROM share_assets WHERE share_id=?", (sid,))
+            conn.execute("DELETE FROM share_records WHERE room_key=?", (room_key,))
             conn.execute("DELETE FROM houses WHERE room_key=?", (room_key,))
             self._write_outbox(conn, event_id, room_key, action, operator, title, body,
                                {"deleted": True, "hardDelete": True,
@@ -1083,6 +1095,29 @@ class HouseStore:
             except Exception:
                 pass
             return {"ok": True, "roomKey": room_key, "hardDelete": True}
+
+    def prune_history(self, outbox_days: int = 30, ops_days: int = 180,
+                      audit_days: int = 365, visit_days: int = 365) -> dict[str, int]:
+        """清理只增不删的历史表：已发送 outbox、旧运维日志、旧审计/访问。
+
+        pending outbox 永远不动；账本 ledger_events 与房源审计分开保留，
+        删房时已单独全量级联删除。返回各表清理行数。
+        """
+        import datetime as dt
+        now = now_local()
+        cut = lambda days: iso(now - dt.timedelta(days=int(days)))
+        removed: dict[str, int] = {}
+        with self._lock:
+            for table, sql, cutoff in (
+                ("outbox", "DELETE FROM outbox WHERE status='sent' AND created_at<?", cut(outbox_days)),
+                ("ops", "DELETE FROM ops WHERE ts<?", cut(ops_days)),
+                ("house_audit_log", "DELETE FROM house_audit_log WHERE ts<?", cut(audit_days)),
+                ("share_visits", "DELETE FROM share_visits WHERE ts<?", cut(visit_days)),
+            ):
+                cur = self._conn.execute(sql, (cutoff,))
+                removed[table] = int(cur.rowcount or 0)
+            self._conn.commit()
+        return removed
 
     # ------------------------------------------------------------------
     # 媒体
@@ -1153,7 +1188,8 @@ class HouseStore:
                 key = str(m.get("objectKey") or "")
                 if not key.startswith(f"houses/{ms.safe_room_key(old_key)}/"):
                     raise ValueError(f"media not in old room directory: {key}")
-                if self.media.read_house_media(old_key, key.split("/", 2)[2]) is None:
+                if self.media.house_media_path(
+                        old_key, key.split("/", 2)[2]) is None:
                     raise ValueError(f"media file not found: {key}")
             try:
                 self.media.copy_house_dir(old_key, new_key)
@@ -1338,8 +1374,9 @@ class HouseStore:
         for m in media:
             key = str(m.get("objectKey") or "")
             if key.startswith("houses/"):
-                if not key.startswith(prefix) or not self.media.read_house_media(
-                        room_key, key[len(prefix):]):
+                if (not key.startswith(prefix)
+                        or self.media.house_media_path(
+                            room_key, key[len(prefix):]) is None):
                     raise ValueError(f"media file not found: {key}")
         conn.execute("DELETE FROM media_refs WHERE room_key=?", (room_key,))
         seen: set[str] = set()
