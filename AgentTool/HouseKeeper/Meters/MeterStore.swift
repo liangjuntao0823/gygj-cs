@@ -1295,6 +1295,7 @@ final class NotifyHub: ObservableObject {
     func logout() {
         KeychainStore.save("", for: NotifyHubConfig.tokenKey)
         isBound = false
+        role = "normal"   // b50：退出即收回管理员入口，避免下一位登录用户沿用旧角色
         devices = []
         events = []
         prefs = NotifyHubPrefs(enabled: true, modules: ["meter": true])
