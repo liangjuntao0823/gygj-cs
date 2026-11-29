@@ -1163,7 +1163,11 @@ struct HouseEditView: View {
                         SyncTaskCenter.shared.cancel(id: taskID, note: "已取消上传，未改服务器")
                         return
                     }
-                    throw error
+                    // 媒体失败不阻塞文本权威同步：把失败记进 uploadResult，继续推送房源文本。
+                    // 以前这里 throw 出去会让整个 Task 变成 throwing Task，且文本也不会提交。
+                    uploadResult = (success: 0, failed: mediaSnapshots.count,
+                                    failedFiles: mediaSnapshots.map { $0.fileName },
+                                    uploaded: [], lastError: error.localizedDescription)
                 }
                 // 服务器可能把同名/无后缀文件唯一化；把真实落盘名回写到本地记录，
                 // 后续 pushHouse 的 media_refs 才能和服务器磁盘对得上。
