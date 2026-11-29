@@ -101,6 +101,16 @@ class PushConsole:
                            "tenantTokens": [token], **tenant}
         return out
 
+    def _tenants(self) -> dict[str, dict[str, Any]]:
+        """原始租户表；用户管理要把没有绑定推送的纯 App 用户也列出来。"""
+        if self.meter is None:
+            return {}
+        try:
+            rows = self.meter.store.load_tenants()
+        except Exception:
+            return {}
+        return rows if isinstance(rows, dict) else {}
+
     def _modules_for_user(self, user: dict[str, Any]) -> dict[str, bool]:
         prefs = user.get("prefs") if isinstance(user.get("prefs"), dict) else {}
         mods = prefs.get("modules") if isinstance(prefs.get("modules"), dict) else {}
@@ -110,10 +120,12 @@ class PushConsole:
         hub = self.hub
         users = hub.store.doc().get("users", {}) if hub is not None else {}
         tenant_by_hub = self._tenant_map()
+        tenants = self._tenants()
         catalog = self._catalog([u for u in users.values() if isinstance(u, dict)])
         module_counts = {m["key"]: 0 for m in catalog}
         items: list[dict[str, Any]] = []
         total_devices = 0
+        hub_tokens: set[str] = set()
         for token, user in users.items():
             if not isinstance(user, dict):
                 continue
@@ -150,6 +162,7 @@ class PushConsole:
                     "lastError": str(d.get("last_error") or ""),
                 })
             total_devices += len(devices)
+            hub_tokens.add(str(token))
             items.append({
                 "userToken": str(token),
                 "tokenMasked": _mask(str(token)),
@@ -163,6 +176,28 @@ class PushConsole:
                 "devicesCount": len(devices),
                 "updatedAt": str(user.get("updated_at") or ""),
             })
+        # 没有绑定推送的纯 App 用户（tenants.json 里有令牌、notify.json 没档案）
+        # 也必须出现在用户管理里，否则后台看不到人、更没法删。
+        for token, row in tenants.items():
+            token = str(token)
+            tenant = row if isinstance(row, dict) else {}
+            linked = str(tenant.get("notify_user_token") or "")
+            if token in hub_tokens or (linked and linked in hub_tokens):
+                continue
+            items.append({
+                "userToken": token,
+                "tokenMasked": _mask(token),
+                "username": str(tenant.get("username") or tenant.get("name") or ""),
+                "role": _role(tenant),
+                "enabled": True,
+                "modules": {m["key"]: True for m in catalog},
+                "houseAccess": tenant.get("house_access", True) is not False,
+                "hasTenant": True,
+                "devices": [],
+                "devicesCount": 1,
+                "updatedAt": str(tenant.get("updated_at") or ""),
+            })
+            total_devices += 1
         items.sort(key=lambda x: (not x["enabled"], x["username"]))
         return {
             "ok": True,
@@ -347,14 +382,32 @@ class PushConsole:
         if role not in ROLE_KEYS:
             return {"ok": False, "error": "bad_role"}
         token = str(token or "")
+        if not token:
+            return {"ok": False, "error": "missing_token"}
+        found = False
+        now = time.strftime("%Y-%m-%dT%H:%M:%S")
         with self.hub.store.lock:
             doc = self.hub.store.doc()
             user = doc.get("users", {}).get(token)
-            if not isinstance(user, dict):
-                return {"ok": False, "error": "unknown_user"}
-            user["role"] = role
-            user["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-            self.hub.store.save(doc)
+            if isinstance(user, dict):
+                user["role"] = role
+                user["updated_at"] = now
+                self.hub.store.save(doc)
+                found = True
+        # 纯 App 用户没有 notify 档案，身份写进 tenants.json 对应租户。
+        tenants = self._tenants()
+        changed = 0
+        for t, row in tenants.items():
+            if not isinstance(row, dict):
+                continue
+            if str(t) == token or str(row.get("notify_user_token") or "") == token:
+                row["role"] = role
+                row["updated_at"] = now
+                changed += 1
+        if changed and self.meter is not None:
+            self.meter.store.save_tenants(tenants)
+        if not found and not changed:
+            return {"ok": False, "error": "unknown_user"}
         return {"ok": True, "userToken": _mask(token), "role": role}
 
     # ---- b54：用户管理（删除用户并断开全部服务器通道）----
@@ -371,14 +424,22 @@ class PushConsole:
         if not token:
             return {"ok": False, "error": "missing_token"}
         user = self.hub.store.get_user(token)
-        if not isinstance(user, dict):
-            return {"ok": False, "error": "unknown_user"}
-        username = str(user.get("username") or "")
-        tenants = self.meter.store.load_tenants() if self.meter is not None else {}
-        removed_tokens = [t for t, row in tenants.items()
+        tenants = self._tenants()
+        removed_tokens = [str(t) for t, row in tenants.items()
                           if isinstance(row, dict)
-                          and str(row.get("notify_user_token") or "") == token]
-        revoked = self.hub.revoke_tokens(removed_tokens + [token], username=username)
+                          and (str(t) == token
+                               or str(row.get("notify_user_token") or "") == token)]
+        if not isinstance(user, dict) and not removed_tokens:
+            return {"ok": False, "error": "unknown_user"}
+        username = str((user or {}).get("username") or "")
+        if not username:
+            for t in removed_tokens:
+                row = tenants.get(t) or {}
+                username = str(row.get("username") or row.get("name") or "")
+                if username:
+                    break
+        revoked = self.hub.revoke_tokens(list(dict.fromkeys(removed_tokens + [token])),
+                                          username=username)
         with self.hub.store.lock:
             doc = self.hub.store.doc()
             doc.get("users", {}).pop(token, None)
@@ -388,7 +449,7 @@ class PushConsole:
                     if str(value) == token:
                         index.pop(key, None)
             self.hub.store.save(doc)
-        if removed_tokens:
+        if removed_tokens and self.meter is not None:
             for t in removed_tokens:
                 tenants.pop(t, None)
             self.meter.store.save_tenants(tenants)
