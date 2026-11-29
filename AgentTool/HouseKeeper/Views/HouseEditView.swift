@@ -1221,8 +1221,11 @@ struct HouseEditView: View {
                         return "；媒体 \(uploadResult.success)/\(mediaSnapshots.count) 个成功"
                     }()
                     SyncTaskCenter.shared.finish(
-                        id: taskID, success: true,
-                        note: "已保存到服务器",
+                        id: taskID, success: mediaFailed == 0,
+                        failure: mediaFailed > 0
+                            ? "\(mediaFailed) 个媒体没传上，已挂媒体补传队列；点重试会逐套补传"
+                            : "",
+                        note: mediaFailed > 0 ? "房源文本已保存，媒体待补传" : "已保存到服务器",
                         result: "服务器修订号 \(remote.revision)\(mediaSummary)")
                     let roomKey = remote.roomKey
                     switch kind {
