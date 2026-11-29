@@ -374,6 +374,8 @@ struct MainTabView: View {
     @Environment(\.houseModelContext) private var houseModelContext
     // v2.22：在线更新——启动检查到新版本弹一次窗（开关关掉就不查）
     @ObservedObject private var updateCenter = UpdateCenter.shared
+    // b54：服务器删除用户后的全局断开提示
+    @ObservedObject private var serverRevocation = ServerRevocationCenter.shared
     @State private var showUpdateDetailFromPopup = false
     // v1.83：上次异常退出提示（检测到崩溃日志时弹一次，设置页可查看/导出）
     @State private var showCrashTip = false
@@ -504,14 +506,7 @@ struct MainTabView: View {
         // v2.44：通知权限被关闭时的顶部兜底光条
         .overlay(alignment: .top) { HouseNoticeBannerOverlay() }
         // b54：服务器已删除本用户时，任何页面都弹同一个提示。
-        .alert("连接已断开", isPresented: Binding(
-            get: { serverRevocation.message != nil },
-            set: { if !$0 { serverRevocation.dismiss() } }
-        )) {
-            Button("我知道了", role: .cancel) { serverRevocation.dismiss() }
-        } message: {
-            Text(serverRevocation.message ?? "服务器已断开与你的连接，请与管理员联系")
-        }
+        .modifier(ServerRevocationAlertModifier(center: serverRevocation))
         .overlay {
             if let a = updateCenter.available, updateCenter.launchPopupVersion != nil {
                 UpdateLaunchPopup(
@@ -939,4 +934,21 @@ extension Notification.Name {
     static let autoBackupSettingsChanged = Notification.Name("autoBackupSettingsChanged")
     /// v1.13 需求17：外部 zip 导入完成（object = 提示文案 String）
     static let backupZipImported = Notification.Name("backupZipImported")
+}
+
+
+/// b54：把断开提示拆成独立 modifier，避免 MainTabView.body 类型检查过重。
+private struct ServerRevocationAlertModifier: ViewModifier {
+    @ObservedObject var center: ServerRevocationCenter
+
+    func body(content: Content) -> some View {
+        content.alert("连接已断开", isPresented: Binding(
+            get: { center.message != nil },
+            set: { if !$0 { center.dismiss() } }
+        )) {
+            Button("我知道了", role: .cancel) { center.dismiss() }
+        } message: {
+            Text(center.message ?? "服务器已断开与你的连接，请与管理员联系")
+        }
+    }
 }

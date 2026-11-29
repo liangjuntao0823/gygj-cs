@@ -223,6 +223,7 @@ struct HouseFieldConflict: Codable, Hashable, Identifiable {
 /// b54：服务器删除用户后，App 下次联网收到 `user_revoked` 时统一弹窗。
 /// 提示文案固定为“服务器已断开与你的连接，请与管理员联系”；同时清掉本机令牌，
 /// 避免后续请求反复撞 403。标记落 UserDefaults，进程被杀后下次打开仍会弹一次。
+@MainActor
 final class ServerRevocationCenter: ObservableObject {
     static let shared = ServerRevocationCenter()
     private static let pendingKey = "server.revokedNoticePending.v1"
