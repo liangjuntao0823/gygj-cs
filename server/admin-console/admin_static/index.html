@@ -77,12 +77,15 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
 .ch-switch{display:inline-flex;background:#eef2f7;border-radius:9px;padding:3px;gap:2px}
 .ch-switch button{background:transparent;color:var(--sub);padding:5px 12px;border-radius:7px}
 .ch-switch button.on{background:#fff;color:var(--txt);box-shadow:0 1px 2px rgba(15,23,42,.12)}
-.tpl-row{display:grid;grid-template-columns:160px minmax(120px,1fr) minmax(160px,1.4fr) 130px;gap:8px;
+.tpl-row{display:grid;grid-template-columns:220px minmax(120px,1fr) minmax(160px,1.4fr) 130px;gap:8px;
   align-items:start;padding:10px 0;border-top:1px dashed var(--line)}
-.tpl-row.no-group{grid-template-columns:160px minmax(120px,1fr) minmax(160px,1.4fr)}
+.tpl-row.no-group{grid-template-columns:220px minmax(120px,1fr) minmax(160px,1.4fr)}
 .tpl-row .ev-name{font-weight:600}
 .tpl-row .ph{font-size:11px;color:var(--sub);line-height:1.8;margin-top:3px}
-.tpl-row .ph code{background:#eef2f7;border-radius:4px;padding:1px 4px;margin-right:2px;white-space:nowrap}
+.tpl-row .ph-h{font-size:10px;color:#94a3b8;margin:5px 0 2px;letter-spacing:.04em}
+.tpl-row .ph-item{display:flex;gap:5px;align-items:flex-start;margin-top:2px}
+.tpl-row .ph-item code{flex:0 0 auto;background:#eef2f7;border-radius:4px;padding:1px 4px;white-space:nowrap;font-size:10px;line-height:1.6}
+.tpl-row .ph-item span{font-size:10px;line-height:1.5;color:var(--sub)}
 .tpl-row input,.tpl-row textarea{width:100%}
 .tpl-row textarea{min-height:38px;resize:vertical;font-family:inherit}
 .tpl-actions{display:flex;gap:10px;align-items:center;margin-top:10px}
@@ -940,12 +943,17 @@ function renderModuleTemplates(module){
   const custom=(STATE.pushSettings.settings.groupMode==='custom');
   const rows=mod.events.map(e=>{
     const t=(e.channels||{})[ch]||{};
-    const ph=(e.placeholders||[]).map(x=>`<code>${esc(x)}</code>`).join('');
+    const docMap={};
+    (e.placeholderDocs||[]).forEach(d=>{if(d&&d.key)docMap[d.key]=d.desc||''});
+    const ph=(e.placeholders||[]).map(x=>{
+      const desc=docMap[x]||'';
+      return `<div class="ph-item"><code>${esc(x)}</code>${desc?`<span>${esc(desc)}</span>`:''}</div>`;
+    }).join('');
     const groupCell=(ch==='bark'&&custom)
       ?`<div><div class="lbl">自定义分组</div><input class="tpl-group" placeholder="留空=默认分组" value="${esc(t.group||'')}"></div>`
       :'';
     return `<div class="tpl-row ${groupCell?'':'no-group'}" data-key="${esc(e.key)}">
-      <div><div class="ev-name">${esc(e.name)}</div><div class="ph">可用：${ph}</div></div>
+      <div><div class="ev-name">${esc(e.name)}</div><div class="ph"><div class="ph-h">可用占位符</div>${ph}</div></div>
       <div><div class="lbl">标题</div><input class="tpl-title" placeholder="{title}" value="${esc(t.title||'')}"></div>
       <div><div class="lbl">正文</div><textarea class="tpl-body" placeholder="{body}">${esc(t.body||'')}</textarea></div>
       ${groupCell}

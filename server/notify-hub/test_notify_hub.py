@@ -583,6 +583,24 @@ class TestAdminPushCustomization(unittest.TestCase):
         self.assertIn("business:payout", keys)
         self.assertIn("todo:reminder", keys)
 
+    def test_admin_catalog_documents_every_placeholder(self):
+        """后台每个占位符都必须带说明，避免只看到 {xxx} 不知道引用什么数据。"""
+        catalog = self.hub.admin_catalog()
+        checked = 0
+        for module in catalog["modules"]:
+            for event in module["events"]:
+                docs = {d["key"]: d["desc"] for d in event.get("placeholderDocs", [])}
+                for ph in event["placeholders"]:
+                    checked += 1
+                    self.assertIn(ph, docs, f"{event['key']} 缺少 {ph} 的说明")
+                    self.assertTrue(docs[ph].strip(), f"{event['key']} 的 {ph} 说明为空")
+        self.assertGreater(checked, 0)
+        low = next(e for m in catalog["modules"] for e in m["events"]
+                   if e["key"] == "meter:low")
+        low_docs = {d["key"]: d["desc"] for d in low["placeholderDocs"]}
+        self.assertIn("剩余电量", low_docs["{remain}"])
+        self.assertIn("阈值", low_docs["{threshold}"])
+
     def test_channel_templates_are_independent(self):
         self.hub.register(code="123456", username="涛", bark_key=KEY_A)
         res = self.hub.set_admin_settings({"channels": {

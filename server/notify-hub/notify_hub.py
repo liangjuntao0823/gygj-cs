@@ -876,6 +876,46 @@ class HubRuntime:
     # 以及 dispatch/broadcast 传入 data 里的标量字段（电表：{label}{uid}{remain}{threshold}）。
     ADMIN_CHANNELS = ("bark", "wechat")
 
+    # 后台「推送文案」占位符说明：后台编辑框旁边直接展示，避免只看到 {xxx} 却不知道取什么值。
+    # 通用说明按板块可覆盖；事件额外占位符在 ADMIN_EVENT_CATALOG 的 placeholderDocs 里补充。
+    ADMIN_PLACEHOLDER_DOCS = {
+        "{title}": "套用本模板前的原始标题",
+        "{body}": "套用本模板前的原始正文",
+        "{time}": "本次发送时间，格式：11-30 14:05",
+    }
+    ADMIN_MODULE_PLACEHOLDER_DOCS = {
+        "system": {
+            "{title}": "系统通知原始标题（通道测试/管理员通知）",
+            "{body}": "系统通知原始正文",
+        },
+        "meter": {
+            "{title}": "电表告警原始标题（如：【电表低电量】【电表拉闸】）",
+            "{body}": "电表告警原始正文（本次告警的完整默认文案）",
+        },
+        "house": {
+            "{title}": "房源通知原始标题（含房号，如：房源新增 · 1-2334上）",
+            "{body}": "房源通知原始正文（操作人、时间、变更内容）",
+        },
+        "todo": {
+            "{title}": "待办提醒原始标题（App 上报的标题）",
+            "{body}": "待办提醒原始正文（App 上报的提醒内容）",
+        },
+        "business": {
+            "{title}": "经营提醒原始标题（App 上报的标题）",
+            "{body}": "经营提醒原始正文（房号、金额、到期日等 App 原文）",
+        },
+    }
+    HOUSE_OPS_PLACEHOLDER_DOCS = {
+        "{title}": "服务器运维告警原始标题（如：磁盘空间不足）",
+        "{body}": "服务器运维告警原始正文（告警项、当前值和处理提示）",
+    }
+    METER_PLACEHOLDER_DOCS = {
+        "{label}": "电表显示名：优先用 App 备注的房号，没备注时按户号推导",
+        "{remain}": "本次查询到的剩余电量（度）",
+        "{threshold}": "App 设置里的低电量提醒阈值（度）",
+        "{uid}": "电表户号（平台户号，不是房源房号）",
+    }
+
     # 后台每个板块可编辑的推送事件（固定清单，不依赖历史事件是否出现过）。
     ADMIN_EVENT_CATALOG: tuple[dict[str, Any], ...] = (
         # 服务器备份的标题/正文在后台「定向推送 → 服务器数据备份通知」单独编辑，
@@ -886,10 +926,14 @@ class HubRuntime:
         )},
         {"module": "meter", "name": "电表", "events": (
             {"event": "low", "name": "低电量",
-             "placeholders": ("{label}", "{remain}", "{threshold}", "{uid}")},
+             "placeholders": ("{label}", "{remain}", "{threshold}", "{uid}"),
+             "placeholderDocs": METER_PLACEHOLDER_DOCS},
             {"event": "off", "name": "拉闸",
-             "placeholders": ("{label}", "{remain}", "{threshold}", "{uid}")},
-            {"event": "recover", "name": "恢复合闸", "placeholders": ("{label}", "{uid}")},
+             "placeholders": ("{label}", "{remain}", "{threshold}", "{uid}"),
+             "placeholderDocs": METER_PLACEHOLDER_DOCS},
+            {"event": "recover", "name": "恢复合闸",
+             "placeholders": ("{label}", "{uid}"),
+             "placeholderDocs": METER_PLACEHOLDER_DOCS},
             {"event": "monitor", "name": "监控异常/恢复", "placeholders": ("{body}",)},
             {"event": "summary", "name": "启动汇总", "placeholders": ("{body}",)},
         )},
@@ -898,7 +942,8 @@ class HubRuntime:
             {"event": "编辑保存", "name": "编辑保存"},
             {"event": "修改房号", "name": "修改房号"},
             {"event": "删除房源", "name": "删除房源"},
-            {"event": "ops", "name": "服务器运维告警"},
+            {"event": "ops", "name": "服务器运维告警",
+             "placeholderDocs": HOUSE_OPS_PLACEHOLDER_DOCS},
         )},
         {"module": "todo", "name": "待办事项", "events": (
             {"event": "reminder", "name": "待办提醒"},
@@ -1030,6 +1075,16 @@ class HubRuntime:
             "wechat", module, event_type, title, body, "", data)
         return wx_title, wx_body
 
+    def _admin_placeholder_docs(self, module: str, item: dict[str, Any]) -> dict[str, str]:
+        """合并通用、板块和事件级占位符说明；事件级同名说明优先。"""
+        docs = dict(self.ADMIN_PLACEHOLDER_DOCS)
+        docs.update(self.ADMIN_MODULE_PLACEHOLDER_DOCS.get(str(module), {}))
+        extra = item.get("placeholderDocs")
+        if isinstance(extra, dict):
+            for key, desc in extra.items():
+                docs[str(key)] = str(desc)
+        return docs
+
     def admin_catalog(self) -> dict[str, Any]:
         """后台可编辑事件清单：按板块返回固定事件 + 自定义文案 + 占位符。"""
         doc = self.store.doc()
@@ -1056,6 +1111,7 @@ class HubRuntime:
                 for extra in item.get("placeholders", ()):
                     if extra not in placeholders:
                         placeholders.append(extra)
+                doc_map = self._admin_placeholder_docs(group["module"], item)
                 channels = {}
                 for channel in self.ADMIN_CHANNELS:
                     tpl = (settings["channels"].get(channel) or {}).get(key) or {}
@@ -1063,6 +1119,10 @@ class HubRuntime:
                                          "body": str(tpl.get("body") or "")}
                 events.append({"key": key, "event": event, "name": item["name"],
                                "placeholders": placeholders,
+                               "placeholderDocs": [
+                                   {"key": ph, "desc": doc_map.get(ph, "该占位符暂无说明")}
+                                   for ph in placeholders
+                               ],
                                "defaultTitle": "{title}", "defaultBody": "{body}",
                                "channels": channels})
             modules.append({"module": group["module"], "name": group["name"],
@@ -1074,9 +1134,17 @@ class HubRuntime:
             if key in known:
                 continue
             mod = meta["module"]
+            extra_ph = ["{title}", "{body}", "{time}"]
+            extra_item = ({"placeholderDocs": self.HOUSE_OPS_PLACEHOLDER_DOCS}
+                          if meta["event"].startswith("ops") else {})
+            doc_map = self._admin_placeholder_docs(mod, extra_item)
             extra_by_module.setdefault(mod, []).append({
                 "key": key, "event": meta["event"], "name": meta["event"],
-                "placeholders": ["{title}", "{body}", "{time}"],
+                "placeholders": extra_ph,
+                "placeholderDocs": [
+                    {"key": ph, "desc": doc_map.get(ph, "该占位符暂无说明")}
+                    for ph in extra_ph
+                ],
                 "defaultTitle": "{title}", "defaultBody": "{body}",
                 "channels": {ch: {"title": str(((settings["channels"].get(ch) or {}).get(key) or {}).get("title") or ""),
                                   "body": str(((settings["channels"].get(ch) or {}).get(key) or {}).get("body") or "")}
