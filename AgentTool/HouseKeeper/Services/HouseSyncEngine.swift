@@ -205,28 +205,63 @@ final class HouseSyncEngine: ObservableObject {
             tombstones = []  // 全量逐套 GET 已覆盖删除：404 的房不在 verified 里
         }
         let fullSnapshot = needFull || deep
-        let changed = try await applyRemote(remoteHouses, context: context,
-                                            tombstones: tombstones,
-                                            fullSnapshot: fullSnapshot,
-                                            onHouseProgress: onHouseProgress,
-                                            showCardProgress: true)
+        // b54：一套房一套房地跑——当前房元数据落库后，立刻补齐这套房缺的媒体，
+        // 再进入下一套。任务中心只在“这套房的账本+媒体都处理完”时 +1，
+        // 所以任务 100% 一定等于本次清单里的房全部完成；房源卡片只显示当前这套房的媒体进度。
+        hiddenCloudCount = 0
+        let total = max(1, remoteHouses.count + tombstones.count)
+        var done = 0
+        var changed = 0
+        var mediaTotal = 0
+        var mediaDownloaded = 0
+        var mediaFailed = 0
+        var firstMediaTaskID: UUID?
+        // 墓碑先逐条处理，每处理一条也算完成一套（没有卡片进度）。
+        for t in tombstones {
+            changed += try await applyRemote([], context: context, tombstones: [t],
+                                             fullSnapshot: false)
+            done += 1
+            onHouseProgress?(done, total, t.roomKey)
+            await Task.yield()
+        }
+        for r in remoteHouses {
+            changed += try await applyRemote([r], context: context, tombstones: [],
+                                             fullSnapshot: false)
+            // 元数据先落盘，再补这套房的媒体；不要把全部元数据先跑完再统一补媒体。
+            NotificationCenter.default.post(name: HouseListView.houseStoreChanged, object: nil)
+            let media = await backfillMissingMedia(context: context, reportTask: false,
+                                                    roomKeys: [r.roomKey])
+            mediaTotal += media.total
+            mediaDownloaded += media.downloaded
+            mediaFailed += media.failed
+            if firstMediaTaskID == nil { firstMediaTaskID = media.taskID }
+            if media.total == 0 {
+                // 这套没有缺媒体，也让卡片亮一下“这套房已同步”，不拿任务总进度去跑。
+                let token = HouseSyncProgress.shared.begin(
+                    roomKey: r.roomKey, direction: .download,
+                    progress: 1, label: "这套房已同步")
+                HouseSyncProgress.shared.update(roomKey: r.roomKey, direction: .download,
+                                                progress: 1, label: "这套房已同步",
+                                                token: token)
+                HouseSyncProgress.shared.end(token: token)
+            }
+            done += 1
+            onHouseProgress?(done, total, r.roomKey)
+            await Task.yield()
+        }
+        if fullSnapshot {
+            changed += try pruneLocalOrphans(remoteKeys: Set(remoteHouses.map { $0.roomKey }),
+                                             context: context)
+        }
         setTop(topRevision)
         defaults.set(true, forKey: incrementalReadyKey)
-        // 不能因为服务器为空就提前 return：后台硬删最后一套房后，本地 revMap 里仍有
-        // 该房记录，必须走一次空清单对账，才能把本地孤儿/“双端”徽章清掉。
-        // 元数据落盘后立刻通知列表重建卡片；媒体回补在卡片已经显示之后进行。
+        // 全部房处理完后再通知一次列表重建，确保最后一套的媒体缩略图也能刷新。
         NotificationCenter.default.post(name: HouseListView.houseStoreChanged, object: nil)
-        // 记录对账完成后，把本地磁盘缺失的媒体从服务器回补落盘（已存在自动跳过）
-        let media = await backfillMissingMedia(context: context, reportTask: reportMediaTask)
-        if media.downloaded > 0 || media.failed > 0 {
-            // 缩略图/视频首帧在文件落盘后需要重新读盘
-            NotificationCenter.default.post(name: HouseListView.houseStoreChanged, object: nil)
-        }
         return HousePullResult(changed: changed,
-                               mediaTotal: media.total,
-                               mediaDownloaded: media.downloaded,
-                               mediaFailed: media.failed,
-                               mediaTaskID: media.taskID)
+                               mediaTotal: mediaTotal,
+                               mediaDownloaded: mediaDownloaded,
+                               mediaFailed: mediaFailed,
+                               mediaTaskID: firstMediaTaskID)
     }
 
     /// 手动总刷新前先算服务器变化，供确认框列出“新增/修改/删除”套数。
@@ -296,10 +331,12 @@ final class HouseSyncEngine: ObservableObject {
     /// - Parameter reportTask: true 时创建任务中心 `mediaDownload` 任务，可失败重试；
     ///   false 时只更新卡片进度，用于自动对账。
     private func backfillMissingMedia(context: ModelContext,
-                                      reportTask: Bool) async -> (total: Int, downloaded: Int, failed: Int, taskID: UUID?) {
+                                      reportTask: Bool,
+                                      roomKeys: Set<String>? = nil) async -> (total: Int, downloaded: Int, failed: Int, taskID: UUID?) {
         let houses = (try? context.fetch(FetchDescriptor<House>())) ?? []
         var jobs: [(house: House, records: [(fileName: String, kind: String)])] = []
         for h in houses where !h.isTrashed {
+            if let roomKeys, !roomKeys.contains(h.mediaRoomKey) { continue }
             let onDisk = Set(MediaStore.existingFileNames(roomKey: h.mediaRoomKey)
                 .map { MediaNaming.canonicalKey($0) })
             let missing = h.mediaItems.filter {
@@ -332,22 +369,23 @@ final class HouseSyncEngine: ObservableObject {
             let offset = jobOffset
             let progressToken = HouseSyncProgress.shared.begin(
                 roomKey: roomKey, direction: .download,
-                progress: 0, label: "下载媒体 0/\(job.records.count)")
+                progress: 0, label: "这套房媒体 0/\(job.records.count)")
+            let fileTotal = job.records.count
             let result = await HouseRemoteClient.shared.downloadMissingMedia(
                 roomKey: roomKey,
                 records: job.records,
                 onProgress: { fileDone, _, name in
-                    let globalDone = offset + fileDone
                     Task { @MainActor in
+                        // b54：卡片进度只表示这套房自己的媒体，例如 1/3、2/3，不再用全任务总数。
                         HouseSyncProgress.shared.update(
                             roomKey: roomKey, direction: .download,
-                            progress: Double(globalDone) / Double(total),
-                            label: "下载媒体 \(globalDone)/\(total)",
+                            progress: fileTotal > 0 ? Double(fileDone) / Double(fileTotal) : 1,
+                            label: "这套房媒体 \(fileDone)/\(fileTotal)",
                             token: progressToken)
                         if let taskID {
                             SyncTaskCenter.shared.advance(
-                                id: taskID, done: globalDone,
-                                note: "下载 \(name)（\(globalDone)/\(total)）")
+                                id: taskID, done: offset + fileDone,
+                                note: "下载 \(name)（\(fileDone)/\(fileTotal)）")
                         }
                     }
                 })
@@ -389,7 +427,6 @@ final class HouseSyncEngine: ObservableObject {
         }
         var changed = 0
         var unreadKeys: [String] = []
-        hiddenCloudCount = 0
         // 本机有还没推上去的改动：服务器清单不能直接盖回来，否则弱网/冲突时
         // 用户刚改的租金、状态、媒体会被下一次自动对账静默回滚。
         let pendingKeys = HousePendingRegistry.keys()
@@ -508,16 +545,27 @@ final class HouseSyncEngine: ObservableObject {
         if !unreadKeys.isEmpty {
             UnreadCloudHouseStore.mark(unreadKeys)
         }
-        // 服务器已硬删的本地孤儿：曾同步过（revMap 有记录）但全量清单已不含 → 物理删除本地记录；
-        // 从未同步过的纯本地房保留，并明确标为“本地”，避免沿用旧的“双端”。
+        // 服务器已硬删的本地孤儿：曾同步过（revMap 有记录）但全量清单已不含 → 物理删除本地记录。
         let remoteKeys = Set(remoteHouses.map { $0.roomKey })
         if fullSnapshot {
+            changed += try pruneLocalOrphans(remoteKeys: remoteKeys, context: context)
+        }
+        try context.save()
+        return changed
+    }
+
+    /// b54：全量对账时清理服务器已硬删的本地孤儿。逐套同步时最后统一跑一次。
+    private func pruneLocalOrphans(remoteKeys: Set<String>, context: ModelContext) throws -> Int {
+        let allHouses = try context.fetch(FetchDescriptor<House>())
+        var changed = 0
+        let pendingKeys = HousePendingRegistry.keys()
         // 服务器已经不存在这套房（被其他设备双端删除）时，清掉本地“隐藏”墓碑；
         // 否则以后服务器重新收录同房号，会被旧墓碑永久挡住。
         for key in HouseLocalDeletionStore.keys() where !remoteKeys.contains(key) {
             HouseLocalDeletionStore.remove(key)
         }
-        for (key, h) in byKey where !remoteKeys.contains(key) {
+        for h in allHouses where !remoteKeys.contains(h.mediaRoomKey) {
+            let key = h.mediaRoomKey
             // 本机待补传房：服务器已没有它（曾同步过、revMap 有记录）时，标记为
             // “服务器已删除”，由详情页给用户一个“彻底删除本机房源”按钮；
             // 不在自动对账里静默删掉本机改动。纯本地未提交房（revMap 无记录）不标记。
@@ -536,8 +584,6 @@ final class HouseSyncEngine: ObservableObject {
                 changed += 1
             }
         }
-        } // fullSnapshot
-        try context.save()
         return changed
     }
 

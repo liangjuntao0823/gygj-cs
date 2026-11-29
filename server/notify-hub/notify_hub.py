@@ -261,6 +261,37 @@ class HubStore:
             devices = sum(len(u.get("devices") or []) for u in users.values() if isinstance(u, dict))
             return len(users), devices
 
+    # ---- b54：被管理员删除的用户令牌墓碑 ----
+    # 账号删除后 tenants.json 里的令牌会被删除，普通鉴权只会回 401，App 无法区分
+    # “没绑定”与“被管理员断开”。这里在 notify.json 留一份令牌哈希墓碑，鉴权先查它，
+    # 命中就回 403 + user_revoked，App 才能弹固定提示。
+    def is_token_revoked(self, token: str) -> bool:
+        if not token:
+            return False
+        digest = hashlib.sha256(str(token).encode("utf-8")).hexdigest()
+        with self.lock:
+            revoked = self.doc().get("revoked")
+            return isinstance(revoked, dict) and digest in revoked
+
+    def revoke_tokens(self, tokens: list[str], username: str = "") -> int:
+        now = iso_now()
+        count = 0
+        with self.lock:
+            doc = self.doc()
+            revoked = doc.get("revoked")
+            if not isinstance(revoked, dict):
+                revoked = {}
+            for token in tokens:
+                token = str(token or "").strip()
+                if not token:
+                    continue
+                digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+                revoked[digest] = {"revokedAt": now, "username": str(username or "")}
+                count += 1
+            doc["revoked"] = revoked
+            self.save(doc)
+        return count
+
 
 # ---------------------------------------------------------------------------
 # 运行时：注册 / 档案 / 偏好 / 设备 / 事件投递
@@ -276,6 +307,13 @@ class HubRuntime:
         # 业务板块准入校验：由服务启动时注入（如房源板块 house_access=False 时禁止 house 通知）。
         # 签名 (notify_user_token, module) -> allowed；未注入时一律放行（兼容旧部署）。
         self.access_checker: Callable[[str, str], bool] | None = None
+
+    # ---- b54：被管理员删除的用户令牌墓碑（委托 HubStore）----
+    def is_token_revoked(self, token: str) -> bool:
+        return self.store.is_token_revoked(token)
+
+    def revoke_tokens(self, tokens: list[str], username: str = "") -> int:
+        return self.store.revoke_tokens(tokens, username=username)
 
     # ---- 配置（复用 meter service.json 的 enroll_code / bark_base，也支持 notify_ 前缀覆盖）----
 

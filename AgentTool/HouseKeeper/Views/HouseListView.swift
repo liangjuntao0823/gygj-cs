@@ -1474,7 +1474,14 @@ struct HouseListView: View {
             // b31：手动同步也写本机操作日志（此前只写云端/任务中心，用户在本机日志里查不到）。
             BackupLogStore.log(category: "房源", action: "刷新服务器房源",
                                result: "成功", detail: toast, cloud: false)
-            let note = changeText + (result.mediaTotal > 0 ? "，媒体在任务中心继续" : "")
+            if result.mediaFailed > 0 {
+                let fail = "有 \(result.mediaFailed) 个媒体没下载成功，任务未完成，点重试"
+                showToast(fail, isError: true)
+                syncCenter.finish(id: taskID, success: false, failure: fail,
+                                  note: "房源元数据已同步，媒体还差 \(result.mediaFailed) 个")
+                return .failed(fail)
+            }
+            let note = changeText + (result.mediaTotal > 0 ? "，媒体已随每套房补齐" : "")
             syncCenter.finish(id: taskID, success: true, note: note)
             cloudUpdateBannerVisible = false
             return .finished

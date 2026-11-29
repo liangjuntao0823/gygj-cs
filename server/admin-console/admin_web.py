@@ -362,6 +362,13 @@ def route_request(handler: Any, method: str, path: str, admin: Any) -> bool:
         _send_json(handler, 200 if res.get("ok") else 400, res)
         return True
 
+    # ---- b54：用户管理：删除 App 用户并撤销全部令牌 ----
+    if path.startswith(PREFIX + "/api/users/") and method == "DELETE":
+        token = urllib.parse.unquote(path[len(PREFIX + "/api/users/"):].strip("/"))
+        res = admin.push.delete_user(token)
+        _send_json(handler, 200 if res.get("ok") else 400, res)
+        return True
+
     rest = path[len(PREFIX + "/api/push"):]
     segs = [urllib.parse.unquote(s) for s in rest.strip("/").split("/") if s]
     if len(segs) == 3 and segs[0] == "users" and segs[2] == "role" and method == "POST":

@@ -503,6 +503,15 @@ struct MainTabView: View {
         }
         // v2.44：通知权限被关闭时的顶部兜底光条
         .overlay(alignment: .top) { HouseNoticeBannerOverlay() }
+        // b54：服务器已删除本用户时，任何页面都弹同一个提示。
+        .alert("连接已断开", isPresented: Binding(
+            get: { serverRevocation.message != nil },
+            set: { if !$0 { serverRevocation.dismiss() } }
+        )) {
+            Button("我知道了", role: .cancel) { serverRevocation.dismiss() }
+        } message: {
+            Text(serverRevocation.message ?? "服务器已断开与你的连接，请与管理员联系")
+        }
         .overlay {
             if let a = updateCenter.available, updateCenter.launchPopupVersion != nil {
                 UpdateLaunchPopup(

@@ -160,6 +160,7 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
       <button class="on" data-tab="sys">服务器</button>
       <button data-tab="meter">电表值守</button>
       <button data-tab="push">推送中心</button>
+      <button data-tab="users">用户管理</button>
       <button data-tab="target">定向推送</button>
       <button data-tab="house">房源管理</button>
       <button data-tab="business">经营</button>
@@ -272,19 +273,22 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
       </div>
     </section>
 
-    <!-- b42 定向推送 -->
-    <section class="panel" id="panel-target">
+    <!-- b54 用户管理 -->
+    <section class="panel" id="panel-users">
       <div class="card">
         <div class="row" style="justify-content:space-between">
-          <h2 style="margin:0">用户身份</h2>
-          <button class="ghost" id="target-refresh">刷新</button>
+          <h2 style="margin:0">用户管理</h2>
+          <button class="ghost" id="users-refresh">刷新</button>
         </div>
-        <p class="subtitle" style="margin:8px 0 10px">身份只用于定向推送分组，暂不做任何功能权限限制。管理员 / 普通用户 / 单一用户三档可随时改。</p>
-        <div class="table-wrap"><table id="target-roles"><thead><tr>
-          <th>App 用户</th><th>设备数</th><th>身份</th><th>操作</th>
+        <p class="subtitle" style="margin:8px 0 10px">这里统一管理 App 用户身份和服务器接入通道。删除用户会立即移除其全部租户令牌，断开电表、房源、推送等所有服务器通道；App 下次联网会弹窗提示“服务器已断开与你的连接，请与管理员联系”。</p>
+        <div class="table-wrap"><table id="user-table"><thead><tr>
+          <th>App 用户</th><th>身份</th><th>设备</th><th>房源接入</th><th>服务器通道</th><th>更新时间</th><th>操作</th>
         </tr></thead><tbody></tbody></table></div>
       </div>
+    </section>
 
+    <!-- b42 定向推送 -->
+    <section class="panel" id="panel-target">
       <div class="card">
         <h2>服务器数据备份通知</h2>
         <p class="subtitle" style="margin:8px 0 10px">手动备份和每天 03:00 自动备份完成后，只发给下面勾选的用户；一个都不选则不发送。</p>
@@ -529,7 +533,7 @@ $('btn-pw').onclick=()=>openModal(`<h3>修改密码</h3>
 
 function enterApp(){
   show('view-app');$('me-name').textContent=STATE.meta.username||'admin';
-  loadSys();loadMeter();loadPush();loadHouseUsers();loadHouses();loadTarget();
+  loadSys();loadMeter();loadPush();loadHouseUsers();loadHouses();loadUsers();loadTarget();
   loadPushSettings();loadBoard('business');loadBoard('todo');
 }
 
@@ -539,6 +543,7 @@ document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{
   document.querySelectorAll('.panel').forEach(x=>x.classList.remove('on'));
   b.classList.add('on');$('panel-'+b.dataset.tab).classList.add('on');
   if(b.dataset.tab==='backup')loadBackup();
+  if(b.dataset.tab==='users')loadUsers();
   if(b.dataset.tab==='target')loadTarget();
   if(b.dataset.tab==='config')loadConfig();
   if(b.dataset.tab==='insight')loadInsight();
@@ -692,6 +697,7 @@ async function loadPush(){
   $('push-users').querySelector('tbody').innerHTML=rows||'<tr><td colspan="6" class="muted">暂无接入用户</td></tr>';
 }
 $('push-refresh').onclick=loadPush;
+$('users-refresh').onclick=()=>loadUsers();
 $('push-settings-refresh').onclick=loadPushSettings;
 $('push-settings-save').onclick=savePushSettings;
 $('push-group-icon-add').onclick=addGroupIcon;
@@ -1050,25 +1056,46 @@ async function loadTarget(){
   const d=await api('/admin/api/push/overview');
   if(!d.ok)return;
   STATE.push=d;
-  const roles=d.roles||[{key:'admin',name:'管理员'},{key:'normal',name:'普通用户'},{key:'single',name:'单一用户'}];
-  const rows=(d.users||[]).map((u,i)=>{
-    const selects=roles.map(r=>`<option value="${r.key}" ${u.role===r.key?'selected':''}>${r.name}</option>`).join('');
-    return `<tr><td><strong>${esc(u.username||'未命名')}</strong><div class="subtitle">${esc(u.tokenMasked||'')}</div></td>
-      <td>${u.devicesCount||0} 台</td>
-      <td><select id="target-role-${i}">${selects}</select></td>
-      <td><button class="ghost" onclick="saveUserRole(${i})">保存身份</button></td></tr>`;
-  }).join('')||'<tr><td colspan="4" class="muted">暂无接入用户</td></tr>';
-  $('target-roles').querySelector('tbody').innerHTML=rows;
   $('backup-recipients').innerHTML=(d.users||[]).map((u,i)=>
     `<label class="chk"><input type="checkbox" id="backup-user-${i}" value="${esc(u.userToken)}">${esc(u.username||u.tokenMasked)} · ${roleName(u.role)}</label>`).join('')||'<span class="muted">暂无用户</span>';
   $('target-custom-users').innerHTML=(d.users||[]).map((u,i)=>
     `<label class="chk"><input type="checkbox" id="custom-user-${i}" value="${esc(u.userToken)}">${esc(u.username||u.tokenMasked)} · ${roleName(u.role)}</label>`).join('')||'<span class="muted">暂无用户</span>';
   await loadBackupNotify();
 }
+async function loadUsers(){
+  const d=await api('/admin/api/push/overview');
+  if(!d.ok)return;
+  STATE.push=d;
+  const roles=d.roles||[{key:'admin',name:'管理员'},{key:'normal',name:'普通用户'},{key:'single',name:'单一用户'}];
+  const rows=(d.users||[]).map((u,i)=>{
+    const selects=roles.map(r=>`<option value="${r.key}" ${u.role===r.key?'selected':''}>${r.name}</option>`).join('');
+    const channel=u.hasTenant?'已接入':'未接入';
+    return `<tr><td><strong>${esc(u.username||'未命名')}</strong><div class="subtitle">${esc(u.tokenMasked||'')}</div></td>
+      <td><select id="user-role-${i}">${selects}</select></td>
+      <td>${u.devicesCount||0} 台</td>
+      <td>${u.houseAccess?'已授权':'未授权'}</td>
+      <td>${channel}</td>
+      <td>${esc(u.updatedAt||'')}</td>
+      <td><button class="ghost" onclick="saveUserRole(${i})">保存身份</button>
+        <button class="ghost" style="color:var(--red)" onclick="deleteUser(${i})">删除</button></td></tr>`;
+  }).join('')||'<tr><td colspan="7" class="muted">暂无接入用户</td></tr>';
+  $('user-table').querySelector('tbody').innerHTML=rows;
+}
 async function saveUserRole(i){
   const u=STATE.push.users[i];
-  const r=await api(`/admin/api/push/users/${encodeURIComponent(u.userToken)}/role`,{method:'POST',body:JSON.stringify({role:$('target-role-'+i).value})});
-  if(r.ok){toast('身份已保存');loadTarget()}else toast(r.error||'保存失败');
+  const sel=$('user-role-'+i)||$('target-role-'+i);
+  if(!u||!sel){toast('用户列表已变化，请刷新');return}
+  const r=await api(`/admin/api/push/users/${encodeURIComponent(u.userToken)}/role`,{method:'POST',body:JSON.stringify({role:sel.value})});
+  if(r.ok){toast('身份已保存');loadUsers();loadTarget()}else toast(r.error||'保存失败');
+}
+async function deleteUser(i){
+  const u=STATE.push.users[i];
+  if(!u)return;
+  const name=u.username||u.tokenMasked||'该用户';
+  if(!confirm(`确定删除「${name}」？\n\n删除后会立即断开此用户所有服务器通道；App 下次联网会弹窗提示。\n房源数据不会被删除。`))return;
+  const r=await api('/admin/api/users/'+encodeURIComponent(u.userToken),{method:'DELETE'});
+  if(r.ok){toast(`已删除 ${name}，断开 ${r.removedTenants||0} 条租户通道`);loadUsers();loadTarget();loadHouseUsers();loadPush()}
+  else toast(r.error||'删除失败');
 }
 async function loadBackupNotify(){
   const d=await api('/admin/api/push/backup-notify');
@@ -1106,7 +1133,6 @@ async function sendTargetCustom(){
   const txt=`成功 ${ok}/${tokens.length} 人，送达 ${devices} 台设备${fail?`，失败 ${fail} 人`:''}`;
   $('target-custom-status').textContent=txt;toast(txt);
 }
-$('target-refresh').onclick=loadTarget;
 $('backup-notify-save').onclick=saveBackupNotify;
 $('backup-notify-test').onclick=testBackupNotify;
 $('target-custom-send').onclick=sendTargetCustom;

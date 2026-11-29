@@ -357,6 +357,44 @@ class PushConsole:
             self.hub.store.save(doc)
         return {"ok": True, "userToken": _mask(token), "role": role}
 
+    # ---- b54：用户管理（删除用户并断开全部服务器通道）----
+    def delete_user(self, token: str) -> dict[str, Any]:
+        """删除 App 用户：移除 notify 档案、用户名索引、该用户名下全部租户令牌。
+
+        删除前把相关令牌的 SHA256 写进 notify.json 的 revoked 墓碑；鉴权命中墓碑时
+        回 403 + user_revoked，App 下次联网就能弹出“服务器已断开与你的连接”。
+        房源数据不在这里删：用户要求的是断开账号通道，数据归属需要管理员另行决定。
+        """
+        if self.hub is None:
+            return {"ok": False, "error": "notify_hub_unavailable"}
+        token = str(token or "").strip()
+        if not token:
+            return {"ok": False, "error": "missing_token"}
+        user = self.hub.store.get_user(token)
+        if not isinstance(user, dict):
+            return {"ok": False, "error": "unknown_user"}
+        username = str(user.get("username") or "")
+        tenants = self.meter.store.load_tenants() if self.meter is not None else {}
+        removed_tokens = [t for t, row in tenants.items()
+                          if isinstance(row, dict)
+                          and str(row.get("notify_user_token") or "") == token]
+        revoked = self.hub.revoke_tokens(removed_tokens + [token], username=username)
+        with self.hub.store.lock:
+            doc = self.hub.store.doc()
+            doc.get("users", {}).pop(token, None)
+            index = doc.get("username_index")
+            if isinstance(index, dict):
+                for key, value in list(index.items()):
+                    if str(value) == token:
+                        index.pop(key, None)
+            self.hub.store.save(doc)
+        if removed_tokens:
+            for t in removed_tokens:
+                tenants.pop(t, None)
+            self.meter.store.save_tenants(tenants)
+        return {"ok": True, "username": username, "userToken": _mask(token),
+                "removedTenants": len(removed_tokens), "revokedTokens": revoked}
+
     # ---- b42：定向推送 / 服务器备份完成通知 ----
     def backup_notify_settings(self) -> dict[str, Any]:
         if self.hub is None:

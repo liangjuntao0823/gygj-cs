@@ -220,6 +220,35 @@ struct HouseFieldConflict: Codable, Hashable, Identifiable {
     }
 }
 
+/// b54：服务器删除用户后，App 下次联网收到 `user_revoked` 时统一弹窗。
+/// 提示文案固定为“服务器已断开与你的连接，请与管理员联系”；同时清掉本机令牌，
+/// 避免后续请求反复撞 403。标记落 UserDefaults，进程被杀后下次打开仍会弹一次。
+final class ServerRevocationCenter: ObservableObject {
+    static let shared = ServerRevocationCenter()
+    private static let pendingKey = "server.revokedNoticePending.v1"
+    private static let messageText = "服务器已断开与你的连接，请与管理员联系"
+
+    @Published private(set) var message: String?
+
+    private init() {
+        if UserDefaults.standard.bool(forKey: Self.pendingKey) {
+            message = Self.messageText
+        }
+    }
+
+    func trigger() {
+        UserDefaults.standard.set(true, forKey: Self.pendingKey)
+        message = Self.messageText
+        MeterCloudSync.shared.clearToken()
+        SharedBridge.writeMirrors()
+    }
+
+    func dismiss() {
+        UserDefaults.standard.set(false, forKey: Self.pendingKey)
+        message = nil
+    }
+}
+
 struct HouseAPIError: LocalizedError {
     let message: String
     /// 服务器已识别令牌，但该用户未被授权访问房源库（403）；此类错误不应自动重试
@@ -320,6 +349,14 @@ final class HouseRemoteClient {
             throw HouseAPIError(message: "服务器无响应")
         }
         if http.statusCode == 403 {
+            // b54：后台删除用户后，服务器对所有旧令牌回 403 + user_revoked。
+            // 这是“账号被断开”，不是普通房源未授权，必须走全局弹窗。
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               (obj["error"] as? String) == "user_revoked" {
+                await MainActor.run { ServerRevocationCenter.shared.trigger() }
+                throw HouseAPIError(message: "服务器已断开与你的连接，请与管理员联系",
+                                    forbidden: true)
+            }
             throw HouseAPIError(message: "暂无房源访问权限，请联系管理员开通", forbidden: true)
         }
         return (data, http)

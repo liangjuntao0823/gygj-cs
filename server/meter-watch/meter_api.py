@@ -152,6 +152,15 @@ class CloudHandler(BaseHTTPRequestHandler):
         return obj if isinstance(obj, dict) else None
 
     def _require_auth(self) -> tuple[str, dict] | None:
+        auth = self.headers.get("Authorization") or ""
+        raw = auth[7:].strip() if auth.startswith("Bearer ") else ""
+        # b54：被管理员删除的用户令牌先命中 revoked 墓碑，回明确的 user_revoked；
+        # 不能只回 401，否则 App 分不清“没绑定”和“被管理员断开”，也就弹不出指定提示。
+        hub = getattr(self.ctx, "hub", None)
+        if raw and hub is not None and hub.is_token_revoked(raw):
+            self._send({"ok": False, "error": "user_revoked",
+                        "message": "服务器已断开与你的连接，请与管理员联系"}, 403)
+            return None
         token, tenant = self.ctx.store.tenant_for_token(self.headers.get("Authorization"))
         if not token or tenant is None:
             self._send({"ok": False, "error": "unauthorized"}, 401,

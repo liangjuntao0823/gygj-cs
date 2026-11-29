@@ -193,13 +193,20 @@ final class HouseRepository {
             let result = try await pull(reportMediaTask: false, deep: false) { done, total, roomKey in
                 SyncTaskCenter.shared.advance(id: taskID, done: done, total: total,
                                               note: "正在同步 \(roomKey)",
-                                              detail: "已同步 \(done)/\(total) 套")
+                                              detail: "已同步 \(done)/\(total) 套（账本+媒体）")
             }
-            SyncTaskCenter.shared.finish(id: taskID, success: true,
-                                         note: result.changed > 0 ? "已同步 \(result.changed) 套" : "已核对服务器",
-                                         result: result.changed > 0
-                                            ? "已拉取 \(result.changed) 套；媒体 \(result.mediaDownloaded)/\(result.mediaTotal)"
-                                            : "服务器无变化")
+            if result.mediaFailed > 0 {
+                SyncTaskCenter.shared.finish(
+                    id: taskID, success: false,
+                    failure: "有 \(result.mediaFailed) 个媒体没下载成功，任务未完成，点重试",
+                    note: "房源元数据已同步，媒体还差 \(result.mediaFailed) 个")
+            } else {
+                SyncTaskCenter.shared.finish(id: taskID, success: true,
+                                             note: result.changed > 0 ? "已同步 \(result.changed) 套" : "已核对服务器",
+                                             result: result.changed > 0
+                                                ? "已拉取 \(result.changed) 套；媒体 \(result.mediaDownloaded)/\(result.mediaTotal)"
+                                                : "服务器无变化")
+            }
             return result
         } catch {
             SyncTaskCenter.shared.finish(id: taskID, success: false,
