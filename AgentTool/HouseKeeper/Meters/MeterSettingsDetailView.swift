@@ -322,6 +322,9 @@ struct NotifyHubSettingsView: View {
     @State private var formTip: String?
     @State private var testTip: String?
     @State private var confirmLogout = false
+    @State private var serverInput = ""
+    @State private var renameDevice: NotifyHubDevice?
+    @State private var renameText = ""
 
     private var canBind: Bool {
         !barkInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -331,16 +334,22 @@ struct NotifyHubSettingsView: View {
     var body: some View {
         Form {
             Section {
-                HStack {
+                VStack(alignment: .leading, spacing: 7) {
                     Label("通道服务器", systemImage: "server.rack")
                         .font(.system(size: 13))
-                    Spacer()
-                    Text(hub.endpoint)
-                        .font(.system(size: 11))
-                        .foregroundColor(.themeText3)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .frame(maxWidth: 175, alignment: .trailing)
+                    TextField("留空则使用「账号与服务器」里的地址", text: $serverInput)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        .font(.system(size: 13))
+                    if serverInput != (MeterStore.shared.settings.barkEndpointRaw ?? "") {
+                        Button("保存这个地址") {
+                            hub.updateBarkEndpoint(serverInput)
+                            serverInput = MeterStore.shared.settings.barkEndpointRaw ?? ""
+                        }
+                        .font(.system(size: 12, weight: .semibold))
+                        .disabled(hub.busy)
+                    }
                 }
                 HStack {
                     Label("投递隔离", systemImage: "person.crop.circle.badge.checkmark")
@@ -351,7 +360,7 @@ struct NotifyHubSettingsView: View {
                         .foregroundColor(.themeAccentDark)
                 }
             } footer: {
-                Text("推送通道与电表云端轮询共用同一台服务器，地址在「设置 → 账号与服务器」统一修改。通道按账号隔离：服务器只把事件发到该账号绑定的手机，将来多人使用也不会互推；各业务模块与微信公众号的双开关在「设置 → 远程推送」首页。")
+                Text("这里默认留空，表示跟随「设置 → 账号与服务器」的地址，不再写死某台服务器；需要单独指定时在上一栏填写并保存。推送通道按账号隔离，服务器只把事件发到该账号绑定的手机；各业务模块与微信公众号的开关在「设置 → 远程推送」首页。")
             }
 
             if !hub.isBound {
@@ -371,7 +380,23 @@ struct NotifyHubSettingsView: View {
                 let cosName = CloudUser.username.trimmingCharacters(in: .whitespacesAndNewlines)
                 usernameInput = cosName.isEmpty ? hub.username : cosName
             }
+            serverInput = MeterStore.shared.settings.barkEndpointRaw ?? ""
             if hub.isBound { Task { await hub.refreshMe() } }
+        }
+        .alert("重命名这台设备", isPresented: Binding(
+            get: { renameDevice != nil },
+            set: { if !$0 { renameDevice = nil } }
+        )) {
+            TextField("设备名称", text: $renameText)
+            Button("保存") {
+                if let d = renameDevice {
+                    Task { await hub.renameDevice(d, name: renameText) }
+                }
+                renameDevice = nil
+            }
+            Button("取消", role: .cancel) { renameDevice = nil }
+        } message: {
+            Text("只改这台设备在推送中心显示的名字，不影响 Bark Key 和推送。")
         }
         .alert("退出本机通道登录？", isPresented: $confirmLogout) {
             Button("退出", role: .destructive) {
@@ -380,7 +405,7 @@ struct NotifyHubSettingsView: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("仅清除本机登录令牌与缓存，服务器上的账号和设备绑定仍保留。")
+            Text("这是“本机退出登录”，不是注销账号：只清除这台手机保存的推送登录令牌和本地缓存，服务器上的账号、设备绑定和其他手机都不受影响。换账号或借给别人登录前使用；之后要重新收推送，需要再次绑定。")
         }
     }
 
@@ -497,6 +522,16 @@ struct NotifyHubSettingsView: View {
                     HStack {
                         Text(device.displayName)
                             .font(.system(size: 14, weight: .medium))
+                        Button {
+                            renameText = device.displayName
+                            renameDevice = device
+                        } label: {
+                            Image(systemName: "pencil")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(.themeAccentDark)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("重命名设备")
                         Spacer()
                         Text(device.keyMasked ?? "")
                             .font(.system(size: 11))
@@ -565,7 +600,7 @@ struct NotifyHubSettingsView: View {
         } header: {
             Text("我的设备")
         } footer: {
-            Text("同一账号最多绑 10 台手机，事件会发到每一台；在某台设备行左滑可删除。更换手机后在此添加新设备。")
+            Text("同一账号最多绑 10 台手机，事件会发到每一台；点设备名旁的铅笔可自定义名称，左滑可删除。名称只是给你自己辨认用，不影响推送。")
         }
     }
 
@@ -668,6 +703,8 @@ struct NotifyHubSettingsView: View {
         case "user_disabled": return "总开关关"
         case "module_disabled": return "模块关闭"
         case "pending": return "发送中"
+        case "stale": return "旧记录未回写"
+        case "wechat": return "旧记录·仅微信"
         default: return status ?? ""
         }
     }
@@ -748,7 +785,7 @@ struct CloudPushSettingsView: View {
             } header: {
                 Text("推送通道")
             } footer: {
-                Text("Bark 与微信公众号是两条独立通道，可以同时开、只开一条，或按板块分别关闭。")
+                Text("BARK 是主通道：板块 BARK 开关决定这条通知发不发。微信公众号只是补充副本，只有 BARK 正常时才额外发一份，不会替代或兜底 BARK。")
             }
 
             Section {
@@ -850,13 +887,14 @@ struct CloudPushSettingsView: View {
     /// 每个板块一行，右侧并排两个独立开关：BARK 与微信公众号。
     private func moduleRow(_ title: String, icon: String,
                            bark: Binding<Bool>, wechat: Binding<Bool>) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 16) {
             Label(title, systemImage: icon)
                 .font(.system(size: 14))
             Spacer(minLength: 8)
             channelToggle("BARK", isOn: bark, enabled: hub.isBound && hub.channelEnabled)
-            channelToggle("微信", isOn: wechat, enabled: hub.isBound && hub.channelEnabled)
+            channelToggle("微信副本", isOn: wechat, enabled: hub.isBound && hub.channelEnabled)
         }
+        .padding(.vertical, 2)
     }
 
     private func channelToggle(_ label: String, isOn: Binding<Bool>, enabled: Bool) -> some View {
@@ -871,7 +909,7 @@ struct CloudPushSettingsView: View {
                 .font(.system(size: 9, weight: .semibold))
                 .foregroundColor(enabled ? .secondary : .secondary.opacity(0.45))
         }
-        .frame(width: 44)
+        .frame(width: 58, alignment: .center)
     }
 
     private var barkSummary: String {
@@ -896,7 +934,7 @@ struct CloudPushSettingsView: View {
         if !hub.channelEnabled {
             return "远程推送总开关已关闭，BARK 与微信两列开关暂不可操作；先打开顶部总开关。"
         }
-        var text = "每行右侧两个开关互相独立：BARK 关掉只停 Bark 手机通知，微信关掉只停公众号；可以只开其中一条。"
+        var text = "每行右侧两个开关互相独立：BARK 决定本板块通知是否下发；微信只控制是否额外抄送一份公众号，不影响 BARK 和本机通知判定。"
         if !hub.wechatSettings.enabled {
             text += "\n微信公众号总开关当前未开启，微信列即使打开也不会实际发送，先点「微信公众号推送设置」启用并选择渠道。"
         }

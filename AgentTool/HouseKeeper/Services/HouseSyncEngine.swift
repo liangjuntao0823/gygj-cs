@@ -312,10 +312,12 @@ final class HouseSyncEngine: ObservableObject {
         if reportTask {
             taskID = SyncTaskCenter.shared.begin(
                 kind: .mediaDownload,
-                title: "下载服务器媒体",
+                title: "下载服务器房源媒体",
                 roomKeys: jobs.map { $0.house.mediaRoomKey },
                 total: total,
-                note: "准备下载 \(total) 个媒体"
+                note: "准备下载 \(total) 个媒体",
+                detail: "涉及 \(jobs.count) 套房，共缺 \(total) 个媒体",
+                source: "服务器对账"
             )
         }
 
@@ -355,7 +357,8 @@ final class HouseSyncEngine: ObservableObject {
         if let taskID {
             if failed == 0 {
                 SyncTaskCenter.shared.finish(id: taskID, success: true,
-                                             note: "已下载 \(downloaded)/\(total) 个媒体")
+                                             note: "已下载 \(downloaded)/\(total) 个媒体",
+                                             result: "已补齐 \(downloaded) 个媒体，涉及 \(jobs.count) 套房")
             } else {
                 SyncTaskCenter.shared.finish(id: taskID, success: false,
                                              failure: "媒体下载失败 \(failed) 个，点重试")

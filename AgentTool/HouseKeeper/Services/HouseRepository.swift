@@ -155,12 +155,17 @@ final class HouseRepository {
     /// b42：AI/脚本改完房源后的上行也统一挂任务中心。
     func pushTask(_ house: House) async throws -> RemoteHouse {
         let roomKey = house.mediaRoomKey
-        let taskID = SyncTaskCenter.shared.begin(kind: .pushUp, title: "上传房源改动",
+        let subject = "\(roomKey) · \(house.layout) · \(house.price)元 · \(house.landlord)"
+        let taskID = SyncTaskCenter.shared.begin(kind: .pushUp, title: "保存房源到服务器",
                                                  roomKeys: [roomKey], total: 1,
-                                                 note: "准备上传")
+                                                 note: "准备上传",
+                                                 subject: subject, detail: "AI/脚本改完房源后提交",
+                                                 source: "AI 或脚本")
         do {
             let remote = try await push(house)
-            SyncTaskCenter.shared.finish(id: taskID, success: true, note: "已上传 \(remote.roomKey)")
+            SyncTaskCenter.shared.finish(id: taskID, success: true,
+                                         note: "已保存到服务器",
+                                         result: "服务器修订号 \(remote.revision)")
             return remote
         } catch {
             SyncTaskCenter.shared.finish(id: taskID, success: false,
@@ -180,11 +185,16 @@ final class HouseRepository {
         let taskID = SyncTaskCenter.shared.begin(kind: .cloudPull,
                                                  title: "自动同步服务器房源",
                                                  total: 1,
-                                                 note: "检测到服务器变化，准备拉取")
+                                                 note: "检测到服务器变化，准备拉取",
+                                                 detail: "新增 \(preview.newKeys.count) 套、更新 \(preview.updatedKeys.count) 套、删除 \(preview.deletedKeys.count) 套、隐藏 \(preview.hiddenCount) 套",
+                                                 source: "自动对账")
         do {
             let result = try await pull(reportMediaTask: false, deep: false)
             SyncTaskCenter.shared.finish(id: taskID, success: true,
-                                         note: result.changed > 0 ? "已同步 \(result.changed) 套" : "已核对服务器")
+                                         note: result.changed > 0 ? "已同步 \(result.changed) 套" : "已核对服务器",
+                                         result: result.changed > 0
+                                            ? "已拉取 \(result.changed) 套；媒体 \(result.mediaDownloaded)/\(result.mediaTotal)"
+                                            : "服务器无变化")
             return result
         } catch {
             SyncTaskCenter.shared.finish(id: taskID, success: false,
@@ -197,10 +207,13 @@ final class HouseRepository {
     func deleteRemoteTask(_ roomKey: String, title: String = "删云端房源") async throws {
         let taskID = SyncTaskCenter.shared.begin(kind: .cloudDelete, title: title,
                                                  roomKeys: [roomKey], total: 1,
-                                                 note: "准备删除服务器房源")
+                                                 note: "准备删除服务器房源",
+                                                 subject: roomKey, detail: "硬删除服务器房源及其媒体",
+                                                 source: "用户删除")
         do {
             try await HouseRemoteClient.shared.delete(roomKey)
-            SyncTaskCenter.shared.finish(id: taskID, success: true, note: "服务器已删除")
+            SyncTaskCenter.shared.finish(id: taskID, success: true, note: "服务器已删除",
+                                         result: "房源和媒体已从服务器移除")
         } catch {
             SyncTaskCenter.shared.finish(id: taskID, success: false,
                                          failure: "\(roomKey) 没从服务器删掉：\(error.localizedDescription)")
@@ -212,11 +225,14 @@ final class HouseRepository {
     func ledgerTask(roomKey: String) async throws -> [RemoteLedgerEvent] {
         let taskID = SyncTaskCenter.shared.begin(kind: .cloudPull, title: "读取服务器账本",
                                                  roomKeys: [roomKey], total: 1,
-                                                 note: "准备读取账本")
+                                                 note: "准备读取账本",
+                                                 subject: roomKey, detail: "拉取这套房的收租/续租/退租流水",
+                                                 source: "账本详情")
         do {
             let events = try await HouseRemoteClient.shared.ledger(roomKey)
             SyncTaskCenter.shared.finish(id: taskID, success: true,
-                                         note: "已读取 \(events.count) 条账本")
+                                         note: "已读取 \(events.count) 条账本",
+                                         result: "读到 \(events.count) 条流水")
             return events
         } catch {
             SyncTaskCenter.shared.finish(id: taskID, success: false,
@@ -228,9 +244,12 @@ final class HouseRepository {
     /// b42：详情页媒体回补统一挂任务中心；失败留在任务中心可重试。
     func downloadMissingMediaTask(roomKey: String,
                                   records: [(fileName: String, kind: String)]) async -> MediaDownloadResult {
-        let taskID = SyncTaskCenter.shared.begin(kind: .mediaDownload, title: "下载服务器媒体",
+        let taskID = SyncTaskCenter.shared.begin(kind: .mediaDownload, title: "下载服务器房源媒体",
                                                  roomKeys: [roomKey], total: max(1, records.count),
-                                                 note: "准备下载")
+                                                 note: "准备下载",
+                                                 subject: roomKey,
+                                                 detail: "补回 \(records.count) 个服务器媒体文件",
+                                                 source: "房源详情回补")
         let result = await HouseRemoteClient.shared.downloadMissingMedia(
             roomKey: roomKey, records: records,
             onProgress: { done, total, name in
@@ -239,7 +258,9 @@ final class HouseRepository {
             })
         if result.failedFiles.isEmpty {
             SyncTaskCenter.shared.finish(id: taskID, success: true,
-                                         note: result.files.isEmpty ? "本地已齐全" : "已下载 \(result.files.count) 个媒体")
+                                         note: result.files.isEmpty ? "本地已齐全" : "已下载 \(result.files.count) 个媒体",
+                                         result: result.files.isEmpty
+                                            ? "本地媒体已齐全" : "已下载 \(result.files.count)/\(records.count) 个")
         } else {
             SyncTaskCenter.shared.finish(id: taskID, success: false,
                                          failure: "还有 \(result.failedFiles.count) 个媒体没下载，点重试")

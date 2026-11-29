@@ -50,7 +50,7 @@ struct HouseListView: View {
 
     @State private var searchText = ""
     /// v2.18：房源顶栏「操作日志」入口（批量导入旁边），不用再进设置页才能看日志
-    @State private var showLogs = false
+    @State private var showTaskCenter = false
     /// v2.16：订阅卡片进度条——正在上传/同步的那套临时置顶，让高楼层的房源不用下滑才看到进度
     @ObservedObject private var syncProgress = HouseSyncProgress.shared
     // v2.41：快捷指令深链 → 唤起新增房源并自动解析剪贴板
@@ -62,7 +62,6 @@ struct HouseListView: View {
     @State private var layoutFilters: Set<String> = []   // v1.3：户型筛选支持多选，空 = 全部户型
     @State private var showOnlyNoMedia = false   // v2.7（P2⑮）：只看无媒体房源
     @State private var showAdd = false
-    @State private var showBatchImport = false   // v1.58：批量录入（清单/zip/扫描）
     // b106：房源排序（默认=现有逻辑 / 价格低→高 / 更新时间降序）
     @State private var houseSortMode: HouseSortMode = .default
     // b106：向下滚动自动折叠卡片以上区域（统计/搜索/筛选），向上滚动自动展开
@@ -333,18 +332,14 @@ struct HouseListView: View {
                         Button("取消") { exitMultiSelect() }
                     } else {
                         HStack(spacing: 14) {
-                            // v2.18：操作日志入口（批量导入旁边；原来只能进设置页才能看日志）
+                            // b44：右上角统一收成一个任务中心入口；原来的「操作日志」「批量导入」
+                            // 已移进任务中心「工具入口」，不再在房源页各占一个按钮。
                             Button {
-                                showLogs = true
+                                showTaskCenter = true
                             } label: {
-                                Image(systemName: "list.bullet.rectangle")
+                                Image(systemName: "list.bullet.clipboard")
                             }
-                            // v1.58：批量录入入口（清单导入 / 媒体包导入 / 扫描补录）
-                            Button {
-                                showBatchImport = true
-                            } label: {
-                                Image(systemName: "square.and.arrow.down.on.square")
-                            }
+                            .accessibilityLabel("任务中心")
                             // v1.7：+ 按钮样式与其他板块一致（plus.circle.fill + 主题绿）
                             Button {
                                 showAdd = true
@@ -377,12 +372,9 @@ struct HouseListView: View {
                     showAdd = true
                 }
             }
-            .sheet(isPresented: $showBatchImport) {
-                HouseBatchImportView()
-            }
-            // v2.18：顶栏操作日志（本机区 + 云端区，与设置页同一个查看器）
-            .sheet(isPresented: $showLogs) {
-                BackupLogsView()
+            // b44：任务中心统一收口（含操作日志、批量导入两个入口）
+            .sheet(isPresented: $showTaskCenter) {
+                TaskCenterView()
             }
             .sheet(item: $showEditHouse) { house in
                 HouseEditView(house: house)

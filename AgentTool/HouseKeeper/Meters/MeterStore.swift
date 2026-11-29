@@ -812,13 +812,28 @@ final class NotifyHub: ObservableObject {
                 wechatSettings.wxPusher.enabled, wechatSettings.miao.enabled].contains(true)
     }
 
-    /// 与电表云端值守共用同一台服务器（8082 同进程挂载 /api/notify），地址在「设置 → 云端配置」里改
+    /// BARK 专用地址优先；为空时跟随「账号与服务器」的云端地址。
+    /// 默认留空，不再把某一台服务器写死在 BARK 页显示。
     var endpoint: String {
-        var s = MeterStore.shared.settings.cloudEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bark = (MeterStore.shared.settings.barkEndpointRaw ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        var s = bark.isEmpty
+            ? MeterStore.shared.settings.cloudEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+            : bark
         if s.isEmpty { s = MeterCloudConfig.defaultEndpoint }
         if !s.hasPrefix("http://"), !s.hasPrefix("https://") { s = "http://" + s }
         while s.hasSuffix("/") { s.removeLast() }
         return s
+    }
+
+    /// 保存 BARK 专用地址；空字符串表示恢复跟随全局地址。
+    func updateBarkEndpoint(_ raw: String) {
+        let v = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var st = MeterStore.shared.settings
+        st.barkEndpointRaw = v.isEmpty ? nil : v
+        MeterStore.shared.settings = st
+        MeterStore.shared.saveSettings()
+        statusText = nil
     }
 
     func cachedEnrollCode() -> String {
@@ -1075,8 +1090,7 @@ final class NotifyHub: ObservableObject {
             "platform": "ios"
         ]
         _ = try? await request("register", method: "POST", body: body)
-        // b44：冷启动就拉一次公众号配置，只开微信的账号不必先进「远程推送」页，
-        // 待办/经营提醒的远程可用判断（wechatReady）才能立即生效。
+        // 公众号配置只用于「远程推送」页展示/测试；它不参与本地通知与 Bark 的判定。
         await fetchWeChatSettings()
     }
 
@@ -1102,10 +1116,6 @@ final class NotifyHub: ObservableObject {
             let sent = obj.sent ?? 0
             let wechatSent = (obj.wechat?.ok == true) ? (obj.wechat?.sent ?? 0) : 0
             if total == 0 {
-                if wechatSent > 0 {
-                    await refreshMe()
-                    return "已通过微信公众号投递 \(wechatSent) 个渠道；Bark 暂无设备"
-                }
                 switch obj.reason {
                 case "no_device": return "账号下还没有可用设备，请先绑定本机 Bark"
                 case "user_disabled": return "通道总开关已关闭，请先打开开关"
@@ -1243,6 +1253,23 @@ final class NotifyHub: ObservableObject {
             let obj = try await request("devices", method: "POST",
                                         body: ["action": "remove", "deviceId": device.deviceId])
             applyProfile(obj)
+        } catch {
+            statusText = error.localizedDescription
+        }
+    }
+
+    /// 自定义设备显示名（只改服务器档案里的 name，不换 Bark Key）
+    func renameDevice(_ device: NotifyHubDevice, name: String) async {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let obj = try await request("devices", method: "POST",
+                                        body: ["action": "rename", "deviceId": device.deviceId,
+                                               "name": trimmed])
+            applyProfile(obj)
+            statusText = nil
         } catch {
             statusText = error.localizedDescription
         }

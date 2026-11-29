@@ -44,7 +44,8 @@ def _asset_url(store: Any, origin: str, token: str, rel: str, share_id: int) -> 
 
 
 def page_url(origin: str, token: str) -> str:
-    return f"{origin}/api/public/h5?t={urllib.parse.quote(token)}&v={int(time.time())}"
+    # b44 短链；旧 /api/public/h5 链接仍可访问。
+    return f"{origin}/s/{urllib.parse.quote(token)}?v={int(time.time())}"
 
 
 def _display_room_no(tower: int, room_no: str) -> str:
@@ -148,8 +149,8 @@ def _room_view(store: Any, origin: str, token: str, room_key: str, mode: str,
     }
 
 
-def _qr(store: Any, origin: str, token: str) -> str:
-    profile = store.profile_get()
+def _qr(store: Any, origin: str, token: str, owner: str = "") -> str:
+    profile = store.profile_get(owner)
     rel = profile.get("qrPath") or ""
     if rel and store.media.read_rel(rel):
         return media_url(origin, rel, token)
@@ -158,38 +159,44 @@ def _qr(store: Any, origin: str, token: str) -> str:
 
 def render_single(store: Any, handler: Any, token: str, room_key: str,
                   mode: str, wm: dict[str, Any] | None = None,
-                  share_id: int = 0) -> str:
+                  share_id: int = 0, owner: str = "",
+                  display_name: str = "", display_phone: str = "") -> str:
     origin = _origin(handler)
-    profile = store.profile_get()
-    name = profile.get("name") or "梁涛"
-    phone = profile.get("phone") or "13288251132"
+    profile = store.profile_get(owner)
+    name = display_name or profile.get("name") or ""
+    phone = display_phone or profile.get("phone") or ""
     room = _room_view(store, origin, token, room_key, mode, share_id)
     if not room:
         return tpl.simple_error("该房源暂不可见", "房源已出租或已下架，请联系房东获取最新房源。")
     share_url = page_url(origin, token)
     wm_html = _watermark_html(wm)
     track = _track_script(origin, token, room_key, mode)
+    contact = f"{name}-{phone}" if phone else name
     if mode == "full":
-        desc = (f"{room['priceText']} · {room['landlord']}\n{name}-{phone}"
-                if room["landlord"] else f"{room['priceText']}\n{name}-{phone}")
+        desc = (f"{room['priceText']} · {room['landlord']}\n{contact}"
+                if room["landlord"] else f"{room['priceText']}\n{contact}")
         title = f"{room['displayRoomNo']} · {room['title']}"
         return tpl.full_single(title, desc, room, name, phone, room["video_tags"],
-                               room["image_urls"], room["cover_url"], _qr(store, origin, token),
+                               room["image_urls"], room["cover_url"], _qr(store, origin, token, owner),
                                share_url, wm_html, track)
-    desc = f"利保米兰公馆\n{name}-{phone}"
-    return tpl.masked_single(room["title"], desc, name, phone, room["video_tags"],
-                             room["image_urls"], room["cover_url"], _qr(store, origin, token),
+    desc = f"利保米兰公馆\n{contact}"
+    # 微信聊天卡片标题用“小区 · 户型”，不再只显示一个“复式”；
+    # 正文保留姓名电话，旧版个人信息卡片观感由自定义域名 + HTTPS 恢复。
+    title = f"利保米兰公馆 · {room['title']}"
+    return tpl.masked_single(title, desc, name, phone, room["video_tags"],
+                             room["image_urls"], room["cover_url"], _qr(store, origin, token, owner),
                              share_url, wm_html, track)
 
 
 def render_collection(store: Any, handler: Any, token: str,
                       room_keys: list[str], mode: str,
                       wm: dict[str, Any] | None = None,
-                      share_id: int = 0) -> str:
+                      share_id: int = 0, owner: str = "",
+                      display_name: str = "", display_phone: str = "") -> str:
     origin = _origin(handler)
-    profile = store.profile_get()
-    name = profile.get("name") or "梁涛"
-    phone = profile.get("phone") or "13288251132"
+    profile = store.profile_get(owner)
+    name = display_name or profile.get("name") or ""
+    phone = display_phone or profile.get("phone") or ""
     rooms = []
     for rk in room_keys:
         room = _room_view(store, origin, token, rk, mode, share_id)
@@ -200,17 +207,18 @@ def render_collection(store: Any, handler: Any, token: str,
     share_url = page_url(origin, token)
     cover = rooms[0]["cover_url"]
     track = _track_script(origin, token, "collection", mode)
-    return tpl.collection(rooms, mode, name, phone, cover, _qr(store, origin, token),
+    return tpl.collection(rooms, mode, name, phone, cover, _qr(store, origin, token, owner),
                           share_url, _watermark_html(wm), track)
 
 
 def render_list(store: Any, handler: Any, token: str, mode: str = "masked",
                 wm: dict[str, Any] | None = None,
-                share_id: int = 0) -> str:
+                share_id: int = 0, owner: str = "",
+                display_name: str = "", display_phone: str = "") -> str:
     origin = _origin(handler)
-    profile = store.profile_get()
-    name = profile.get("name") or "梁涛"
-    phone = profile.get("phone") or "13288251132"
+    profile = store.profile_get(owner)
+    name = display_name or profile.get("name") or ""
+    phone = display_phone or profile.get("phone") or ""
     rooms = []
     for doc in store.public_rooms(mode="masked"):
         rk = doc["roomKey"]
@@ -228,5 +236,5 @@ def render_list(store: Any, handler: Any, token: str, mode: str = "masked",
         })
     cover = rooms[0]["cover_url"] if rooms else ""
     track = _track_script(origin, token, "rooms", "rooms")
-    return tpl.rooms_list(rooms, name, phone, _qr(store, origin, token),
+    return tpl.rooms_list(rooms, name, phone, _qr(store, origin, token, owner),
                           page_url(origin, token), cover, _watermark_html(wm), track)

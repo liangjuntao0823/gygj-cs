@@ -348,9 +348,13 @@ enum HouseLedgerStore {
         guard !pending.isEmpty else { clearDirty(roomKey); return }
         // b42：账本上行统一挂任务中心；成功/失败都在任务中心可见。
         let taskID = await MainActor.run {
-            SyncTaskCenter.shared.begin(kind: .pushUp, title: "上传账本",
+            SyncTaskCenter.shared.begin(kind: .pushUp, title: "上传收租账本",
                                         roomKeys: [roomKey], total: pending.count,
-                                        note: "准备上传 \(pending.count) 条账本")
+                                        note: "准备上传 \(pending.count) 条账本",
+                                        subject: roomKey,
+                                        detail: pending.prefix(3).map { $0.action }.joined(separator: "、")
+                                            + (pending.count > 3 ? " 等 \(pending.count) 条" : ""),
+                                        source: "本机账本")
         }
         var uploaded: [HouseLedgerEvent] = []
         var failed = false
@@ -380,7 +384,8 @@ enum HouseLedgerStore {
             clearDirty(roomKey)
             await MainActor.run {
                 SyncTaskCenter.shared.finish(id: taskID, success: true,
-                                             note: "已上传 \(uploaded.count) 条账本")
+                                             note: "已上传 \(uploaded.count) 条账本",
+                                             result: "服务器已接收 \(uploaded.count) 条，待上传清零")
             }
         }
     }

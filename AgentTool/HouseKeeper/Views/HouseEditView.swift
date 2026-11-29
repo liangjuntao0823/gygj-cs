@@ -881,7 +881,7 @@ struct HouseEditView: View {
                     Task {
                         let taskID = SyncTaskCenter.shared.begin(
                             id: UUID(),
-                            kind: .mediaDelete, title: "删服务器媒体",
+                            kind: .mediaDelete, title: "删除服务器房源媒体",
                             roomKeys: [rk], total: max(1, removed.count),
                             note: "准备删除", files: removed.map { $0.name })
                         var succeeded: [(name: String, kind: String)] = []
@@ -1128,21 +1128,25 @@ struct HouseEditView: View {
                                   force: Bool = false) {
         let taskID = UUID()
         let logRoomKey = target.mediaRoomKey
+        let taskSubject = "\(logRoomKey) · \(target.layout) · \(target.price)元 · \(target.landlord)"
+        let taskDetail = opDetail.isEmpty ? opAction : opDetail
         if !mediaSnapshots.isEmpty {
             Task { @MainActor in
                 SyncTaskCenter.shared.begin(
-                    id: taskID, kind: .media, title: "上传媒体",
+                    id: taskID, kind: .media, title: "上传房源实拍媒体",
                     roomKeys: [target.mediaRoomKey], total: mediaSnapshots.count,
                     note: "准备上传", files: mediaSnapshots.map { $0.fileName },
-                    isHouseUpload: true, rollback: rollback)
+                    isHouseUpload: true, rollback: rollback,
+                    subject: taskSubject, detail: taskDetail, source: "本机房源编辑 · 媒体")
             }
         }
         if mediaSnapshots.isEmpty, let rollback {
             Task { @MainActor in
                 SyncTaskCenter.shared.begin(
-                    id: taskID, kind: .pushUp, title: "上传房源改动",
+                    id: taskID, kind: .pushUp, title: "保存房源到服务器",
                     roomKeys: [logRoomKey], total: 1,
-                    note: "准备上传", files: [], isHouseUpload: true, rollback: rollback)
+                    note: "准备上传", files: [], isHouseUpload: true, rollback: rollback,
+                    subject: taskSubject, detail: taskDetail, source: "本机房源编辑")
             }
         }
         let work = Task {
@@ -1205,7 +1209,14 @@ struct HouseEditView: View {
                 }
                 if let stashID = rollback?.stashID { MediaStore.clearRollbackStash(stashID) }
                 await MainActor.run {
-                    SyncTaskCenter.shared.discard(id: taskID)
+                    let mediaSummary: String = {
+                        guard let uploadResult, !mediaSnapshots.isEmpty else { return "" }
+                        return "；媒体 \(uploadResult.success)/\(mediaSnapshots.count) 个成功"
+                    }()
+                    SyncTaskCenter.shared.finish(
+                        id: taskID, success: true,
+                        note: "已保存到服务器",
+                        result: "服务器修订号 \(remote.revision)\(mediaSummary)")
                     let roomKey = remote.roomKey
                     switch kind {
                     case .newHouse:
@@ -1236,7 +1247,12 @@ struct HouseEditView: View {
                                    room: logRoomKey, cloud: false)
                 await MainActor.run {
                     // 有 rollback 的任务保留在失败区，允许「撤回本次改动」
-                    if mediaSnapshots.isEmpty, rollback == nil { SyncTaskCenter.shared.discard(id: taskID) }
+                    if mediaSnapshots.isEmpty, rollback == nil {
+                        SyncTaskCenter.shared.finish(
+                            id: taskID, success: false,
+                            failure: failureDetail,
+                            result: "本机已保存；服务器未更新")
+                    }
                     if let api = error as? HouseAPIError, api.fieldConflict {
                         // 同字段冲突：保留本机内容，弹窗让用户选择“仍然覆盖/放弃修改”。
                         let lines = api.fieldConflicts.map { c in

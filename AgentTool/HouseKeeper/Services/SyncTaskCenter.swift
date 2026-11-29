@@ -17,13 +17,13 @@ enum SyncTaskKind: String, Codable, CaseIterable {
 
     var displayName: String {
         switch self {
-        case .cloudPull: return "从云端拉下来"
-        case .pushUp: return "上传房源改动"
-        case .media: return "搬媒体"
-        case .mediaDownload: return "下载服务器媒体"
-        case .cloudDelete: return "删云端"
-        case .retry: return "补漏与失败重试"
-        case .mediaDelete: return "删云端媒体"
+        case .cloudPull: return "从服务器同步房源"
+        case .pushUp: return "保存房源到服务器"
+        case .media: return "上传房源实拍媒体"
+        case .mediaDownload: return "下载服务器房源媒体"
+        case .cloudDelete: return "从服务器删除房源"
+        case .retry: return "重试失败任务"
+        case .mediaDelete: return "清理服务器多余媒体"
         }
     }
 
@@ -82,6 +82,14 @@ struct TaskRecord: Identifiable, Codable, Equatable {
     var state: State = .running
     var createdAt: Date = Date()
     var finishedAt: Date? = nil
+    /// b44：任务对象摘要，例如「1-2334 · 单间 · 1100元」
+    var subject: String? = nil
+    /// b44：具体改了什么/传了什么，例如「租金 1000→900；新增 3 张图片」
+    var detail: String? = nil
+    /// b44：结果摘要，例如「服务器修订号 128；媒体 3/3 成功」
+    var result: String? = nil
+    /// b44：来源，例如「本机编辑」「批量导入」「自动对账」
+    var source: String? = nil
 
     var fraction: Double {
         guard total > 0 else { return 0 }
@@ -187,8 +195,9 @@ final class SyncTaskCenter: ObservableObject {
 
     private let failedKey = "taskCenter.failed.v1"
     private let doneKey = "taskCenter.done.v1"
-    private let maxFailed = 50
-    private let maxDone = 20
+    private let maxFailed = 100
+    // b44：最近完成保留更多条，方便回溯“传了什么、改了什么”；上限仍防无限膨胀。
+    private let maxDone = 100
     private var bootstrapped = false
     private var sinks: [AnyCancellable] = []
 
@@ -203,9 +212,15 @@ final class SyncTaskCenter: ObservableObject {
                title: String,
                roomKeys: [String] = [],
                total: Int = 1,
-               note: String = "") -> UUID {
+               note: String = "",
+               subject: String = "",
+               detail: String = "",
+               source: String = "") -> UUID {
         var item = TaskRecord(kind: kind, title: title, roomKeys: roomKeys,
                               note: note, total: max(1, total), state: .running)
+        item.subject = subject.isEmpty ? nil : subject
+        item.detail = detail.isEmpty ? nil : detail
+        item.source = source.isEmpty ? nil : source
         running.append(item)
         return item.id
     }
@@ -220,11 +235,17 @@ func begin(id: UUID,
                note: String = "",
                files: [String]? = nil,
                isHouseUpload: Bool = false,
-               rollback: HouseUploadRollback? = nil) -> UUID {
+               rollback: HouseUploadRollback? = nil,
+               subject: String = "",
+               detail: String = "",
+               source: String = "") -> UUID {
         var item = TaskRecord(id: id, kind: kind, title: title, roomKeys: roomKeys,
                               note: note, files: files, total: max(1, total), state: .running)
         item.isHouseUpload = isHouseUpload
         item.rollback = rollback
+        item.subject = subject.isEmpty ? nil : subject
+        item.detail = detail.isEmpty ? nil : detail
+        item.source = source.isEmpty ? nil : source
         running.append(item)
         return id
     }
@@ -250,7 +271,8 @@ func begin(id: UUID,
         running[idx].bytesPerSecond = bytesPerSecond
     }
 
-    func finish(id: UUID, success: Bool, failure: String = "", note: String = "") {
+    func finish(id: UUID, success: Bool, failure: String = "", note: String = "",
+                result: String = "") {
         guard let idx = running.firstIndex(where: { $0.id == id }) else {
             // 兜底：进程切换后 running 已被转成 failed，也允许按结果归位
             if let fidx = failed.firstIndex(where: { $0.id == id }) {
@@ -262,6 +284,7 @@ func begin(id: UUID,
                     item.currentFileFraction = nil
                     item.bytesPerSecond = nil
                     if !note.isEmpty { item.note = note }
+                    if !result.isEmpty { item.result = result }
                     pushDone(item)
                 } else {
                     if !failure.isEmpty { failed[fidx].failure = failure }
@@ -281,6 +304,7 @@ func begin(id: UUID,
             item.state = .finished
             item.failure = ""
             if !note.isEmpty { item.note = note }
+            if !result.isEmpty { item.result = result }
             item.done = item.total
             pushDone(item)
         } else {
@@ -313,12 +337,18 @@ func begin(id: UUID,
                        roomKeys: [String] = [],
                        failure: String,
                        note: String = "",
-                       files: [String]? = nil) -> UUID {
+                       files: [String]? = nil,
+                       subject: String = "",
+                       detail: String = "",
+                       source: String = "") -> UUID {
         // 同类型同房号的旧失败先合并，避免同一件事挂一屏
         if let existing = failed.first(where: { $0.kind == kind && $0.roomKeys == roomKeys }) {
             var merged = existing
             merged.failure = failure
             merged.note = note
+            if !subject.isEmpty { merged.subject = subject }
+            if !detail.isEmpty { merged.detail = detail }
+            if !source.isEmpty { merged.source = source }
             if let files { merged.files = Array(Set((existing.files ?? []) + files)) }
             if let i = failed.firstIndex(where: { $0.id == existing.id }) { failed[i] = merged }
             persist()
@@ -328,6 +358,9 @@ func begin(id: UUID,
                               note: note, total: max(1, roomKeys.count), state: .failed)
         item.failure = failure
         item.files = files
+        item.subject = subject.isEmpty ? nil : subject
+        item.detail = detail.isEmpty ? nil : detail
+        item.source = source.isEmpty ? nil : source
         item.finishedAt = Date()
         failed.insert(item, at: 0)
         if failed.count > maxFailed { failed = Array(failed.prefix(maxFailed)) }
@@ -1135,12 +1168,43 @@ struct TaskCenterView: View {
     @State private var candidateLoading = false
     @State private var candidateError: String?
     @State private var syncingCandidateKeys = Set<String>()
+    // b44：操作日志、批量导入从房源页右上角收进任务中心，任务中心成为统一入口。
+    @State private var showLogs = false
+    @State private var showBatchImport = false
 
     var body: some View {
         NavigationStack {
             List {
+                Section {
+                    Button {
+                        showLogs = true
+                    } label: {
+                        Label("操作日志", systemImage: "list.bullet.rectangle")
+                    }
+                    Button {
+                        showBatchImport = true
+                    } label: {
+                        Label("批量导入房源", systemImage: "square.and.arrow.down.on.square")
+                    }
+                } header: {
+                    Text("工具入口")
+                } footer: {
+                    Text("操作日志看本机与服务器的每一步改动；批量导入支持清单、媒体包和扫描补录。")
+                }
+
+                Section {
+                    HStack(spacing: 10) {
+                        taskStat("进行中", center.running.count, .themeAccent)
+                        taskStat("待处理", center.failed.count, .orange)
+                        taskStat("最近完成", center.done.count, .green)
+                    }
+                    .padding(.vertical, 3)
+                } footer: {
+                    Text("每条任务都记录：任务类型、对象、具体内容、结果和来源。完成记录保留最近 100 条，方便回溯同步了什么、上传了什么。")
+                }
+
                 if !center.running.isEmpty {
-                    Section("进行中") {
+                    Section("进行中（正在执行）") {
                         ForEach(center.running) { record in
                             VStack(alignment: .leading, spacing: 6) {
                                 TaskRowView(record: record)
@@ -1287,7 +1351,7 @@ struct TaskCenterView: View {
                             }
                         }
                     } header: {
-                        Text("待处理（只能手动重试，不会自动跑）")
+                        Text("待处理（不会自动重试，点重试才继续）")
                     }
                 }
                 if !center.done.isEmpty {
@@ -1295,7 +1359,7 @@ struct TaskCenterView: View {
                         ForEach(center.done) { TaskRowView(record: $0) }
                     } header: {
                         HStack {
-                            Text("最近完成")
+                            Text("最近完成（最近 100 条）")
                             Spacer()
                             Button("清空") { center.clearDone() }
                                 .font(.caption)
@@ -1308,7 +1372,7 @@ struct TaskCenterView: View {
                             Image(systemName: "checkmark.circle.fill")
                                 .font(.system(size: 38)).foregroundColor(.green)
                             Text("没有任务").font(.headline)
-                            Text("同步失败或中断的任务会留在这里，不会悄悄丢掉")
+                            Text("这里会记录同步、上传、下载、删除和重试任务；失败或中断的任务会留在「待处理」，不会悄悄丢掉。")
                                 .font(.footnote).foregroundColor(.secondary)
                         }
                         .frame(maxWidth: .infinity)
@@ -1320,10 +1384,12 @@ struct TaskCenterView: View {
                 serverMissingKeys = HouseServerMissingStore.keys()
                 Task { await loadLocalCandidates() }
             }
+            .sheet(isPresented: $showLogs) { BackupLogsView() }
+            .sheet(isPresented: $showBatchImport) { HouseBatchImportView() }
             .onReceive(NotificationCenter.default.publisher(for: HouseServerMissingStore.didChange)) { _ in
                 serverMissingKeys = HouseServerMissingStore.keys()
             }
-            .navigationTitle("同步任务中心")
+            .navigationTitle("任务中心")
             .navigationBarTitleDisplayMode(.inline)
             .confirmationDialog("删除这条任务？",
                                 isPresented: Binding(
@@ -1363,6 +1429,17 @@ struct TaskCenterView: View {
                 Text("服务器已删除 \(target.roomKeys.first ?? "这套房源")，服务器模式下以服务器为准。本机改动、图片视频和待补传记录将一并清除，不再尝试同步。")
             }
         }
+    }
+
+    private func taskStat(_ title: String, _ count: Int, _ color: Color) -> some View {
+        VStack(spacing: 2) {
+            Text("\(count)").font(.system(size: 18, weight: .bold)).foregroundColor(color)
+            Text(title).font(.caption2).foregroundColor(.secondary)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 6)
+        .background(color.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 9))
     }
 
     // MARK: - b31 本地房源 / 补媒体
@@ -1500,22 +1577,48 @@ struct TaskRowView: View {
                 case .cancelled: Text("已取消").font(.caption2).foregroundColor(.secondary)
                 }
             }
+            if let subject = record.subject, !subject.isEmpty {
+                Text("对象：\(subject)")
+                    .font(.caption2).foregroundColor(.secondary)
+            }
             if record.state == .running {
                 ProgressView(value: record.fraction)
                 if !record.note.isEmpty {
                     Text(record.note).font(.caption2).foregroundColor(.secondary)
                 }
+                if let detail = record.detail, !detail.isEmpty {
+                    Text("进度：\(detail)").font(.caption2).foregroundColor(.secondary)
+                }
             } else if record.state == .failed {
                 Text(failureText).font(.caption2).foregroundColor(.secondary)
             } else if record.state == .cancelled {
                 Text(failureText).font(.caption2).foregroundColor(.secondary)
-            } else if !record.note.isEmpty {
-                Text(record.note).font(.caption2).foregroundColor(.secondary)
+            } else {
+                if let detail = record.detail, !detail.isEmpty {
+                    Text("内容：\(detail)").font(.caption2).foregroundColor(.secondary)
+                }
+                if let result = record.result, !result.isEmpty {
+                    Text("结果：\(result)").font(.caption2).foregroundColor(.themeAccentDark)
+                } else if !record.note.isEmpty {
+                    Text("结果：\(record.note)").font(.caption2).foregroundColor(.secondary)
+                }
             }
             if !record.roomKeys.isEmpty {
-                Text(record.roomKeys.prefix(8).joined(separator: "、"))
+                Text("房源：\(record.roomKeys.prefix(8).joined(separator: "、"))")
                     .font(.caption2).foregroundColor(.secondary)
             }
+            HStack(spacing: 6) {
+                if let source = record.source, !source.isEmpty {
+                    Text(source)
+                }
+                Text(record.kind.displayName)
+                Text(record.createdAt.formatted(date: .abbreviated, time: .shortened))
+                if let finished = record.finishedAt {
+                    Text("完成 " + finished.formatted(date: .omitted, time: .shortened))
+                }
+            }
+            .font(.system(size: 9))
+            .foregroundColor(.themeText3)
         }
         .padding(.vertical, 2)
     }

@@ -706,9 +706,6 @@ struct SettingsView: View {
             )) {
                 Label("启动时自动检查更新", systemImage: "arrow.triangle.2.circlepath")
             }
-            Text("关闭后只是不在启动时自动查版本；上面的「检查更新」仍可手动使用。")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
             HStack {
                 Label("开发者", systemImage: "person")
                 Spacer()
@@ -869,7 +866,7 @@ struct SettingsView: View {
                     settingsRow("账单与默认值", icon: "yensign.circle",
                                 subtitle: "电费 / 水费单价 · 默认预存 · 账单模板") { DefaultsSettingsPage() }
                     settingsRow("外部服务", icon: "antenna.radiowaves.left.and.right",
-                                subtitle: "电表监控 · 安居客后台 · AI 助手") { ServicesSettingsPage() }
+                                subtitle: "电表监控 · 安居客后台 · AI 助手 · 电梯码") { ServicesSettingsPage() }
                     settingsRow("远程推送", icon: "bell.badge.fill",
                                 subtitle: notifyHub.isBound
                                     ? "\(notifyHub.username.isEmpty ? "已绑定" : notifyHub.username) · \(notifyHub.devices.count) 台设备 · 业务通知\(notifyHub.channelEnabled ? "开" : "关")"
@@ -878,9 +875,6 @@ struct SettingsView: View {
                                 subtitle: "远程配置 · 获客分析 · 分享记录 · 后台密码") { AdminOpsSettingsPage() }
                     settingsRow("存储与清理", icon: "internaldrive",
                                 subtitle: "数据文件夹 · AI 产物 · 下载的安装包 · 服务器孤儿媒体") { StorageSettingsPage() }
-                    // v2.51：电梯码（全屏展示 + 更换 + 一键打开方式）
-                    settingsRow("电梯码", icon: "qrcode",
-                                subtitle: "全屏展示 · 更换二维码 · 一键打开方式") { ElevatorCodeSettingsPage() }
                 } header: {
                     Text("设置")
                 } footer: {
@@ -1261,6 +1255,19 @@ struct VersionHistoryView: View {
     @State private var cloudFailed = false
     @State private var didLoadCloud = false
     let versions: [(version: String, date: String, changes: [String])] = [
+        ("v1.0-b44", "2026-11-29", [
+            "修复：【远程推送双开关重叠】——BARK/微信两个开关加大间距和触控宽度，不再挤在一起；微信明确标注为「微信副本」",
+            "修复：【BARK 测试通知成功却弹 HTTP 501】——服务端先消费测试请求的请求体，避免同一连接的下一个 GET 被残留 JSON 污染；测试通知现在只提示成功或真实失败",
+            "修复：【最近投递一直显示发送中】——广播任务写回正确的状态对象；超过 10 分钟仍 pending 的历史事件显示为「旧记录」，部分成功显示「部分成功」，不再永远转圈",
+            "调整：【BARK 服务器地址可自己填】——顶部地址默认留空，留空跟随「账号与服务器」；填写后只影响 BARK 推送，不影响房源 API",
+            "新增：【我的设备可改名】——BARK 页设备名旁加铅笔按钮，改名只改服务器上的显示名，不影响 key 和绑定",
+            "说明：【退出本机登录】只清本机令牌和缓存，不注销服务器账号、不解除其他手机绑定；换账号或借人登录前使用",
+            "调整：【微信只作补充副本】——本地通知与 BARK 的原有判定、去重机制完全不变；微信公众号不参与任何判定，只在 BARK 成立时额外发一份，可有可无",
+            "调整：【电梯码移入外部服务】——设置一级页不再单独占一行；操作日志和批量导入收进任务中心，房源页右上角只留任务中心入口",
+            "修复：【任务中心记录太笼统】——最近完成保留 100 条，每条显示任务类型、对象、具体改动/上传内容、结果（含服务器修订号和媒体成功数）和来源",
+            "修复：【H5 分享数据串号】——名片、二维码、分享记录、访问统计、分享缓存全部按登录账号隔离；短链改为 /s/<token>，微信里不再显示一长串 /api/public/h5?t=...",
+            "说明：自定义域名只出方案，本版不绑定；裸 IP 仍是微信卡片不显示个人信息的根因，待确认域名与备案后再切",
+        ]),
         ("v1.0-b29", "2026-11-28", [
             "修复：名片保存后返回再进被清空——保存后回读钥匙串校验，进页面同时刷新姓名/电话，不再只刷新二维码",
             "修复：隐藏版 H5 分享跳微信无内容——分享面板改为从最顶层控制器直呈，不再套在 SwiftUI sheet 内",
@@ -2360,10 +2367,24 @@ struct ServicesSettingsPage: View {
                         Image(systemName: "sparkles")
                     }
                 }
+                NavigationLink {
+                    ElevatorCodeSettingsPage()
+                } label: {
+                    Label {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("电梯码")
+                            Text("全屏展示 · 更换二维码 · 一键打开方式")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    } icon: {
+                        Image(systemName: "qrcode")
+                    }
+                }
             } header: {
                 Text("外部服务")
             } footer: {
-                Text("电表监控只读取展示电量（充值仍走官方页面）；安居客后台只读抓取推广房源、不做发布；AI 助手走你自己的火山方舟 Key——Key 只存本机钥匙串，不上传、不随备份上传。微信公众号推送已移到「设置 → 远程推送」。")
+                Text("电表监控只读取展示电量（充值仍走官方页面）；安居客后台只读抓取推广房源、不做发布；AI 助手走你自己的火山方舟 Key——Key 只存本机钥匙串，不上传、不随备份上传；电梯码用于现场开门展示。微信公众号推送已移到「设置 → 远程推送」。")
             }
         }
         .navigationTitle("外部服务")

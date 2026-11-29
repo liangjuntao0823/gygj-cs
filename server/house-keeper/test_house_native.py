@@ -58,10 +58,35 @@ class NativeStoreTests(unittest.TestCase):
         self.assertEqual(cfg["version"], "1.0")
 
     def test_share_records(self):
-        self.store.share_records_add("1-2059", "wechat", "脱敏卡片", "涛")
-        recs = self.store.share_records_list()
+        self.store.share_records_add("1-2059", "wechat", "脱敏卡片", "涛", owner="acctA")
+        recs = self.store.share_records_list(owner="acctA")
         self.assertEqual(len(recs), 1)
         self.assertEqual(recs[0]["roomKey"], "1-2059")
+        self.assertEqual(recs[0]["owner"], "acctA")
+
+    def test_profile_and_share_stats_isolated_by_owner(self):
+        self.store.profile_set(name="A", phone="111", owner="acctA")
+        self.store.profile_set(name="B", phone="222", owner="acctB")
+        self.assertEqual(self.store.profile_get("acctA")["name"], "A")
+        self.assertEqual(self.store.profile_get("acctB")["name"], "B")
+        # 第二个账号看不到第一个账号的名片
+        self.assertEqual(self.store.profile_get("acctC")["name"], "")
+
+        a = self.store.share_records_add("1-101", "wechat", "A分享", "A", owner="acctA")
+        b = self.store.share_records_add("1-201", "wechat", "B分享", "B", owner="acctB")
+        self.store.share_visit_add(int(a["id"]), "1-101", "masked", "wechat", "v1", "h", "ua")
+        self.store.share_visit_add(int(a["id"]), "1-101", "masked", "wechat", "v1", "h", "ua")
+        self.store.share_visit_add(int(b["id"]), "1-201", "masked", "wechat", "v2", "h", "ua")
+        self.assertEqual(len(self.store.share_records_list(owner="acctA")), 1)
+        self.assertEqual(len(self.store.share_records_list(owner="acctB")), 1)
+        self.assertEqual(self.store.share_stats(7, "acctA")["visits"], 2)
+        self.assertEqual(self.store.share_stats(7, "acctA")["shares"], 1)
+        self.assertEqual(self.store.share_stats(7, "acctB")["visits"], 1)
+        self.assertEqual(self.store.share_stats(7, "acctB")["shares"], 1)
+        # 旧的无归属记录只被首个登录账号认领一次，不能继续被别的账号读到
+        legacy = self.store.share_records_add("1-301", "wechat", "老记录", "老")
+        self.assertEqual(len(self.store.share_records_list(owner="acctD")), 1)
+        self.assertEqual(len(self.store.share_records_list(owner="acctE")), 0)
 
     def test_public_rooms_only_available(self):
         self.store.upsert_house(make_house("1-101", status="available"), operator="t")

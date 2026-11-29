@@ -43,6 +43,8 @@ log = logging.getLogger("notify-hub")
 MAX_DEVICES_PER_USER = 10
 MAX_EVENTS_PER_USER = 50       # 磁盘每用户最多保留事件
 EVENTS_RETURN = 20             # API 最近事件返回条数
+# 超过这个时间仍是 pending 的历史事件视为“旧记录未回写”，界面不再显示“发送中”。
+STALE_PENDING_SECONDS = 600
 MAX_REMINDERS_PER_SOURCE = 5000 # 每台设备最多上报的未来提醒（经营提醒按房量放大）
 REMINDER_EXPIRE_SEC = 6 * 3600 # 到点超过 6 小时未投递则视为过期，避免离线补推轰炸
 REMINDER_INFLIGHT_SEC = 180    # 投递中的租约，进程异常后 3 分钟可重试
@@ -320,8 +322,25 @@ class HubRuntime:
             "devicesCount": len(devices),
         }
         if include_events:
-            events = list(user.get("events", []) or [])[-EVENTS_RETURN:][::-1]
-            view["events"] = events
+            # b44：历史事件可能因旧版写回 bug停在 pending，界面会永远显示“发送中”。
+            # 这里按投递结果和事件年龄做一次只读归一化：新事件照实显示，超时的旧 pending 标成 stale。
+            events = []
+            now = now_ts()
+            for raw_ev in (user.get("events", []) or [])[-EVENTS_RETURN:]:
+                if not isinstance(raw_ev, dict):
+                    continue
+                ev = dict(raw_ev)
+                if str(ev.get("status") or "") == "pending":
+                    sent_n = int(ev.get("sent") or 0)
+                    total_n = int(ev.get("total") or 0)
+                    if total_n > 0 and sent_n >= total_n:
+                        ev["status"] = "sent"
+                    elif total_n > 0 and sent_n > 0:
+                        ev["status"] = "partial"
+                    elif now - float(ev.get("ts") or 0) > STALE_PENDING_SECONDS:
+                        ev["status"] = "stale"
+                events.append(ev)
+            view["events"] = events[::-1]
         return view
 
     # ---- 注册 / 更新 ----
@@ -1108,18 +1127,19 @@ class HubRuntime:
                 if prefs.get("enabled") is False:
                     continue
                 bark_on, wechat_on = self._module_channels(user, module)
-                wechat_ready = wechat_on and self._wechat_ready(user)
-                if not bark_on and not wechat_ready:
+                # b44：微信公众号只是 Bark 的补充副本，不参与“要不要发”的判定。
+                # 原逻辑完全保留：Bark 板块关掉或没有可用设备就不建事件；
+                # 只有 Bark 正常成立时，微信才作为额外副本一并尝试。
+                if not bark_on:
                     continue
+                wechat_ready = wechat_on and self._wechat_ready(user)
                 ex_dev = str(exclude_device_id or "").strip()
                 ex_src = str(exclude_source_device_id or "").strip()
-                devices = []
-                if bark_on:
-                    devices = [d for d in user.get("devices", [])
-                               if self.device_allows(d, module)
-                               and (not ex_dev or str(d.get("device_id") or "") != ex_dev)
-                               and (not ex_src or str(d.get("source_device_id") or "") != ex_src)]
-                if not devices and not wechat_ready:
+                devices = [d for d in user.get("devices", [])
+                           if self.device_allows(d, module)
+                           and (not ex_dev or str(d.get("device_id") or "") != ex_dev)
+                           and (not ex_src or str(d.get("source_device_id") or "") != ex_src)]
+                if not devices:
                     continue
                 event = {
                     "id": "ev_" + secrets.token_hex(8), "ts": now_ts(), "at": iso_now(),
@@ -1192,7 +1212,9 @@ class HubRuntime:
                                 ev["status"] = "sent" if sent == len(snap) else (
                                     "partial" if sent > 0 else "failed")
                             break
-                    self.store.save(doc)
+                    # b44 根因修复：这里重读过结果 doc（变量 d），旧代码却保存了阶段 A 的
+                    # 旧 doc，导致事件 status/sent/results 和设备 last_ok_at 全被覆盖回 pending。
+                    self.store.save(d)
             total_sent += sent
             total_dev += len(snap)
             if sent > 0 or wx.get("ok"):
@@ -1238,22 +1260,21 @@ class HubRuntime:
                 return self._suppressed_locked(doc, user, module, event_type, title, body, data,
                                                "user_disabled")
             bark_on, wechat_on = self._module_channels(user, module)
-            wechat_ready = wechat_on and self._wechat_ready(user)
-            if not bark_on and not wechat_ready:
+            # b44：微信只作补充副本，不改变原 Bark 判定；Bark 关或无设备时直接按原逻辑抑制。
+            if not bark_on:
                 return self._suppressed_locked(doc, user, module, event_type, title, body, data,
                                                "module_disabled")
+            wechat_ready = wechat_on and self._wechat_ready(user)
 
             ex_dev = str(exclude_device_id or "").strip()
             ex_src = str(exclude_source_device_id or "").strip()
             wanted = {str(x) for x in (device_ids or [])}
-            devices = []
-            if bark_on:
-                devices = [d for d in user.get("devices", [])
-                           if self.device_allows(d, module)
-                           and (not ex_dev or str(d.get("device_id") or "") != ex_dev)
-                           and (not ex_src or str(d.get("source_device_id") or "") != ex_src)
-                           and (not wanted or str(d.get("device_id") or "") in wanted)]
-            if not devices and not wechat_ready:
+            devices = [d for d in user.get("devices", [])
+                       if self.device_allows(d, module)
+                       and (not ex_dev or str(d.get("device_id") or "") != ex_dev)
+                       and (not ex_src or str(d.get("source_device_id") or "") != ex_src)
+                       and (not wanted or str(d.get("device_id") or "") in wanted)]
+            if not devices:
                 return self._suppressed_locked(doc, user, module, event_type, title, body, data, "no_device")
 
             fp = self._fingerprint(user_token, module, event_type, title, body)
@@ -1312,7 +1333,8 @@ class HubRuntime:
                 time.sleep(interval)
         total = len(snapshot)
 
-        # 微信公众号与 Bark 独立：Bark 板块关掉但微信板块开着时，仍单独投微信。
+        # b44：微信仅作为 Bark 的补充副本。Bark 已成立（有设备）时才顺带发微信，
+        # 微信成功/失败不再反向改变事件状态，也不弥补 Bark 0 台的结果。
         wx: dict[str, Any] = {}
         if wechat_ready:
             try:
@@ -1336,10 +1358,8 @@ class HubRuntime:
                         ev["sent"] = sent
                         ev["total"] = total
                         ev["wechat"] = wx
-                        if total == 0:
-                            ev["status"] = "wechat" if wx.get("ok") else "failed"
-                        else:
-                            ev["status"] = "sent" if sent == total else ("partial" if sent > 0 else "failed")
+                        # 事件状态只认 Bark：微信是补充副本，不让微信把 0 台设备“救活”。
+                        ev["status"] = "sent" if sent == total else ("partial" if sent > 0 else "failed")
                         break
                 self._trim_events(u)
                 self.store.save(doc)
@@ -1652,6 +1672,12 @@ def route_request(handler: Any, method: str, path: str, hub: HubRuntime) -> bool
             return send(200, {"ok": True, "events": view.get("events", [])})
 
         if sub == "test" and method == "POST":
+            # b44：这个 POST 请求带 {} 请求体；旧路由没读 body，长连接下残留的 "{}"
+            # 会拼到下一条请求行开头，服务器把它当成 "{}GET" 方法直接回 501。
+            # 先消费请求体，再执行测试，彻底消除“通知收到但弹 HTTP 501”。
+            body = handler._read_json()
+            if body is None:
+                return send(400, {"ok": False, "error": "bad_json"})
             return send(200, hub.send_test(token))
 
         if sub == "wechat" and method == "GET":
@@ -1662,6 +1688,9 @@ def route_request(handler: Any, method: str, path: str, hub: HubRuntime) -> bool
                 return send(400, {"ok": False, "error": "bad_json"})
             return send(200, hub.set_wechat(token, body))
         if sub == "wechat/test" and method == "POST":
+            body = handler._read_json()
+            if body is None:
+                return send(400, {"ok": False, "error": "bad_json"})
             return send(200, hub.test_wechat(token))
 
         if sub == "prefs" and method == "POST":
@@ -1692,6 +1721,16 @@ def route_request(handler: Any, method: str, path: str, hub: HubRuntime) -> bool
                 if view is None:
                     return send(401, {"ok": False, "error": "unauthorized"})
                 return send(200, view)
+            if action == "rename":
+                # b44：设备自定义名称。set_device_prefs 已支持 name，但旧路由只开放 remove。
+                view, err = hub.set_device_prefs(
+                    token,
+                    str(body.get("deviceId") or body.get("device_id") or ""),
+                    name=str(body.get("name") or "")[:60])
+                if err:
+                    code = 401 if err == "unauthorized" else (404 if err == "device_not_found" else 400)
+                    return send(code, {"ok": False, "error": err})
+                return send(200, view or {"ok": True})
             return send(400, {"ok": False, "error": "unsupported_action"})
 
         if sub == "reminders" and method == "POST":

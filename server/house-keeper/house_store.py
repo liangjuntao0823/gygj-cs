@@ -145,6 +145,13 @@ CREATE TABLE IF NOT EXISTS profile (
   qr_path TEXT NOT NULL DEFAULT '',
   updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS profiles (
+  owner TEXT PRIMARY KEY,
+  name TEXT NOT NULL DEFAULT '',
+  phone TEXT NOT NULL DEFAULT '',
+  qr_path TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS share_records (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   room_key TEXT NOT NULL DEFAULT '',
@@ -154,6 +161,7 @@ CREATE TABLE IF NOT EXISTS share_records (
   operator TEXT NOT NULL DEFAULT '',
   kind TEXT NOT NULL DEFAULT 'single',
   mode TEXT NOT NULL DEFAULT 'masked',
+  owner TEXT NOT NULL DEFAULT '',
   room_keys TEXT NOT NULL DEFAULT '[]',
   token TEXT NOT NULL DEFAULT '',
   url TEXT NOT NULL DEFAULT '',
@@ -287,6 +295,7 @@ class HouseStore:
         columns = {
             "kind": "TEXT NOT NULL DEFAULT 'single'",
             "mode": "TEXT NOT NULL DEFAULT 'masked'",
+            "owner": "TEXT NOT NULL DEFAULT ''",
             "room_keys": "TEXT NOT NULL DEFAULT '[]'",
             "token": "TEXT NOT NULL DEFAULT ''",
             "url": "TEXT NOT NULL DEFAULT ''",
@@ -302,6 +311,22 @@ class HouseStore:
                 self._conn.execute(f"ALTER TABLE share_records ADD COLUMN {name} {ddl}")
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_share_token ON share_records(token)")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_share_owner ON share_records(owner)")
+        # b44：名片从全局单例改为按服务器账号（owner）隔离。
+        # 老库把原来 id=1 的一条迁到 owner=''，第一次带 owner 访问时再认领给当前账号。
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS profiles ("
+            "owner TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '',"
+            "phone TEXT NOT NULL DEFAULT '', qr_path TEXT NOT NULL DEFAULT '',"
+            "updated_at TEXT NOT NULL)")
+        old = self._conn.execute(
+            "SELECT name,phone,qr_path,updated_at FROM profile WHERE id=1").fetchone()
+        if old is not None:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO profiles(owner,name,phone,qr_path,updated_at) "
+                "VALUES ('',?,?,?,?)",
+                (old["name"], old["phone"], old["qr_path"], old["updated_at"]))
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_share_visit_ts ON share_visits(ts)")
         # b30：脱敏分享的媒体资产别名表；老库启动时补建，不改历史记录。
@@ -1532,26 +1557,44 @@ class HouseStore:
     # ------------------------------------------------------------------
     # 名片（姓名 / 电话 / 二维码引用；二维码图片实体在 media.profile）
     # ------------------------------------------------------------------
-    def profile_get(self) -> dict[str, Any]:
+    def _claim_legacy_profile(self, owner: str) -> None:
+        """老库迁移：把唯一一条 owner='' 的名片认领给首个登录账号。调用方持锁。"""
+        if not owner:
+            return
+        if self._conn.execute("SELECT 1 FROM profiles WHERE owner=?", (owner,)).fetchone():
+            return
+        old = self._conn.execute(
+            "SELECT 1 FROM profiles WHERE owner=''").fetchone()
+        if old:
+            self._conn.execute(
+                "UPDATE profiles SET owner=? WHERE owner=''", (owner,))
+            self._conn.commit()
+
+    def profile_get(self, owner: str = "") -> dict[str, Any]:
+        owner = str(owner or "").strip()
         with self._lock:
+            if owner:
+                self._claim_legacy_profile(owner)
             row = self._conn.execute(
-                "SELECT name,phone,qr_path,updated_at FROM profile WHERE id=1"
-            ).fetchone()
+                "SELECT name,phone,qr_path,updated_at FROM profiles WHERE owner=?",
+                (owner,)).fetchone()
         if row is None:
             return {"name": "", "phone": "", "qrPath": "", "updatedAt": ""}
         return {"name": row["name"], "phone": row["phone"],
                 "qrPath": row["qr_path"], "updatedAt": row["updated_at"]}
 
-    def profile_set(self, name: str, phone: str, qr_path: str = "") -> dict[str, Any]:
+    def profile_set(self, name: str, phone: str, qr_path: str = "",
+                    owner: str = "") -> dict[str, Any]:
+        owner = str(owner or "").strip()
         with self._lock:
             self._conn.execute(
-                "INSERT INTO profile (id,name,phone,qr_path,updated_at) "
-                "VALUES (1,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+                "INSERT INTO profiles (owner,name,phone,qr_path,updated_at) "
+                "VALUES (?,?,?,?,?) ON CONFLICT(owner) DO UPDATE SET "
                 "name=excluded.name, phone=excluded.phone, qr_path=excluded.qr_path, "
                 "updated_at=excluded.updated_at",
-                (name, phone, qr_path, iso(now_local())))
+                (owner, name, phone, qr_path, iso(now_local())))
             self._conn.commit()
-        return self.profile_get()
+        return self.profile_get(owner)
 
     # ------------------------------------------------------------------
     # 分享记录（取代旧桶 users/<u>/share_records.json）
@@ -1608,24 +1651,29 @@ class HouseStore:
                           mode: str = "masked", room_keys: list[str] | None = None,
                           token: str = "", url: str = "", name: str = "",
                           phone: str = "", expires_at: int = 0,
-                          revoke_list: bool = False) -> dict[str, Any]:
+                          revoke_list: bool = False, owner: str = "") -> dict[str, Any]:
+        owner = str(owner or "").strip()
         if revoke_list and kind == "list":
             with self._lock:
+                if owner:
+                    self._claim_legacy_shares(owner)
                 self._conn.execute(
-                    "UPDATE share_records SET revoked=1 WHERE kind='list' AND revoked=0")
+                    "UPDATE share_records SET revoked=1 WHERE kind='list' AND revoked=0"
+                    + (" AND owner=?" if owner else ""),
+                    ((owner,) if owner else ()))
                 self._conn.commit()
         rk_json = json.dumps(room_keys or [], ensure_ascii=False)
         with self._lock:
             cur = self._conn.execute(
                 "INSERT INTO share_records "
-                "(room_key,ts,channel,summary,operator,kind,mode,room_keys,token,url,name,phone,expires_at,revoked) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0)",
+                "(room_key,ts,channel,summary,operator,kind,mode,owner,room_keys,token,url,name,phone,expires_at,revoked) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)",
                 (room_key, iso(now_local()), channel, summary, operator,
-                 kind, mode, rk_json, token, url, name, phone, int(expires_at)))
+                 kind, mode, owner, rk_json, token, url, name, phone, int(expires_at)))
             self._conn.commit()
             rec = {"id": cur.lastrowid, "roomKey": room_key,
                    "ts": iso(now_local()), "channel": channel,
-                   "summary": summary, "operator": operator,
+                   "summary": summary, "operator": operator, "owner": owner,
                    "kind": kind, "mode": mode, "roomKeys": room_keys or [],
                    "token": token, "url": url, "name": name, "phone": phone,
                    "expiresAt": int(expires_at), "revoked": False}
@@ -1646,6 +1694,13 @@ class HouseStore:
                 "SELECT * FROM share_records WHERE id=?", (int(share_id),)).fetchone()
         return self._share_row(row) if row else None
 
+    def _claim_legacy_shares(self, owner: str) -> None:
+        """老库迁移：把没有归属的旧分享记录认领给首个登录账号。调用方持锁。"""
+        if owner:
+            self._conn.execute(
+                "UPDATE share_records SET owner=? WHERE owner=''", (owner,))
+            self._conn.commit()
+
     def share_record_by_token(self, token: str) -> dict[str, Any] | None:
         if not token:
             return None
@@ -1654,17 +1709,30 @@ class HouseStore:
                 "SELECT * FROM share_records WHERE token=?", (token,)).fetchone()
         return self._share_row(row) if row else None
 
-    def share_records_list(self, limit: int = 200) -> list[dict[str, Any]]:
+    def share_records_list(self, limit: int = 200, owner: str = "") -> list[dict[str, Any]]:
         limit = max(1, min(int(limit or 200), 500))
+        owner = str(owner or "").strip()
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM share_records ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+            if owner:
+                self._claim_legacy_shares(owner)
+                rows = self._conn.execute(
+                    "SELECT * FROM share_records WHERE owner=? ORDER BY id DESC LIMIT ?",
+                    (owner, limit)).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM share_records WHERE owner='' ORDER BY id DESC LIMIT ?",
+                    (limit,)).fetchall()
         return [self._share_row(r) for r in rows]
 
-    def share_records_revoke_all(self, kind: str = "list") -> int:
+    def share_records_revoke_all(self, kind: str = "list", owner: str = "") -> int:
+        owner = str(owner or "").strip()
         with self._lock:
+            if owner:
+                self._claim_legacy_shares(owner)
             cur = self._conn.execute(
-                "UPDATE share_records SET revoked=1 WHERE kind=? AND revoked=0", (kind,))
+                "UPDATE share_records SET revoked=1 WHERE kind=? AND revoked=0"
+                + (" AND owner=?" if owner else " AND owner=''"),
+                ((kind, owner) if owner else (kind,)))
             self._conn.commit()
             return int(cur.rowcount or 0)
 
@@ -1703,16 +1771,31 @@ class HouseStore:
                  ref[:160], visitor[:60], ip_hash[:64], ua[:160]))
             self._conn.commit()
 
-    def share_stats(self, days: int = 30) -> dict[str, Any]:
-        """获客分析：按天、分享方式、来源、房源汇总；不含原始 IP。"""
+    def share_stats(self, days: int = 30, owner: str = "") -> dict[str, Any]:
+        """获客分析：按天、分享方式、来源、房源汇总；不含原始 IP。b44 按 owner 隔离。"""
         days = max(1, min(int(days or 30), 365))
+        owner = str(owner or "").strip()
         since = (now_local() - timedelta(days=days)).strftime("%Y-%m-%dT00:00:00+08:00")
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT ts,share_id,room_key,mode,ref,visitor FROM share_visits "
-                "WHERE ts>=? ORDER BY id DESC", (since,)).fetchall()
-            share_count = self._conn.execute(
-                "SELECT COUNT(*) c FROM share_records WHERE ts>=?", (since,)).fetchone()["c"]
+            if owner:
+                self._claim_legacy_shares(owner)
+                rows = self._conn.execute(
+                    "SELECT v.ts,v.share_id,v.room_key,v.mode,v.ref,v.visitor "
+                    "FROM share_visits v JOIN share_records s ON s.id=v.share_id "
+                    "WHERE v.ts>=? AND s.owner=? ORDER BY v.id DESC",
+                    (since, owner)).fetchall()
+                share_count = self._conn.execute(
+                    "SELECT COUNT(*) c FROM share_records WHERE ts>=? AND owner=?",
+                    (since, owner)).fetchone()["c"]
+            else:
+                rows = self._conn.execute(
+                    "SELECT ts,share_id,room_key,mode,ref,visitor FROM share_visits "
+                    "WHERE ts>=? AND share_id IN "
+                    "(SELECT id FROM share_records WHERE owner='') ORDER BY id DESC",
+                    (since,)).fetchall()
+                share_count = self._conn.execute(
+                    "SELECT COUNT(*) c FROM share_records WHERE ts>=? AND owner=''",
+                    (since,)).fetchone()["c"]
         daily: dict[str, int] = {}
         modes: dict[str, int] = {}
         rooms: dict[str, int] = {}
@@ -1748,7 +1831,8 @@ class HouseStore:
             "id": row["id"], "roomKey": row["room_key"], "ts": row["ts"],
             "channel": row["channel"], "summary": row["summary"],
             "operator": row["operator"], "kind": row["kind"],
-            "mode": row["mode"], "roomKeys": room_keys,
+            "mode": row["mode"], "owner": row["owner"] if "owner" in row.keys() else "",
+            "roomKeys": room_keys,
             "token": row["token"], "url": row["url"],
             "name": row["name"], "phone": row["phone"],
             "expiresAt": row["expires_at"], "revoked": bool(row["revoked"]),

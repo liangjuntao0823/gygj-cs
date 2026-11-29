@@ -114,6 +114,34 @@ class TestRegisterAndProfile(unittest.TestCase):
         self.assertEqual(v2["devices"][0].get("sourceDeviceId"), "")
         self.assertEqual(v2["devices"][1].get("sourceDeviceId"), "")
 
+    def test_rename_device(self):
+        view, _ = self.hub.register(code="123456", username="涛", bark_key=KEY_A,
+                                    device_name="我的 iPhone")
+        token, dev_id = view["token"], view["devices"][0]["deviceId"]
+        view2, err = self.hub.set_device_prefs(token, dev_id, name="涛的测试机")
+        self.assertIsNone(err)
+        self.assertEqual(view2["devices"][0]["name"], "涛的测试机")
+        # 空白名称不改动原名称
+        view3, err = self.hub.set_device_prefs(token, dev_id, name="   ")
+        self.assertIsNone(err)
+        self.assertEqual(view3["devices"][0]["name"], "涛的测试机")
+        view4, err = self.hub.set_device_prefs(token, "dv_not_exist", name="x")
+        self.assertIsNone(view4)
+        self.assertEqual(err, "device_not_found")
+
+    def test_stale_pending_event_displayed_as_stale(self):
+        view, _ = self.hub.register(code="123456", username="涛", bark_key=KEY_A)
+        token = view["token"]
+        doc = self.hub.store.doc()
+        doc["users"][token]["events"].append({
+            "id": "ev_old", "ts": 1.0, "at": "old", "module": "house", "type": "edit",
+            "title": "旧事件", "body": "", "data": {}, "status": "pending",
+            "sent": 0, "total": 1, "results": [],
+        })
+        self.hub.store.save(doc)
+        ev = self.hub.public_view(self.hub.store.get_user(token))["events"][0]
+        self.assertEqual(ev["status"], "stale")
+
     def test_username_conflict_then_token_update(self):
         v1, _ = self.hub.register(code="123456", username="涛", bark_key=KEY_A)
         t1 = v1["token"]
@@ -613,15 +641,18 @@ class TestDualChannelModules(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_bark_off_wechat_on_still_sends_wechat(self):
+    def test_bark_off_wechat_on_does_not_send(self):
+        """b44：微信只作补充，Bark 关掉时不单独发微信。"""
         self.hub.set_prefs(self.token, modules={"meter": False},
                            wechat_modules={"meter": True})
-        r = self.hub.dispatch(self.token, "meter", "low", "只发微信", "Bark 已关")
-        self.assertTrue(r["ok"])
+        r = self.hub.dispatch(self.token, "meter", "low", "不发", "Bark 已关")
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["reason"], "module_disabled")
         self.assertEqual(r["sent"], 0)
-        self.assertTrue(r["wechat"]["ok"])
         self.assertEqual(self.sender.calls, [])
-        self.assertEqual(len(self.wx_calls), 1)
+        self.assertEqual(self.wx_calls, [])
+        ev = self.hub.public_view(self.hub.store.get_user(self.token))["events"][0]
+        self.assertEqual(ev["status"], "module_disabled")
 
     def test_wechat_off_bark_on_only_sends_bark(self):
         self.hub.set_prefs(self.token, modules={"meter": True},
@@ -632,24 +663,48 @@ class TestDualChannelModules(unittest.TestCase):
         self.assertEqual(len(self.sender.calls), 1)
         self.assertEqual(self.wx_calls, [])
 
-    def test_no_bark_device_wechat_still_sends(self):
+    def test_bark_on_wechat_on_sends_bark_and_wechat_copy(self):
+        self.hub.set_prefs(self.token, modules={"meter": True},
+                           wechat_modules={"meter": True})
+        r = self.hub.dispatch(self.token, "meter", "low", "双通道", "Bark 为主，微信副本")
+        self.assertTrue(r["ok"])
+        self.assertEqual((r["sent"], r["total"]), (1, 1))
+        self.assertEqual(len(self.sender.calls), 1)
+        self.assertEqual(len(self.wx_calls), 1)
+        ev = self.hub.public_view(self.hub.store.get_user(self.token))["events"][0]
+        self.assertEqual(ev["status"], "sent")
+        self.assertEqual(ev["wechat"]["ok"], True)
+
+    def test_no_bark_device_does_not_send_wechat(self):
+        """b44：没有 Bark 设备时不建事件、不单独发微信。"""
         dev = self.view["devices"][0]["deviceId"]
         self.hub.remove_device(self.token, device_id=dev)
         r = self.hub.dispatch(self.token, "meter", "low", "无设备", "微信兜底")
-        self.assertTrue(r["ok"])
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["reason"], "no_device")
         self.assertEqual((r["sent"], r["total"]), (0, 0))
-        self.assertEqual(len(self.wx_calls), 1)
+        self.assertEqual(self.wx_calls, [])
         self.assertEqual(self.sender.calls, [])
 
-    def test_broadcast_house_wechat_only(self):
+    def test_broadcast_house_bark_off_does_not_send_wechat(self):
         self.hub.set_prefs(self.token, modules={"house": False},
                            wechat_modules={"house": True})
-        r = self.hub.broadcast("house", "house_edit", "房源变更", "只发微信")
+        r = self.hub.broadcast("house", "house_edit", "房源变更", "不发")
         self.assertEqual(r["sent"], 0)
+        self.assertEqual(r["wechatUsers"], 0)
+        self.assertFalse(r["ok"])
+        self.assertEqual(self.wx_calls, [])
+        self.assertEqual(self.sender.calls, [])
+
+    def test_broadcast_house_bark_on_sends_wechat_copy(self):
+        self.hub.set_prefs(self.token, modules={"house": True},
+                           wechat_modules={"house": True})
+        r = self.hub.broadcast("house", "house_edit", "房源变更", "双通道")
+        self.assertEqual(r["sent"], 1)
         self.assertEqual(r["wechatUsers"], 1)
         self.assertTrue(r["ok"])
         self.assertEqual(len(self.wx_calls), 1)
-        self.assertEqual(self.sender.calls, [])
+        self.assertEqual(len(self.sender.calls), 1)
 
     def test_old_profile_defaults_wechat_modules_on(self):
         doc = self.hub.store.doc()

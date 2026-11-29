@@ -304,12 +304,22 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
         auth = handler._require_auth()
         if not auth:
             return False  # _require_auth 已回 401
-        _, tenant = auth
+        token, tenant = auth
         if isinstance(tenant, dict) and tenant.get("house_access") is False:
             send(403, {"ok": False, "error": "forbidden",
                        "detail": "暂无房源访问权限"})
             return False
+        # 分享记录/名片/统计按账号隔离。优先用通知账号令牌（同一个人多设备一致），
+        # 没有绑定推送账号时退回云端登录令牌；只取 SHA256 前 16 位，不把原始令牌写库。
+        identity = ""
+        if isinstance(tenant, dict):
+            identity = str(tenant.get("notify_user_token") or "").strip()
+        identity = identity or str(token or "")
+        handler._house_owner = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
         return True
+
+    def owner() -> str:
+        return str(getattr(handler, "_house_owner", "") or "")
 
     def public_record() -> tuple[str, dict[str, Any] | None]:
         """校验签名 + 数据库记录状态；返回 (token, record)。"""
@@ -339,6 +349,15 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
 
     try:
         # ---- 公开只读：签名分享（H5 / 媒体 / 名片 / 埋点）----
+        # b44 短链：/s/<token> 等价于旧 /api/public/h5?t=<token>，微信里显示更短；
+        # 旧链接继续可用，已经发出的分享不需要换。
+        if path.startswith("/s/") and method == "GET":
+            token = urllib.parse.unquote(path[3:].strip("/"))
+            query = urllib.parse.urlparse(handler.path).query
+            handler.path = (f"{PUBLIC_PREFIX}/h5?t={urllib.parse.quote(token)}"
+                            + (f"&{query}" if query else ""))
+            path = f"{PUBLIC_PREFIX}/h5"
+
         if path == f"{PUBLIC_PREFIX}/h5" and method == "GET":
             if not _rate_limit(handler, "h5", 120):
                 return send(429, {"ok": False, "error": "too_many_requests"})
@@ -360,15 +379,21 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
             if kind == "list":
                 room_key = str(q.get("roomKey") or "").strip()
                 page = (h5_page.render_single(store, handler, token, room_key, "masked", wm,
-                                        int(rec.get("id") or 0))
+                                        int(rec.get("id") or 0), str(rec.get("owner") or ""),
+                                        str(rec.get("name") or ""), str(rec.get("phone") or ""))
                         if room_key else h5_page.render_list(store, handler, token, "masked", wm,
-                                                             int(rec.get("id") or 0)))
+                                                             int(rec.get("id") or 0),
+                                                             str(rec.get("owner") or ""),
+                                                             str(rec.get("name") or ""),
+                                                             str(rec.get("phone") or "")))
             elif kind == "collection":
                 page = h5_page.render_collection(store, handler, token, rec.get("roomKeys") or [], mode, wm,
-                                               int(rec.get("id") or 0))
+                                               int(rec.get("id") or 0), str(rec.get("owner") or ""),
+                                               str(rec.get("name") or ""), str(rec.get("phone") or ""))
             else:
                 page = h5_page.render_single(store, handler, token, rec.get("roomKey") or "", mode, wm,
-                                          int(rec.get("id") or 0))
+                                          int(rec.get("id") or 0), str(rec.get("owner") or ""),
+                                          str(rec.get("name") or ""), str(rec.get("phone") or ""))
             body = page.encode("utf-8")
             handler.send_response(200)
             handler.send_header("Content-Type", "text/html; charset=utf-8")
@@ -419,9 +444,10 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
             token, rec = public_record()
             if not rec:
                 return send(410, {"ok": False, "error": "link_expired"})
-            prof = store.profile_get()
+            prof = store.profile_get(str(rec.get("owner") or ""))
             return send(200, {"ok": True, "profile": {
-                "name": prof.get("name", ""), "phone": prof.get("phone", ""),
+                "name": rec.get("name") or prof.get("name", ""),
+                "phone": rec.get("phone") or prof.get("phone", ""),
                 "qrPath": prof.get("qrPath", "")}})
 
         if path == f"{PUBLIC_PREFIX}/track" and method == "GET":
@@ -527,7 +553,7 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
         if path == f"{PREFIX}/profile" and method == "GET":
             if not auth_house():
                 return True
-            return send(200, {"ok": True, "profile": store.profile_get()})
+            return send(200, {"ok": True, "profile": store.profile_get(owner())})
 
         if path == f"{PREFIX}/profile" and method == "PUT":
             if not auth_house():
@@ -538,7 +564,8 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
             prof = store.profile_set(
                 name=str(body.get("name") or body.get("profile", {}).get("name") or ""),
                 phone=str(body.get("phone") or body.get("profile", {}).get("phone") or ""),
-                qr_path=str(body.get("qrPath") or ""))
+                qr_path=str(body.get("qrPath") or ""),
+                owner=owner())
             return send(200, {"ok": True, "profile": prof})
 
         if path == f"{PREFIX}/profile/qrcode" and method == "POST":
@@ -549,12 +576,13 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
                 return send(400, {"ok": False, "error": "bad_or_too_large"})
             file_name = urllib.parse.unquote(handler.headers.get("X-File-Name") or "qrcode.jpg")
             try:
-                rel = store.media.save_qrcode(file_name, raw)
+                rel = store.media.save_qrcode(file_name, raw, owner())
             except ValueError as e:
                 return send(400, {"ok": False, "error": str(e)})
+            current = store.profile_get(owner())
             prof = store.profile_set(
-                name=store.profile_get().get("name", ""),
-                phone=store.profile_get().get("phone", ""), qr_path=rel)
+                name=current.get("name", ""), phone=current.get("phone", ""),
+                qr_path=rel, owner=owner())
             return send(200, {"ok": True, "qrPath": rel, "profile": prof})
 
         # ---- 分享资源（400px 封面 / 视频首帧），客户端生成后上传 ----
@@ -636,9 +664,9 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
             if kind in ("single", "collection") and not keys:
                 return send(400, {"ok": False, "error": "room_keys_required"})
             days = int(body.get("expiryDays") or (2 if kind == "list" else 3650))
-            profile = store.profile_get()
-            name = str(body.get("name") or profile.get("name") or "梁涛")
-            phone = str(body.get("phone") or profile.get("phone") or "13288251132")
+            profile = store.profile_get(owner())
+            name = str(body.get("name") or profile.get("name") or "")
+            phone = str(body.get("phone") or profile.get("phone") or "")
             summary = str(body.get("summary") or "")
             if not summary:
                 if kind == "single":
@@ -653,7 +681,7 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
                 summary=summary,
                 operator=str(body.get("operator") or "App"),
                 kind=kind, mode=mode, room_keys=keys,
-                name=name, phone=phone, revoke_list=(kind == "list"))
+                name=name, phone=phone, revoke_list=(kind == "list"), owner=owner())
             exp = store.share_signer.expires(days)
             token = store.share_signer.sign(int(rec["id"]), exp)
             origin = (handler.headers.get("X-Public-Origin") or "").rstrip("/")
@@ -661,7 +689,9 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
                 proto = (handler.headers.get("X-Forwarded-Proto") or "http").split(",")[0].strip()
                 host = handler.headers.get("Host") or ""
                 origin = f"{proto}://{host}".rstrip("/")
-            url = f"{origin}/api/public/h5?t={urllib.parse.quote(token)}&v={int(time.time())}"
+            # b44：短链路径，微信里不再显示一长串 /api/public/h5?t=...；
+            # 老链接 /api/public/h5 继续可用，不影响已发出的分享。
+            url = f"{origin}/s/{urllib.parse.quote(token)}?v={int(time.time())}"
             wm = body.get("watermark")
             if isinstance(wm, dict) and wm:
                 import json as _json
@@ -677,7 +707,7 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
                 limit = int(q.get("limit") or 200)
             except ValueError:
                 limit = 200
-            return send(200, {"ok": True, "records": store.share_records_list(limit)})
+            return send(200, {"ok": True, "records": store.share_records_list(limit, owner())})
 
         if path == f"{PREFIX}/share-records" and method == "POST":
             if not auth_house():
@@ -687,7 +717,7 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
                 room_key=str(body.get("roomKey") or ""),
                 channel=str(body.get("channel") or ""),
                 summary=str(body.get("summary") or ""),
-                operator=str(body.get("operator") or "未知用户"))
+                operator=str(body.get("operator") or "未知用户"), owner=owner())
             return send(200, {"ok": True, "record": rec})
 
         if path == f"{PREFIX}/share-stats" and method == "GET":
@@ -698,7 +728,7 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
                 days = int(q.get("days") or 30)
             except ValueError:
                 days = 30
-            return send(200, {"ok": True, **store.share_stats(days)})
+            return send(200, {"ok": True, **store.share_stats(days, owner())})
 
         # ---- 远程配置 / 在线更新块（服务器权威，本地可改后回写）----
         if path == f"{PREFIX}/config" and method == "GET":

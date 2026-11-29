@@ -145,9 +145,14 @@ def _head(title: str, desc: str, cover: str, share_url: str, css: str) -> str:
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="{esc(desc)}">
+<meta property="og:site_name" content="米兰租赁管家">
 <meta property="og:title" content="{esc(title)}">
 <meta property="og:description" content="{esc(desc)}">
 <meta property="og:type" content="website">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="{esc(title)}">
+<meta name="twitter:description" content="{esc(desc)}">
 {cover_meta}
 {url_meta}
 <title>{esc(title)}</title>
@@ -174,7 +179,7 @@ def masked_single(title: str, desc: str, name: str, phone: str,
 <h2 class="sec">实拍 · 点击放大</h2>
 {media}
 {card_block(name, phone, qr)}
-<div class="foot">更多优质房源请与我联系-{esc(phone)}</div>
+<div class="foot">更多优质房源请与我联系{f' · {esc(phone)}' if phone else ''}</div>
 </div>
 {common_script(phone, track_script, image_urls)}
 </body>
@@ -201,7 +206,7 @@ def full_single(title: str, desc: str, info: dict[str, Any], name: str, phone: s
 <h2 class="sec">实拍 · 点击放大</h2>
 {media}
 {card_block(name, phone, qr)}
-<div class="foot">更多优质房源请与我联系-{esc(phone)}</div>
+<div class="foot">更多优质房源请与我联系{f' · {esc(phone)}' if phone else ''}</div>
 </div>
 {common_script(phone, track_script, image_urls)}
 </body>
@@ -270,7 +275,7 @@ def collection(rooms: list[dict[str, Any]], mode: str, name: str, phone: str,
 {items}
   </div>
   {qr_block}
-  <div class="foot">更多优质房源请与我联系-{esc(phone)}</div>
+  <div class="foot">更多优质房源请与我联系{f' · {esc(phone)}' if phone else ''}</div>
 </div>
 <div id="detailView" style="display:none">
   <button class="back" type="button" onclick="showList()">‹ 返回房源列表</button>
@@ -406,7 +411,7 @@ def rooms_list(rooms: list[dict[str, Any]], name: str, phone: str, qr: str,
     <div class="avatar" id="avatar">{esc((name or '梁')[0] if name else '梁')}</div>
     <div>
       <div class="nm" id="nameText">{esc(name or '梁涛')}</div>
-      <div class="ph-t" id="phoneText">{esc(phone or '13288251132')}</div>
+      <div class="ph-t" id="phoneText">{esc(phone)}</div>
       <div style="font-size:12px;color:#8a919e;margin-top:2px;">微信同号 · 24小时可约看房</div>
     </div>
   </div>

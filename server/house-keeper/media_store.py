@@ -343,11 +343,13 @@ class MediaStore:
             return False
 
     # ---- 名片二维码 ----
-    def save_qrcode(self, file_name: str, data: bytes) -> str:
+    def save_qrcode(self, file_name: str, data: bytes, owner: str = "") -> str:
         fn = safe_file_name(file_name)
         if _ext(fn) not in QR_EXTS:
             raise ValueError("unsupported qrcode extension")
-        rel = f"profile/qrcode{_ext(fn)}"
+        # b44：二维码按账号隔离；旧数据仍在 profile/qrcode.ext（owner 为空时兼容读取）。
+        base = f"profile/{(owner or '').strip()[:64]}" if owner else "profile"
+        rel = f"{base}/qrcode{_ext(fn)}"
         path = self._resolve(rel)
         if path is None:
             raise ValueError("invalid qrcode path")
@@ -355,11 +357,16 @@ class MediaStore:
         path.write_bytes(data)
         return rel
 
-    def read_qrcode(self) -> tuple[bytes, str] | None:
-        for ext in QR_EXTS:
-            path = self.root / "profile" / f"qrcode{ext}"
-            if path.is_file():
-                return path.read_bytes(), ext
+    def read_qrcode(self, owner: str = "") -> tuple[bytes, str] | None:
+        candidates = []
+        if owner:
+            candidates.append(self.root / "profile" / str(owner).strip()[:64])
+        candidates.append(self.root / "profile")
+        for folder in candidates:
+            for ext in QR_EXTS:
+                path = folder / f"qrcode{ext}"
+                if path.is_file():
+                    return path.read_bytes(), ext
         return None
 
     # ---- 分享产物 ----

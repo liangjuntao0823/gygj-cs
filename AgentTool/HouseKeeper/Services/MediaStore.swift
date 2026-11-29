@@ -480,8 +480,11 @@ struct ShareCacheRecord: Codable {
 }
 
 enum ShareCacheStore {
+    /// b44：分享缓存按服务器账号隔离，目录 `ShareCache/<账号哈希>/`。
+    /// 换账号后不会读到上一个账号生成的链接，更不会把别人的分享记录缓存到自己这里。
     private static var directory: URL {
-        let dir = DataRoot.url().appendingPathComponent("ShareCache", isDirectory: true)
+        let root = DataRoot.url().appendingPathComponent("ShareCache", isDirectory: true)
+        let dir = root.appendingPathComponent(CloudUser.storeFileComponent, isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
