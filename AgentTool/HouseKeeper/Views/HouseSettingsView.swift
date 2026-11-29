@@ -108,7 +108,6 @@ struct ServerConfigView: View {
     @State private var savedTip: String?
     // 服务器授权码：换取账号级长期令牌（房源台账 / 电表 / 通知推送共用），入口从电表页归位到本页
     @State private var authCode = ""
-    @State private var authBusy = false
     @State private var authTip: String?
     @State private var authPositive = true
     @State private var tokenVersion = 0
@@ -148,47 +147,7 @@ struct ServerConfigView: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .keyboardType(.URL)
-                HStack(spacing: 12) {
-                    Button {
-                        connect()
-                    } label: {
-                        ZStack {
-                            Text("连接")
-                                .font(.subheadline).fontWeight(.medium)
-                                .frame(maxWidth: .infinity)
-                            HStack {
-                                if busy {
-                                    ProgressView().controlSize(.small)
-                                } else {
-                                    Image(systemName: "link")
-                                }
-                                Spacer(minLength: 0)
-                            }
-                            .padding(.leading, 12)
-                        }
-                        .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Color(red: 31/255, green: 58/255, blue: 95/255))
-                    .disabled(busy)
-                    Button {
-                        disconnect()
-                    } label: {
-                        ZStack {
-                            Text("断开连接")
-                                .font(.subheadline).fontWeight(.medium)
-                                .frame(maxWidth: .infinity)
-                            HStack {
-                                Image(systemName: "link.slash")
-                                Spacer(minLength: 0)
-                            }
-                            .padding(.leading, 12)
-                        }
-                        .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(busy)
-                }
+                    .disabled(bound || busy)
                 if let serverTip {
                     Text(serverTip)
                         .font(.footnote)
@@ -197,12 +156,15 @@ struct ServerConfigView: View {
 
                 if bound {
                     HStack(spacing: 6) {
-                        Label("已绑定服务器授权令牌", systemImage: "checkmark.shield.fill")
+                        Label("已连接服务器", systemImage: "checkmark.shield.fill")
                             .font(.footnote)
                             .foregroundColor(.green)
                         Spacer()
-                        Button("清除", role: .destructive) { clearAuth() }
-                            .font(.footnote)
+                        Button("断开连接并清除令牌", role: .destructive) {
+                            disconnectAndClearToken()
+                        }
+                        .font(.footnote)
+                        .disabled(busy)
                     }
                 } else {
                     TextField("服务器授权码", text: $authCode)
@@ -210,11 +172,11 @@ struct ServerConfigView: View {
                         .autocorrectionDisabled()
                         .keyboardType(.numberPad)
                     Button {
-                        enrollAuth()
+                        connectAndAuthorize()
                     } label: {
                         HStack(spacing: 6) {
-                            if authBusy { ProgressView().controlSize(.small) }
-                            Label("验证并授权", systemImage: "key.fill")
+                            if busy { ProgressView().controlSize(.small) }
+                            Label("连接", systemImage: "link")
                         }
                         .font(.subheadline)
                         .fontWeight(.medium)
@@ -222,7 +184,9 @@ struct ServerConfigView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(Color(red: 31/255, green: 58/255, blue: 95/255))
-                    .disabled(authBusy || authCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(busy
+                              || endpointInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                              || authCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 if let authTip {
                     Text(authTip)
@@ -232,7 +196,7 @@ struct ServerConfigView: View {
             } header: {
                 Text("房源服务器（台账权威库）")
             } footer: {
-                Text("房源文字台账、状态与修订记录存到这台服务器；未接入服务器时回退本机数据。点「连接」验证地址可达；在本页输入服务器授权码换取账号令牌，授权后房源台账、电表值守与通知推送共用同一账号。「断开连接」只清空服务器地址，本机账号令牌保留。")
+                Text("填服务器地址和授权码，点一次「连接」完成地址验证和账号授权；连接成功后如需换服务器，点「断开连接并清除令牌」，会同时清空本机保存的地址和授权令牌。")
             }
 
             Section {
@@ -267,76 +231,70 @@ struct ServerConfigView: View {
         }
     }
 
-    /// 连接：先把输入地址落盘，再打 health + stats 验证可达性与账号权限
-    private func connect() {
+    /// 一次连接：保存地址 → 用授权码换长期令牌 → 再验证账号权限。
+    /// 地址和授权码必须一起提交，避免“只填地址点连接”这种无效操作。
+    private func connectAndAuthorize() {
         guard !busy else { return }
-        let v = endpointInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !v.isEmpty else {
+        let endpoint = endpointInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let code = authCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !endpoint.isEmpty else {
             serverTip = "地址不能为空"
             tipPositive = false
             return
         }
-        MeterStore.shared.settings.cloudEndpoint = v
-        MeterStore.shared.saveSettings()
-        tokenVersion += 1   // 触发连接状态/绑定行重算（saveSettings 已写入 configured 标记）
-        busy = true
-        serverTip = nil
-        Task {
-            let result = await HouseRepository.shared.testConnection()
-            busy = false
-            serverTip = result.summary
-            tipPositive = result.isPositive
-        }
-    }
-
-    /// 断开：清空服务器地址（回退默认），本机账号令牌不动
-    private func disconnect() {
-        MeterStore.shared.settings.cloudEndpointRaw = nil
-        MeterStore.shared.saveSettings()
-        tokenVersion += 1
-        endpointInput = ""
-        serverTip = "已断开：服务器地址已清空（账号令牌保留）"
-        tipPositive = false
-    }
-
-    /// 用服务器授权码换取账号级长期令牌（房源 / 电表 / 通知共用）
-    private func enrollAuth() {
-        guard !authBusy else { return }
-        let code = authCode.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !code.isEmpty else {
             authTip = "请填写服务器授权码"
             authPositive = false
             return
         }
-        authBusy = true
+        MeterStore.shared.settings.cloudEndpoint = endpoint
+        MeterStore.shared.saveSettings()
+        tokenVersion += 1   // 触发连接状态/绑定行重算（saveSettings 已写入 configured 标记）
+        busy = true
+        serverTip = nil
         authTip = nil
         Task {
             do {
                 _ = try await sync.enroll(store: MeterStore.shared, code: code)
-                authBusy = false
-                authCode = ""
-                tokenVersion += 1
-                // 绑定成功后立刻把服务器地址/令牌写进 App Group，CloudOps 与分享扩展
+                // 授权成功后立刻把服务器地址/令牌写进 App Group，CloudOps 与分享扩展
                 // 下一次操作即可写日志，不必等退后台或重启 App。
                 SharedBridge.writeMirrors()
-                authTip = "授权成功，已接入服务器"
-                authPositive = true
+                let check = await HouseRepository.shared.testConnection()
+                busy = false
+                authCode = ""
+                tokenVersion += 1
+                if check.isPositive {
+                    serverTip = "连接成功：服务器地址可用，账号已授权"
+                    tipPositive = true
+                    authTip = "授权成功，已接入服务器"
+                    authPositive = true
+                } else {
+                    serverTip = check.summary
+                    tipPositive = false
+                    authTip = "授权码已写入，但账号权限验证未通过"
+                    authPositive = false
+                }
             } catch {
-                authBusy = false
+                busy = false
                 authTip = error.localizedDescription
                 authPositive = false
             }
         }
     }
 
-    /// 清除本机授权令牌；服务器上已同步的配置仍保留
-    private func clearAuth() {
+    /// 断开：清空服务器地址 + 本机授权令牌，回到未接入状态
+    private func disconnectAndClearToken() {
+        MeterStore.shared.settings.cloudEndpointRaw = nil
+        MeterStore.shared.saveSettings()
         sync.clearToken()
         tokenVersion += 1
         // 清掉 App Group 镜像令牌，避免扩展/CloudOps 继续用旧令牌写服务器
         SharedBridge.writeMirrors()
-        authTip = "本机授权令牌已清除（服务器上已同步的配置仍保留）"
-        authPositive = false
+        endpointInput = ""
+        authCode = ""
+        serverTip = "已断开连接：服务器地址和本机授权令牌都已清除"
+        tipPositive = false
+        authTip = nil
     }
 
     private func saveUsername() {

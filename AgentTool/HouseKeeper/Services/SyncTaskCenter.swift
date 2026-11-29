@@ -262,11 +262,13 @@ func begin(id: UUID,
         return id
     }
 
-    func advance(id: UUID, done: Int, total: Int? = nil, note: String? = nil, currentFileFraction: Double? = nil) {
+    func advance(id: UUID, done: Int, total: Int? = nil, note: String? = nil,
+                 detail: String? = nil, currentFileFraction: Double? = nil) {
         guard let idx = running.firstIndex(where: { $0.id == id }) else { return }
         running[idx].done = max(0, done)
         if let total { running[idx].total = max(1, total) }
         if let note { running[idx].note = note }
+        if let detail { running[idx].detail = detail }
         running[idx].currentFileFraction = currentFileFraction
     }
 

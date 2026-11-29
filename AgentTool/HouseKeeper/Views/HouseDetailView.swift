@@ -314,15 +314,17 @@ struct HouseDetailView: View {
         .alert("检测到服务器更新", isPresented: $showSingleDiff) {
             Button("用服务器更新本机") {
                 guard let remote = singlePendingRemote else { return }
-                do {
-                    _ = try HouseRepository.shared.applySingleRemote(remote)
-                    NotificationCenter.default.post(name: HouseListView.houseStoreChanged, object: nil)
-                    mediaRefreshTick += 1
-                    showCloudToast("已按服务器更新本机")
-                } catch {
-                    showCloudToast("更新失败：\(error.localizedDescription)")
+                Task { @MainActor in
+                    do {
+                        _ = try await HouseRepository.shared.applySingleRemote(remote)
+                        NotificationCenter.default.post(name: HouseListView.houseStoreChanged, object: nil)
+                        mediaRefreshTick += 1
+                        showCloudToast("已按服务器更新本机")
+                    } catch {
+                        showCloudToast("更新失败：\(error.localizedDescription)")
+                    }
+                    singlePendingRemote = nil
                 }
-                singlePendingRemote = nil
             }
             Button("取消", role: .cancel) { singlePendingRemote = nil }
         } message: {

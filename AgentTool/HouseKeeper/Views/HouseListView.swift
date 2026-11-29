@@ -1449,7 +1449,17 @@ struct HouseListView: View {
             // 本机改动由任务中心逐套确认上传，避免刷新动作顺带把本地房源推到服务器。
             syncCenter.advance(id: taskID, done: 0, note: "正在拉取服务器房源")
             let preview = try? await HouseRepository.shared.preview()
-            let result = try await HouseRepository.shared.pull(reportMediaTask: true, deep: deep)
+            if let preview {
+                syncCenter.advance(id: taskID, done: 0,
+                                   total: max(1, preview.newKeys.count + preview.updatedKeys.count),
+                                   note: "正在拉取服务器房源",
+                                   detail: "准备应用服务器变化")
+            }
+            let result = try await HouseRepository.shared.pull(reportMediaTask: true, deep: deep) { done, total, roomKey in
+                syncCenter.advance(id: taskID, done: done, total: total,
+                                   note: "正在同步 \(roomKey)",
+                                   detail: "已同步 \(done)/\(total) 套")
+            }
             let hidden = HouseRepository.shared.hiddenCloudCount()
             let pending = HouseRepository.shared.pendingKeys().count
             var tail = (hidden > 0 ? "；\(hidden) 套仅删本地，仍保持隐藏" : "")

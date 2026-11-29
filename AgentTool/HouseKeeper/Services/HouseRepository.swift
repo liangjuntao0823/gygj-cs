@@ -95,13 +95,14 @@ final class HouseRepository {
         try await HouseSyncEngine.shared.pushHousesBatch(houses)
     }
 
-    func pull(reportMediaTask: Bool = false, deep: Bool = false) async throws -> HousePullResult {
+    func pull(reportMediaTask: Bool = false, deep: Bool = false,
+              onHouseProgress: ((_ done: Int, _ total: Int, _ roomKey: String) -> Void)? = nil) async throws -> HousePullResult {
         guard let context = requireContext() else {
             return HousePullResult(changed: 0, mediaTotal: 0, mediaDownloaded: 0,
                                    mediaFailed: 0, mediaTaskID: nil)
         }
         return try await HouseSyncEngine.shared.pull(context: context, reportMediaTask: reportMediaTask,
-                                                     deep: deep)
+                                                     deep: deep, onHouseProgress: onHouseProgress)
     }
 
     /// 单房刷新：只取这一套的服务器权威记录，返回给详情页做新旧值对比；
@@ -110,9 +111,9 @@ final class HouseRepository {
         try await HouseRemoteClient.shared.getHouse(roomKey)
     }
 
-    func applySingleRemote(_ remote: RemoteHouse) throws -> Int {
+    func applySingleRemote(_ remote: RemoteHouse) async throws -> Int {
         guard let context = requireContext() else { return 0 }
-        return try HouseSyncEngine.shared.applyRemoteSingle(remote, context: context)
+        return try await HouseSyncEngine.shared.applyRemoteSingle(remote, context: context)
     }
 
     func preview() async throws -> HouseChangePreview {
@@ -184,12 +185,16 @@ final class HouseRepository {
         }
         let taskID = SyncTaskCenter.shared.begin(kind: .cloudPull,
                                                  title: "自动同步服务器房源",
-                                                 total: 1,
+                                                 total: max(1, preview.newKeys.count + preview.updatedKeys.count),
                                                  note: "检测到服务器变化，准备拉取",
                                                  detail: "新增 \(preview.newKeys.count) 套、更新 \(preview.updatedKeys.count) 套、删除 \(preview.deletedKeys.count) 套、隐藏 \(preview.hiddenCount) 套",
                                                  source: "自动对账")
         do {
-            let result = try await pull(reportMediaTask: false, deep: false)
+            let result = try await pull(reportMediaTask: false, deep: false) { done, total, roomKey in
+                SyncTaskCenter.shared.advance(id: taskID, done: done, total: total,
+                                              note: "正在同步 \(roomKey)",
+                                              detail: "已同步 \(done)/\(total) 套")
+            }
             SyncTaskCenter.shared.finish(id: taskID, success: true,
                                          note: result.changed > 0 ? "已同步 \(result.changed) 套" : "已核对服务器",
                                          result: result.changed > 0
