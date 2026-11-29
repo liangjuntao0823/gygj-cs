@@ -1662,6 +1662,10 @@ def route_request(handler: Any, method: str, path: str, hub: HubRuntime) -> bool
 
         # 以下端点必须登录
         if auth_user is None:
+            # b44：未授权的 POST 也要先消费请求体，否则 keep-alive 下残留 JSON
+            # 会污染下一条 GET 的请求行，出现 "{}GET ..." 的假 501。
+            if method == "POST" and int(handler.headers.get("Content-Length") or 0) > 0:
+                handler._read_json()
             return send(401, {"ok": False, "error": "unauthorized"})
 
         if sub == "me" and method == "GET":
