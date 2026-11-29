@@ -300,7 +300,8 @@ final class BusinessReminderSync {
     func sync(properties: [Property], payouts: [PayoutRecord],
               modelContext: ModelContext? = nil, force: Bool = false) {
         let hub = NotifyHub.shared
-        let available = hub.isBound && hub.channelEnabled && hub.businessModuleEnabled
+        let available = hub.isBound && hub.channelEnabled
+            && (hub.businessModuleEnabled || (hub.businessWechatModuleEnabled && hub.wechatReady))
         guard available else {
             let wasReady = remoteReady
             remoteReady = false
@@ -363,9 +364,10 @@ final class TodoReminderSync {
     }
 
     func sync(todos: [TodoItem], modelContext: ModelContext? = nil, force: Bool = false) {
-        let available = NotifyHub.shared.isBound
-            && NotifyHub.shared.channelEnabled
-            && NotifyHub.shared.todoModuleEnabled
+        let hub = NotifyHub.shared
+        let available = hub.isBound
+            && hub.channelEnabled
+            && (hub.todoModuleEnabled || (hub.todoWechatModuleEnabled && hub.wechatReady))
         guard available else {
             let wasReady = remoteReady
             remoteReady = false

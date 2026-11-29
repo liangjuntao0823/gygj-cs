@@ -382,6 +382,19 @@ class TestHttpRoute(unittest.TestCase):
         self._call("POST", "prefs", h)
         self.assertEqual(h.sent[-1][0], 401)
 
+    def test_prefs_accepts_wechat_modules(self):
+        h = FakeHandler(body={"code": "123456", "username": "涛", "barkKey": KEY_A})
+        self._call("POST", "register", h)
+        token = h.sent[-1][1]["token"]
+        h = FakeHandler(body={"wechatModules": {"meter": False, "house": True}},
+                        headers={"Authorization": f"Bearer {token}"})
+        self._call("POST", "prefs", h)
+        code, obj = h.sent[-1]
+        self.assertEqual(code, 200)
+        self.assertFalse(obj["prefs"]["wechatModules"]["meter"])
+        self.assertTrue(obj["prefs"]["wechatModules"]["house"])
+        self.assertEqual(obj["prefs"]["wechatModules"]["todo"], True)
+
 
 class TestMeterTemplates(unittest.TestCase):
     def setUp(self):
@@ -579,3 +592,70 @@ class TestAdminPushCustomization(unittest.TestCase):
         out = self.hub.send_backup_notice({"name": "x.db"})
         self.assertEqual(out["reason"], "no_recipient")
         self.assertEqual(self.sender.calls, [])
+
+
+class TestDualChannelModules(unittest.TestCase):
+    """b43：每个板块 Bark / 微信公众号独立开关。"""
+    def setUp(self):
+        self.tmp, self.hub, self.sender = make_hub()
+        self.view, _ = self.hub.register(code="123456", username="涛", bark_key=KEY_A)
+        self.token = self.view["token"]
+        self.wx_calls: list[tuple[str, str, str]] = []
+        self.hub.set_wechat(self.token, {"enabled": True, "providers": {
+            "serverChan": {"enabled": True, "sendKey": "SCT123"},
+        }})
+        self.hub.wechat_deliver = self._fake_wechat
+
+    def _fake_wechat(self, token: str, title: str, body: str):
+        self.wx_calls.append((token, title, body))
+        return {"ok": True, "sent": 1, "errors": []}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_bark_off_wechat_on_still_sends_wechat(self):
+        self.hub.set_prefs(self.token, modules={"meter": False},
+                           wechat_modules={"meter": True})
+        r = self.hub.dispatch(self.token, "meter", "low", "只发微信", "Bark 已关")
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["sent"], 0)
+        self.assertTrue(r["wechat"]["ok"])
+        self.assertEqual(self.sender.calls, [])
+        self.assertEqual(len(self.wx_calls), 1)
+
+    def test_wechat_off_bark_on_only_sends_bark(self):
+        self.hub.set_prefs(self.token, modules={"meter": True},
+                           wechat_modules={"meter": False})
+        r = self.hub.dispatch(self.token, "meter", "low", "只发 Bark", "微信已关")
+        self.assertTrue(r["ok"])
+        self.assertEqual((r["sent"], r["total"]), (1, 1))
+        self.assertEqual(len(self.sender.calls), 1)
+        self.assertEqual(self.wx_calls, [])
+
+    def test_no_bark_device_wechat_still_sends(self):
+        dev = self.view["devices"][0]["deviceId"]
+        self.hub.remove_device(self.token, device_id=dev)
+        r = self.hub.dispatch(self.token, "meter", "low", "无设备", "微信兜底")
+        self.assertTrue(r["ok"])
+        self.assertEqual((r["sent"], r["total"]), (0, 0))
+        self.assertEqual(len(self.wx_calls), 1)
+        self.assertEqual(self.sender.calls, [])
+
+    def test_broadcast_house_wechat_only(self):
+        self.hub.set_prefs(self.token, modules={"house": False},
+                           wechat_modules={"house": True})
+        r = self.hub.broadcast("house", "house_edit", "房源变更", "只发微信")
+        self.assertEqual(r["sent"], 0)
+        self.assertEqual(r["wechatUsers"], 1)
+        self.assertTrue(r["ok"])
+        self.assertEqual(len(self.wx_calls), 1)
+        self.assertEqual(self.sender.calls, [])
+
+    def test_old_profile_defaults_wechat_modules_on(self):
+        doc = self.hub.store.doc()
+        token = self.token
+        doc["users"][token]["prefs"].pop("wechatModules", None)
+        self.hub.store.save(doc)
+        me = self.hub.public_view(self.hub.store.get_user(token))
+        self.assertEqual(me["prefs"]["wechatModules"],
+                         {"meter": True, "house": True, "todo": True, "business": True})

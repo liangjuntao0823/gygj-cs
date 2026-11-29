@@ -85,7 +85,7 @@ struct SettingsView: View {
     @State private var meterLinkTip: String?
     /// v2.18：全量备份进度（0~1）；nil = 没在跑。此前只有一句「正在生成全量备份…」，几十秒没反馈像卡死
     @ObservedObject private var backupProgress = FullBackupProgressHub.shared
-    // b206：一级菜单「云端推送」副标题实时反映绑定账号、设备数与电表通知开关
+    // b43：一级菜单「远程推送」副标题实时反映绑定账号、设备数与总开关
     @ObservedObject private var notifyHub = NotifyHub.shared
 
     /// v1.41：刷新分享水印入口副标题（返回设置页 / 页面出现时读取最新 store，立即反映开关状态）
@@ -592,27 +592,13 @@ struct SettingsView: View {
             } label: {
                 Label {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("云端推送通道")
-                        Text("账号隔离 · 多设备 Bark · 电表/到期/收租")
+                        Text("BARK 推送设置")
+                        Text("账号隔离 · 多设备 Bark · 通道测试")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
                 } icon: {
                     Image(systemName: "bell.badge.fill")
-                }
-            }
-            NavigationLink {
-                WeChatPushSettingsView()
-            } label: {
-                Label {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("微信公众号推送")
-                        Text("Server酱 · PushPlus · WxPusher · 喵提醒")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                } icon: {
-                    Image(systemName: "message.fill")
                 }
             }
             NavigationLink {
@@ -884,10 +870,10 @@ struct SettingsView: View {
                                 subtitle: "电费 / 水费单价 · 默认预存 · 账单模板") { DefaultsSettingsPage() }
                     settingsRow("外部服务", icon: "antenna.radiowaves.left.and.right",
                                 subtitle: "电表监控 · 安居客后台 · AI 助手") { ServicesSettingsPage() }
-                    settingsRow("云端推送", icon: "bell.badge.fill",
+                    settingsRow("远程推送", icon: "bell.badge.fill",
                                 subtitle: notifyHub.isBound
                                     ? "\(notifyHub.username.isEmpty ? "已绑定" : notifyHub.username) · \(notifyHub.devices.count) 台设备 · 业务通知\(notifyHub.channelEnabled ? "开" : "关")"
-                                    : "未绑定 · 电表 / 房源 / 待办推送") { CloudPushSettingsView() }
+                                    : "未绑定 · BARK / 微信公众号 · 板块双开关") { CloudPushSettingsView() }
                     settingsRow("后台与运营", icon: "chart.bar.xaxis",
                                 subtitle: "远程配置 · 获客分析 · 分享记录 · 后台密码") { AdminOpsSettingsPage() }
                     settingsRow("存储与清理", icon: "internaldrive",
@@ -2328,16 +2314,6 @@ struct DefaultsSettingsPage: View {
 // MARK: 组 5 外部服务
 struct ServicesSettingsPage: View {
     @EnvironmentObject private var meterStore: MeterStore
-    @ObservedObject private var hub = NotifyHub.shared
-
-    private var weChatStatusText: String {
-        guard hub.isBound else { return "未绑定服务器，绑定后可配置" }
-        let s = hub.wechatSettings
-        if !s.enabled { return "未开启（Bark 仍是主通道）" }
-        let count = [s.serverChan.enabled, s.pushPlus.enabled,
-                     s.wxPusher.enabled, s.miao.enabled].filter { $0 }.count
-        return count == 0 ? "已开启 · 尚未选渠道" : "已开启 · \(count) 个渠道"
-    }
 
     var body: some View {
         Form {
@@ -2384,25 +2360,10 @@ struct ServicesSettingsPage: View {
                         Image(systemName: "sparkles")
                     }
                 }
-                // b42：微信公众号推送入口（此前只存在于旧版 servicesSection，当前导航里看不到）
-                NavigationLink {
-                    WeChatPushSettingsView()
-                } label: {
-                    Label {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("微信公众号推送")
-                            Text(weChatStatusText)
-                                .font(.caption2)
-                                .foregroundStyle(hub.wechatSettings.enabled ? Color.secondary : Color.secondary)
-                        }
-                    } icon: {
-                        Image(systemName: "message.badge.filled.fill")
-                    }
-                }
             } header: {
                 Text("外部服务")
             } footer: {
-                Text("电表监控只读取展示电量（充值仍走官方页面）；安居客后台只读抓取推广房源、不做发布；AI 助手走你自己的火山方舟 Key——Key 只存本机钥匙串，不上传、不随备份上传；微信公众号推送作为 Bark 的补充通道，不替代 Bark。")
+                Text("电表监控只读取展示电量（充值仍走官方页面）；安居客后台只读抓取推广房源、不做发布；AI 助手走你自己的火山方舟 Key——Key 只存本机钥匙串，不上传、不随备份上传。微信公众号推送已移到「设置 → 远程推送」。")
             }
         }
         .navigationTitle("外部服务")
@@ -3474,8 +3435,8 @@ struct WeChatPushSettingsView: View {
     var body: some View {
         Form {
             Section {
-                Toggle("启用微信公众号推送", isOn: $settings.enabled)
-                Text("开启后，服务器在发送 Bark 的同时，把同一条通知抄送到下面已启用的公众号渠道；Bark 仍是主通道。")
+                Toggle("微信公众号推送总开关", isOn: $settings.enabled)
+                Text("开启后，服务器按「远程推送」首页各板块的微信开关分别投递；微信和 Bark 互相独立，可以只开微信、也可以按板块关闭。")
                     .font(.caption).foregroundStyle(.secondary)
             } header: {
                 Text("总开关")
@@ -3556,7 +3517,7 @@ struct WeChatPushSettingsView: View {
                     Text(hub.wechatLastError).font(.caption).foregroundStyle(.red)
                 }
             } footer: {
-                Text(hub.isBound ? "配置保存在服务器推送中心，对所有设备生效。" : "请先到「设置 → 云端推送通道」绑定账号。")
+                Text(hub.isBound ? "配置保存在服务器推送中心，对所有设备生效。" : "请先到「设置 → 远程推送」绑定 BARK 账号。")
             }
         }
         .navigationTitle("微信公众号推送")

@@ -712,6 +712,8 @@ struct NotifyHubEvent: Codable, Identifiable, Equatable {
 struct NotifyHubPrefs: Codable, Equatable {
     var enabled: Bool?
     var modules: [String: Bool]?
+    /// b43：分板块微信公众号开关；缺省视为开，兼容旧服务器档案。
+    var wechatModules: [String: Bool]?
 }
 
 struct MeterTemplate: Codable, Equatable {
@@ -739,6 +741,14 @@ private struct NotifyHubResponse: Codable {
     let reason: String?
     let sent: Int?
     let total: Int?
+    let wechat: NotifyHubWechatResult?
+}
+
+private struct NotifyHubWechatResult: Codable {
+    let ok: Bool?
+    let sent: Int?
+    let skipped: Bool?
+    let error: String?
 }
 
 struct WeChatChannelConfig: Codable, Equatable {
@@ -789,6 +799,18 @@ final class NotifyHub: ObservableObject {
     var houseModuleEnabled: Bool { prefs.modules?["house"] ?? true }
     var todoModuleEnabled: Bool { prefs.modules?["todo"] ?? true }
     var businessModuleEnabled: Bool { prefs.modules?["business"] ?? true }
+
+    var meterWechatModuleEnabled: Bool { prefs.wechatModules?["meter"] ?? true }
+    var houseWechatModuleEnabled: Bool { prefs.wechatModules?["house"] ?? true }
+    var todoWechatModuleEnabled: Bool { prefs.wechatModules?["todo"] ?? true }
+    var businessWechatModuleEnabled: Bool { prefs.wechatModules?["business"] ?? true }
+
+    /// 微信公众号总开关 + 至少一个启用渠道；用于判断“只开微信”的板块能否真正远程送达。
+    var wechatReady: Bool {
+        guard wechatSettings.enabled else { return false }
+        return [wechatSettings.serverChan.enabled, wechatSettings.pushPlus.enabled,
+                wechatSettings.wxPusher.enabled, wechatSettings.miao.enabled].contains(true)
+    }
 
     /// 与电表云端值守共用同一台服务器（8082 同进程挂载 /api/notify），地址在「设置 → 云端配置」里改
     var endpoint: String {
@@ -964,7 +986,7 @@ final class NotifyHub: ObservableObject {
 
     @MainActor
     func saveWeChatSettings(_ s: WeChatPushSettings) async -> String? {
-        guard isBound else { return "请先在「云端推送通道」绑定账号" }
+        guard isBound else { return "请先在「远程推送」绑定账号" }
         busy = true; defer { busy = false }
         do {
             let obj = try await requestRaw("wechat", method: "POST", body: weChatBody(s))
@@ -979,7 +1001,7 @@ final class NotifyHub: ObservableObject {
 
     @MainActor
     func testWeChat() async -> String? {
-        guard isBound else { return "请先在「云端推送通道」绑定账号" }
+        guard isBound else { return "请先在「远程推送」绑定账号" }
         busy = true; defer { busy = false }
         do {
             let obj = try await requestRaw("wechat/test", method: "POST")
@@ -1075,7 +1097,12 @@ final class NotifyHub: ObservableObject {
             let obj = try await request("test", method: "POST", body: [:])
             let total = obj.total ?? 0
             let sent = obj.sent ?? 0
+            let wechatSent = (obj.wechat?.ok == true) ? (obj.wechat?.sent ?? 0) : 0
             if total == 0 {
+                if wechatSent > 0 {
+                    await refreshMe()
+                    return "已通过微信公众号投递 \(wechatSent) 个渠道；Bark 暂无设备"
+                }
                 switch obj.reason {
                 case "no_device": return "账号下还没有可用设备，请先绑定本机 Bark"
                 case "user_disabled": return "通道总开关已关闭，请先打开开关"
@@ -1086,7 +1113,12 @@ final class NotifyHub: ObservableObject {
             }
             if sent > 0 {
                 await refreshMe()
-                return "已投递 \(sent)/\(total) 台设备，请查看 iPhone 通知（仅你本人设备接收）"
+                let wx = wechatSent > 0 ? "；微信公众号 \(wechatSent) 个渠道" : ""
+                return "已投递 \(sent)/\(total) 台设备\(wx)，请查看通知（仅你本人设备接收）"
+            }
+            if wechatSent > 0 {
+                await refreshMe()
+                return "Bark 未投出（0/\(total)），但微信公众号已投递 \(wechatSent) 个渠道"
             }
             await refreshMe()
             return "投递失败（0/\(total)），请检查手机 Bark App 的服务器配置与通知权限"
@@ -1095,12 +1127,16 @@ final class NotifyHub: ObservableObject {
         }
     }
 
-    /// 总开关 / 电表 / 房源 / 待办 / 经营模块开关；先乐观更新再以服务器档案为准回滚
+    /// 总开关 / Bark 板块 / 微信板块开关；先乐观更新再以服务器档案为准回滚
     func updatePrefs(channelEnabled: Bool? = nil,
                      meterEnabled: Bool? = nil,
                      houseEnabled: Bool? = nil,
                      todoEnabled: Bool? = nil,
-                     businessEnabled: Bool? = nil) async {
+                     businessEnabled: Bool? = nil,
+                     meterWechatEnabled: Bool? = nil,
+                     houseWechatEnabled: Bool? = nil,
+                     todoWechatEnabled: Bool? = nil,
+                     businessWechatEnabled: Bool? = nil) async {
         var body: [String: Any] = [:]
         if let channelEnabled {
             body["enabled"] = channelEnabled
@@ -1116,6 +1152,17 @@ final class NotifyHub: ObservableObject {
             var current = prefs.modules ?? [:]
             for (key, value) in modules { current[key] = value }
             prefs.modules = current
+        }
+        var wechatModules: [String: Bool] = [:]
+        if let meterWechatEnabled { wechatModules["meter"] = meterWechatEnabled }
+        if let houseWechatEnabled { wechatModules["house"] = houseWechatEnabled }
+        if let todoWechatEnabled { wechatModules["todo"] = todoWechatEnabled }
+        if let businessWechatEnabled { wechatModules["business"] = businessWechatEnabled }
+        if !wechatModules.isEmpty {
+            body["wechatModules"] = wechatModules
+            var current = prefs.wechatModules ?? [:]
+            for (key, value) in wechatModules { current[key] = value }
+            prefs.wechatModules = current
         }
         guard !body.isEmpty else { return }
         do {

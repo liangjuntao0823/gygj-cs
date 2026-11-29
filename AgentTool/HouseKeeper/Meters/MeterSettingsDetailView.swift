@@ -54,7 +54,7 @@ struct MeterSettingsDetailView: View {
             } header: {
                 Text("查询链接")
             } footer: {
-                Text("从微信复制电表缴费页链接粘贴到这里，App 会解析 openId 作为查询身份。换微信后需更换链接（openId 随微信账号变化）。链接默认仅保存在本机；若开启下方「云端轮询」，查询链接与 openId、电表清单会同步到你自己配置的服务器，用于服务器云端定时轮询（频率可在下方自行设置）；查出来的告警是否推送到手机，由设置一级菜单「云端推送」里的电表通知开关控制。")
+                Text("从微信复制电表缴费页链接粘贴到这里，App 会解析 openId 作为查询身份。换微信后需更换链接（openId 随微信账号变化）。链接默认仅保存在本机；若开启下方「云端轮询」，查询链接与 openId、电表清单会同步到你自己配置的服务器，用于服务器云端定时轮询（频率可在下方自行设置）；查出来的告警是否推送到手机，由「设置 → 远程推送」里的电表 BARK / 微信双开关控制。")
             }
 
             Section {
@@ -93,7 +93,7 @@ struct MeterSettingsDetailView: View {
             } header: {
                 Text("预警")
             } footer: {
-                Text("刷新后剩余电量低于阈值的房号在列表标红，拉闸房号同样标红。低电量/拉闸告警由服务器云端轮询经 Bark 推送（在「设置 → 云端推送 → 电表推送」开关）；App 无法常驻后台，不再使用本机本地通知，避免漏报和重复弹。")
+                Text("刷新后剩余电量低于阈值的房号在列表标红，拉闸房号同样标红。低电量/拉闸告警由服务器云端轮询按通道推送（在「设置 → 远程推送 → 电表推送」的 BARK / 微信开关）；App 无法常驻后台，不再使用本机本地通知，避免漏报和重复弹。")
             }
 
             Section {
@@ -230,7 +230,7 @@ private struct MeterCloudWatchSection: View {
         } header: {
             Text("云端轮询（测试）")
         } footer: {
-            Text("这个开关只决定服务器要不要按间隔替你查询电表（查询链接/openId、阈值、间隔与电表清单会自动同步；开启时进电表首页自动拉取云端快照，关闭后保持纯手动刷新）。查出来的告警要不要推送到手机，统一到「设置 → 云端推送」里控制；服务器授权统一在「设置 → 账号与服务器」里填写。")
+            Text("这个开关只决定服务器要不要按间隔替你查询电表（查询链接/openId、阈值、间隔与电表清单会自动同步；开启时进电表首页自动拉取云端快照，关闭后保持纯手动刷新）。查出来的告警要不要推送到手机，统一到「设置 → 远程推送」里控制；服务器授权统一在「设置 → 账号与服务器」里填写。")
         }
         .onAppear {
             tokenSaved = sync.hasToken
@@ -351,20 +351,19 @@ struct NotifyHubSettingsView: View {
                         .foregroundColor(.themeAccentDark)
                 }
             } footer: {
-                Text("推送通道与电表云端轮询共用同一台服务器，地址在「设置 → 账号与服务器」统一修改。通道按账号隔离：服务器只把事件发到该账号绑定的手机，将来多人使用也不会互推；各业务模块的通知开关在「设置 → 云端推送」首页。")
+                Text("推送通道与电表云端轮询共用同一台服务器，地址在「设置 → 账号与服务器」统一修改。通道按账号隔离：服务器只把事件发到该账号绑定的手机，将来多人使用也不会互推；各业务模块与微信公众号的双开关在「设置 → 远程推送」首页。")
             }
 
             if !hub.isBound {
                 bindSection
             } else {
                 accountSection
-                switchSection
                 devicesSection
                 testSection
                 eventsSection
             }
         }
-        .navigationTitle("云端推送通道")
+        .navigationTitle("BARK 推送设置")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             codeInput = hub.cachedEnrollCode()
@@ -481,26 +480,6 @@ struct NotifyHubSettingsView: View {
             }
         } header: {
             Text("我的推送账号")
-        }
-    }
-
-    // MARK: 开关
-
-    private var switchSection: some View {
-        Section {
-            Toggle("启用云端推送通道（总开关）", isOn: Binding(
-                get: { hub.channelEnabled },
-                set: { on in
-                    Task {
-                        await hub.updatePrefs(channelEnabled: on)
-                        TodoReminderSync.shared.refresh(modelContext: modelContext)
-                    }
-                }
-            ))
-        } header: {
-            Text("通道总开关")
-        } footer: {
-            Text("关闭后服务器不再向你的设备推送任何模块通知，也不会回退到服务器全局 Key。电表等业务模块的独立通知开关在「设置 → 云端推送」首页；后续到期提醒、收租提醒等也会加到那里。")
         }
     }
 
@@ -703,9 +682,9 @@ struct NotifyHubSettingsView: View {
     }
 }
 
-// MARK: - 一级菜单「云端推送」（b206）
-// 统一通知设置首页：本页只放“收不收业务通知”的模块开关（电表 / 待办 / 房源，后续扩展到期/收租）；
-// Bark 绑定、多设备、通道总开关、通道测试与最近投递记录收进二级页 NotifyHubSettingsView。
+// MARK: - 一级菜单「远程推送」（b43）
+// 统一通知设置首页：顶部总开关 + BARK/微信通道入口 + 各板块双开关（电表 / 待办 / 房源，后续扩展到期/收租）；
+// Bark 绑定、多设备、通道测试与最近投递记录收进三级页 NotifyHubSettingsView；总开关在本页顶部。
 // 注意与「电表监控设置 → 云端轮询」的分工：轮询开关决定服务器查不查电表，本页开关决定查出来的告警推不推到手机。
 
 struct CloudPushSettingsView: View {
@@ -716,86 +695,123 @@ struct CloudPushSettingsView: View {
         Form {
             Section {
                 Toggle(isOn: Binding(
-                    get: { hub.meterModuleEnabled },
-                    set: { on in Task { await hub.updatePrefs(meterEnabled: on) } }
-                )) {
-                    Label("电表推送", systemImage: "bolt.fill")
-                        .font(.system(size: 14))
-                }
-                .disabled(!hub.isBound || !hub.channelEnabled)
-
-                Toggle(isOn: Binding(
-                    get: { hub.todoModuleEnabled },
+                    get: { hub.channelEnabled },
                     set: { on in
                         Task {
-                            await hub.updatePrefs(todoEnabled: on)
-                            // 开关切换后立即重算：开则未来待办交给服务器 Bark，关则本机本地通知兜底
+                            await hub.updatePrefs(channelEnabled: on)
                             TodoReminderSync.shared.refresh(modelContext: modelContext)
-                        }
-                    }
-                )) {
-                    Label("待办提醒", systemImage: "checklist")
-                        .font(.system(size: 14))
-                }
-                .disabled(!hub.isBound || !hub.channelEnabled)
-
-                Toggle(isOn: Binding(
-                    get: { hub.businessModuleEnabled },
-                    set: { on in
-                        Task {
-                            await hub.updatePrefs(businessEnabled: on)
-                            // 经营数据仍只在本机：开关切换后立即重算提醒清单，
-                            // 开则未来提醒交给服务器 Bark，关则本机本地通知兜底。
                             BusinessReminderSync.shared.refresh(modelContext: modelContext)
                         }
                     }
                 )) {
-                    Label("经营提醒", systemImage: "calendar.badge.clock")
-                        .font(.system(size: 14))
+                    Label("远程推送总开关", systemImage: "bell.badge.fill")
+                        .font(.system(size: 14, weight: .semibold))
                 }
-                .disabled(!hub.isBound || !hub.channelEnabled)
-
-                Toggle(isOn: Binding(
-                    get: { hub.houseModuleEnabled },
-                    set: { on in Task { await hub.updatePrefs(houseEnabled: on) } }
-                )) {
-                    Label("房源推送", systemImage: "building.2.fill")
-                        .font(.system(size: 14))
-                }
-                .disabled(!hub.isBound || !hub.channelEnabled)
+                .disabled(!hub.isBound)
             } header: {
-                Text("通知开关")
+                Text("总开关")
             } footer: {
-                Text([meterFooter, todoFooter, businessFooter, houseFooter].joined(separator: "\n\n"))
+                Text(hub.isBound
+                     ? "关闭后 Bark 与微信公众号都不再发送任何板块通知；单个板块的 BARK / 微信开关只停对应通道，互不影响。"
+                     : "先到下方「推送通道」绑定 Bark 账号，绑定后总开关才可操作。")
             }
 
             Section {
-                HStack {
-                    Label("推送通道", systemImage: "antenna.radiowaves.left.and.right")
-                        .font(.system(size: 13))
-                    Spacer()
-                    if hub.isBound {
-                        Text(channelSummary)
-                            .font(.system(size: 11))
-                            .foregroundColor(.themeAccentDark)
-                            .lineLimit(1)
-                    } else {
-                        Text("未绑定")
-                            .font(.system(size: 12))
-                            .foregroundColor(.red)
-                    }
-                }
                 NavigationLink {
                     NotifyHubSettingsView()
                 } label: {
-                    Label(hub.isBound ? "通道账号、设备、测试与投递记录" : "绑定 Bark 推送通道",
-                          systemImage: "bell.badge.fill")
-                        .font(.system(size: 13, weight: .semibold))
+                    Label {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("BARK 推送设置")
+                            Text(barkSummary)
+                                .font(.caption2)
+                                .foregroundStyle(hub.isBound ? Color.secondary : Color.red)
+                        }
+                    } icon: {
+                        Image(systemName: "bell.badge.fill")
+                    }
+                }
+                NavigationLink {
+                    WeChatPushSettingsView()
+                } label: {
+                    Label {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("微信公众号推送设置")
+                            Text(wechatSummary)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    } icon: {
+                        Image(systemName: "message.badge.filled.fill")
+                    }
                 }
             } header: {
                 Text("推送通道")
             } footer: {
-                Text("通道按账号隔离，事件只投到本账号绑定的手机；首次使用先进入上方绑定 Bark 首页推送链接。电表“要不要服务器轮询查询”在「电表监控设置 → 云端轮询」里控制，与本页“要不要接收通知”相互独立。到期、收租等提醒后续也会加到本页的独立开关。")
+                Text("Bark 与微信公众号是两条独立通道，可以同时开、只开一条，或按板块分别关闭。")
+            }
+
+            Section {
+                moduleRow("电表推送", icon: "bolt.fill",
+                          bark: Binding(
+                            get: { hub.meterModuleEnabled },
+                            set: { on in Task { await hub.updatePrefs(meterEnabled: on) } }
+                          ),
+                          wechat: Binding(
+                            get: { hub.meterWechatModuleEnabled },
+                            set: { on in Task { await hub.updatePrefs(meterWechatEnabled: on) } }
+                          ))
+                moduleRow("待办提醒", icon: "checklist",
+                          bark: Binding(
+                            get: { hub.todoModuleEnabled },
+                            set: { on in
+                                Task {
+                                    await hub.updatePrefs(todoEnabled: on)
+                                    TodoReminderSync.shared.refresh(modelContext: modelContext)
+                                }
+                            }
+                          ),
+                          wechat: Binding(
+                            get: { hub.todoWechatModuleEnabled },
+                            set: { on in
+                                Task {
+                                    await hub.updatePrefs(todoWechatEnabled: on)
+                                    TodoReminderSync.shared.refresh(modelContext: modelContext)
+                                }
+                            }
+                          ))
+                moduleRow("经营提醒", icon: "calendar.badge.clock",
+                          bark: Binding(
+                            get: { hub.businessModuleEnabled },
+                            set: { on in
+                                Task {
+                                    await hub.updatePrefs(businessEnabled: on)
+                                    BusinessReminderSync.shared.refresh(modelContext: modelContext)
+                                }
+                            }
+                          ),
+                          wechat: Binding(
+                            get: { hub.businessWechatModuleEnabled },
+                            set: { on in
+                                Task {
+                                    await hub.updatePrefs(businessWechatEnabled: on)
+                                    BusinessReminderSync.shared.refresh(modelContext: modelContext)
+                                }
+                            }
+                          ))
+                moduleRow("房源推送", icon: "building.2.fill",
+                          bark: Binding(
+                            get: { hub.houseModuleEnabled },
+                            set: { on in Task { await hub.updatePrefs(houseEnabled: on) } }
+                          ),
+                          wechat: Binding(
+                            get: { hub.houseWechatModuleEnabled },
+                            set: { on in Task { await hub.updatePrefs(houseWechatEnabled: on) } }
+                          ))
+            } header: {
+                Text("板块通知开关")
+            } footer: {
+                Text(moduleFooter)
             }
 
             Section {
@@ -818,62 +834,74 @@ struct CloudPushSettingsView: View {
             }
             .disabled(!hub.isBound)
         }
-        .navigationTitle("云端推送")
+        .navigationTitle("远程推送")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
-            if hub.isBound {
-                Task {
-                    await hub.refreshMe()
-                    TodoReminderSync.shared.refresh(modelContext: modelContext)
-                }
+            guard hub.isBound else { return }
+            Task {
+                await hub.refreshMe()
+                await hub.fetchWeChatSettings()
+                TodoReminderSync.shared.refresh(modelContext: modelContext)
+                BusinessReminderSync.shared.refresh(modelContext: modelContext)
             }
         }
     }
 
-    private var channelSummary: String {
+    /// 每个板块一行，右侧并排两个独立开关：BARK 与微信公众号。
+    private func moduleRow(_ title: String, icon: String,
+                           bark: Binding<Bool>, wechat: Binding<Bool>) -> some View {
+        HStack(spacing: 10) {
+            Label(title, systemImage: icon)
+                .font(.system(size: 14))
+            Spacer(minLength: 8)
+            channelToggle("BARK", isOn: bark, enabled: hub.isBound && hub.channelEnabled)
+            channelToggle("微信", isOn: wechat, enabled: hub.isBound && hub.channelEnabled)
+        }
+    }
+
+    private func channelToggle(_ label: String, isOn: Binding<Bool>, enabled: Bool) -> some View {
+        VStack(spacing: 0) {
+            Toggle("", isOn: isOn)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .disabled(!enabled)
+                .accessibilityLabel("\(label)推送")
+            Text(label)
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundColor(enabled ? .secondary : .secondary.opacity(0.45))
+        }
+        .frame(width: 44)
+    }
+
+    private var barkSummary: String {
+        guard hub.isBound else { return "未绑定 · 点此绑定 Bark 账号" }
         let name = hub.username.isEmpty ? "已绑定" : hub.username
-        let state = hub.channelEnabled ? "总开关开" : "总开关关"
-        return "\(name) · \(hub.devices.count) 台设备 · \(state)"
+        return "\(name) · \(hub.devices.count) 台设备 · \(hub.channelEnabled ? "总开关开" : "总开关关")"
     }
 
-    private var meterFooter: String {
-        if !hub.isBound {
-            return "请先在下方「推送通道」绑定 Bark，绑定成功后才能接收电表告警。"
-        }
-        if !hub.channelEnabled {
-            return "推送通道总开关已关闭；请先到下方「通道账号、设备、测试与投递记录」打开总开关，再设置电表推送。"
-        }
-        return "控制服务器云端轮询产生的低电量、拉闸、值守告警是否推送到本账号设备。关闭后服务器仍会按「电表监控设置 → 云端轮询」的开关与间隔查询并更新云端快照，但不发通知；重新打开即恢复推送。"
+    private var wechatSummary: String {
+        guard hub.isBound else { return "未绑定服务器，绑定后可配置" }
+        let s = hub.wechatSettings
+        if !s.enabled { return "未开启 · 点此配置" }
+        let count = [s.serverChan.enabled, s.pushPlus.enabled,
+                     s.wxPusher.enabled, s.miao.enabled].filter { $0 }.count
+        return count == 0 ? "已开启 · 尚未选渠道" : "已开启 · \(count) 个渠道"
     }
 
-    private var todoFooter: String {
+    private var moduleFooter: String {
         if !hub.isBound {
-            return "待办提醒：未绑定 Bark 时由本机本地通知提醒；绑定并打开本开关后，未来待办改由服务器经 Bark 推送，本机不再重复排未来通知。"
+            return "请先绑定 BARK 推送通道；微信公众号也使用同一个服务器账号。"
         }
         if !hub.channelEnabled {
-            return "待办提醒：推送通道总开关已关闭，当前由本机本地通知兜底。"
+            return "远程推送总开关已关闭，BARK 与微信两列开关暂不可操作；先打开顶部总开关。"
         }
-        return "待办提醒：开启后，未来待办到点由服务器经 Bark 推送，本机不再为同一条未来待办排本地通知，避免 Bark 与公寓管家各弹一次；服务器不可达/未绑定时自动回退本机本地通知，已过点的待办仍保留本机每小时兜底。"
-    }
-
-    private var businessFooter: String {
-        if !hub.isBound {
-            return "经营提醒：未绑定 Bark 时由本机本地通知提醒；绑定并打开本开关后，收租、包租付租与租期到期提醒改由服务器经 Bark 推送，本机不再重复排未来通知。"
+        var text = "每行右侧两个开关互相独立：BARK 关掉只停 Bark 手机通知，微信关掉只停公众号；可以只开其中一条。"
+        if !hub.wechatSettings.enabled {
+            text += "\n微信公众号总开关当前未开启，微信列即使打开也不会实际发送，先点「微信公众号推送设置」启用并选择渠道。"
         }
-        if !hub.channelEnabled {
-            return "经营提醒：推送通道总开关已关闭，当前由本机本地通知兜底。"
-        }
-        return "经营提醒：开启后，本机只把提醒清单（房号、文案、到点时间）上报服务器，经营台账仍只存本机、不上传；服务器按到点时间经 Bark 推送。租期到期为到期前 35 天起每 5 天一次；收租/包租付租保持提前 3 天起每日。服务器不可达/未绑定时自动回退本机本地通知。"
-    }
-
-    private var houseFooter: String {
-        if !hub.isBound {
-            return "房源推送：需先绑定 Bark；绑定后服务器才能把房源动作推送到本账号其他设备。"
-        }
-        if !hub.channelEnabled {
-            return "房源推送：推送通道总开关已关闭；本机房源操作仍由公寓管家本地通知提示，其他设备不会收到 Bark。"
-        }
-        return "房源推送：本机改房源仍由公寓管家本地通知提示；服务器会按本机安装标识排除本机，只把动作推给本账号的其他设备，避免同一动作本机弹两次。关闭后其他设备不再收房源 Bark，房源同步本身不受影响。"
+        text += "\n电表“服务器要不要轮询查询”仍在「电表监控设置 → 云端轮询」，与本页通知开关相互独立。"
+        return text
     }
 }
 
