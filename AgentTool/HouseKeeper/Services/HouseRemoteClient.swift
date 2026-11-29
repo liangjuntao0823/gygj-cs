@@ -325,6 +325,27 @@ final class HouseRemoteClient {
         return (data, http)
     }
 
+    /// b42：SSE 长连接请求。服务端 60 秒心跳，客户端超时设 120 秒，
+    /// 心跳丢了也不会因为 URLRequest 默认 60 秒被提前掐断。
+    func makeEventStreamRequest(since: Int?) -> URLRequest? {
+        guard let base = URL(string: endpoint) else { return nil }
+        var comps = URLComponents()
+        comps.path = "/api/house/events"
+        if let since, since > 0 {
+            comps.queryItems = [URLQueryItem(name: "since", value: String(since))]
+        }
+        guard let url = comps.url(relativeTo: base) else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 120
+        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        if let t = token, !t.isEmpty {
+            req.setValue("Bearer \(t)", forHTTPHeaderField: "Authorization")
+        }
+        return req
+    }
+
     private func decode<T: Decodable>(_ type: T.Type, data: Data) throws -> T {
         try JSONDecoder().decode(type, from: data)
     }

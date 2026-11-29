@@ -23,6 +23,14 @@ MODULES: list[dict[str, str]] = [
     {"key": "todo", "name": "待办提醒", "desc": "待办事项到点提醒"},
 ]
 
+# b42：用户身份三档。当前只用于定向推送分组，不做任何功能权限限制。
+ROLES: list[dict[str, str]] = [
+    {"key": "admin", "name": "管理员"},
+    {"key": "normal", "name": "普通用户"},
+    {"key": "single", "name": "单一用户"},
+]
+ROLE_KEYS = {r["key"] for r in ROLES}
+
 
 def _mask(t: str, head: int = 6, tail: int = 4) -> str:
     t = str(t or "")
@@ -33,6 +41,11 @@ def _mask(t: str, head: int = 6, tail: int = 4) -> str:
 
 def _enabled(v: Any, default: bool = True) -> bool:
     return default if v is None else bool(v)
+
+
+def _role(user: Any) -> str:
+    value = str((user or {}).get("role") or "normal") if isinstance(user, dict) else "normal"
+    return value if value in ROLE_KEYS else "normal"
 
 
 class PushConsole:
@@ -140,6 +153,7 @@ class PushConsole:
                 "userToken": str(token),
                 "tokenMasked": _mask(str(token)),
                 "username": str(user.get("username") or ""),
+                "role": _role(user),
                 "enabled": user_enabled,
                 "modules": user_modules,
                 "houseAccess": bool(house_access),
@@ -152,6 +166,7 @@ class PushConsole:
         return {
             "ok": True,
             "modules": catalog,
+            "roles": ROLES,
             "summary": {
                 "users": len(items),
                 "devices": total_devices,
@@ -259,6 +274,40 @@ class PushConsole:
         return {"ok": changed > 0, "tenant": _mask(full),
                 "houseAccess": bool(enabled), "changed": changed,
                 "error": None if changed else "update_failed"}
+
+    # ---- b42：用户身份（仅用于定向推送分组，不做权限限制）----
+    def set_user_role(self, token: str, role: str) -> dict[str, Any]:
+        if self.hub is None:
+            return {"ok": False, "error": "notify_hub_unavailable"}
+        role = str(role or "").strip()
+        if role not in ROLE_KEYS:
+            return {"ok": False, "error": "bad_role"}
+        token = str(token or "")
+        with self.hub.store.lock:
+            doc = self.hub.store.doc()
+            user = doc.get("users", {}).get(token)
+            if not isinstance(user, dict):
+                return {"ok": False, "error": "unknown_user"}
+            user["role"] = role
+            user["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+            self.hub.store.save(doc)
+        return {"ok": True, "userToken": _mask(token), "role": role}
+
+    # ---- b42：定向推送 / 服务器备份完成通知 ----
+    def backup_notify_settings(self) -> dict[str, Any]:
+        if self.hub is None:
+            return {"ok": False, "error": "notify_hub_unavailable"}
+        return self.hub.backup_notify_settings()
+
+    def save_backup_notify(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.hub is None:
+            return {"ok": False, "error": "notify_hub_unavailable"}
+        return self.hub.set_backup_notify_settings(payload)
+
+    def send_backup_notice(self, item: dict[str, Any], test: bool = False) -> dict[str, Any]:
+        if self.hub is None:
+            return {"ok": False, "error": "notify_hub_unavailable"}
+        return self.hub.send_backup_notice(item, test=test)
 
 
     # ---- b41：全局事件文案 / Bark 分组图标 / 指定设备通知 ----

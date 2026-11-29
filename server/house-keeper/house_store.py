@@ -385,6 +385,11 @@ class HouseStore:
             ")").fetchone()
         return int(row["m"] or 0)
 
+    def top_revision(self) -> int:
+        """b42：SSE 长连接读取当前全库最高修订号。"""
+        with self._lock:
+            return self._top_revision(self._conn)
+
     def list_houses(self, since: int | None = None,
                     include_deleted: bool = False,
                     offset: int = 0, limit: int | None = None,

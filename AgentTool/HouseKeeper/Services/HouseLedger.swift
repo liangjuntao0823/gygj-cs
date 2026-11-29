@@ -346,14 +346,24 @@ enum HouseLedgerStore {
         defer { Task { await HouseLedgerSyncGate.shared.end(roomKey) } }
         let pending = pendingEvents(roomKey: roomKey)
         guard !pending.isEmpty else { clearDirty(roomKey); return }
+        // b42：账本上行统一挂任务中心；成功/失败都在任务中心可见。
+        let taskID = await MainActor.run {
+            SyncTaskCenter.shared.begin(kind: .pushUp, title: "上传账本",
+                                        roomKeys: [roomKey], total: pending.count,
+                                        note: "准备上传 \(pending.count) 条账本")
+        }
         var uploaded: [HouseLedgerEvent] = []
         var failed = false
-        for ev in pending {
+        for (idx, ev) in pending.enumerated() {
             do {
                 try await HouseRepository.shared.appendLedger(roomKey: roomKey, event: ev)
                 uploaded.append(ev)
             } catch {
                 failed = true
+            }
+            await MainActor.run {
+                SyncTaskCenter.shared.advance(id: taskID, done: idx + 1,
+                                              note: "已处理 \(idx + 1)/\(pending.count)")
             }
         }
         if !uploaded.isEmpty {
@@ -362,8 +372,16 @@ enum HouseLedgerStore {
         }
         if failed {
             markDirty(roomKey)
+            await MainActor.run {
+                SyncTaskCenter.shared.finish(id: taskID, success: false,
+                                             failure: "\(roomKey) 有账本没传上，点重试")
+            }
         } else {
             clearDirty(roomKey)
+            await MainActor.run {
+                SyncTaskCenter.shared.finish(id: taskID, success: true,
+                                             note: "已上传 \(uploaded.count) 条账本")
+            }
         }
     }
 

@@ -2328,6 +2328,16 @@ struct DefaultsSettingsPage: View {
 // MARK: 组 5 外部服务
 struct ServicesSettingsPage: View {
     @EnvironmentObject private var meterStore: MeterStore
+    @ObservedObject private var hub = NotifyHub.shared
+
+    private var weChatStatusText: String {
+        guard hub.isBound else { return "未绑定服务器，绑定后可配置" }
+        let s = hub.wechatSettings
+        if !s.enabled { return "未开启（Bark 仍是主通道）" }
+        let count = [s.serverChan.enabled, s.pushPlus.enabled,
+                     s.wxPusher.enabled, s.miao.enabled].filter { $0 }.count
+        return count == 0 ? "已开启 · 尚未选渠道" : "已开启 · \(count) 个渠道"
+    }
 
     var body: some View {
         Form {
@@ -2374,10 +2384,25 @@ struct ServicesSettingsPage: View {
                         Image(systemName: "sparkles")
                     }
                 }
+                // b42：微信公众号推送入口（此前只存在于旧版 servicesSection，当前导航里看不到）
+                NavigationLink {
+                    WeChatPushSettingsView()
+                } label: {
+                    Label {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("微信公众号推送")
+                            Text(weChatStatusText)
+                                .font(.caption2)
+                                .foregroundStyle(hub.wechatSettings.enabled ? Color.secondary : Color.secondary)
+                        }
+                    } icon: {
+                        Image(systemName: "message.badge.filled.fill")
+                    }
+                }
             } header: {
                 Text("外部服务")
             } footer: {
-                Text("电表监控只读取展示电量（充值仍走官方页面）；安居客后台只读抓取推广房源、不做发布；AI 助手走你自己的火山方舟 Key——Key 只存本机钥匙串，不上传、不随备份上传。")
+                Text("电表监控只读取展示电量（充值仍走官方页面）；安居客后台只读抓取推广房源、不做发布；AI 助手走你自己的火山方舟 Key——Key 只存本机钥匙串，不上传、不随备份上传；微信公众号推送作为 Bark 的补充通道，不替代 Bark。")
             }
         }
         .navigationTitle("外部服务")

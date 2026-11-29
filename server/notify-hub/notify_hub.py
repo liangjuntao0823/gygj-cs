@@ -802,11 +802,25 @@ class HubRuntime:
         raw = d.get("adminPush") if isinstance(d.get("adminPush"), dict) else {}
         templates = raw.get("templates") if isinstance(raw.get("templates"), dict) else {}
         group_icons = raw.get("groupIcons") if isinstance(raw.get("groupIcons"), dict) else {}
+        backup = raw.get("backupNotify") if isinstance(raw.get("backupNotify"), dict) else {}
+        raw_tokens = backup.get("userTokens") if isinstance(backup.get("userTokens"), list) else []
+        tokens: list[str] = []
+        for t in raw_tokens:
+            s = str(t or "").strip()
+            if s and s not in tokens:
+                tokens.append(s)
         return {
             "templates": {str(k): v for k, v in templates.items() if isinstance(v, dict)},
             "groupMode": str(raw.get("groupMode") or "module"),
             "icon": str(raw.get("icon") or ""),
             "groupIcons": {str(k): str(v) for k, v in group_icons.items()},
+            "backupNotify": {
+                "enabled": bool(backup.get("enabled")),
+                "userTokens": tokens[:50],
+                "title": str(backup.get("title") or "服务器数据备份完成")[:120],
+                "body": str(backup.get("body")
+                            or "备份文件：{file}\n房屋 {houses} 套｜账本 {ledger} 条｜媒体 {media} 个\n时间：{time}")[:1000],
+            },
         }
 
     @staticmethod
@@ -899,7 +913,9 @@ class HubRuntime:
                 ("todo:reminder", "todo", "reminder", "待办提醒"),
                 ("business:rent", "business", "rent", "收租提醒"),
                 ("business:expiry", "business", "expiry", "租期到期提醒"),
-                ("business:payout", "business", "payout", "包租付租提醒")):
+                ("business:payout", "business", "payout", "包租付租提醒"),
+                ("system:backup", "system", "backup", "服务器备份"),
+                ("system:admin_custom", "system", "admin_custom", "管理员通知")):
             seen.setdefault(key, {"key": key, "module": module, "event": event,
                                   "title": title, "body": "{body}"})
         settings = self._admin_push(doc)
@@ -943,6 +959,81 @@ class HubRuntime:
         body = str(body or "").strip()[:1000]
         return self.dispatch(user_token, "system", "admin_custom", title, body,
                              data={"admin": True}, device_ids=device_ids)
+
+    # ---- b42：服务器备份完成通知（按用户在后台选定接收人）----
+    def backup_notify_settings(self) -> dict[str, Any]:
+        return {"ok": True, "settings": self._admin_push().get("backupNotify")}
+
+    def set_backup_notify_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            return {"ok": False, "error": "bad_request"}
+        with self.store.lock:
+            d = self.store.doc()
+            old = self._admin_push(d)
+            current = dict(old.get("backupNotify") or {})
+            if "enabled" in payload:
+                current["enabled"] = bool(payload.get("enabled"))
+            if isinstance(payload.get("userTokens"), list):
+                current["userTokens"] = [str(x) for x in payload.get("userTokens")][:50]
+            if "title" in payload:
+                current["title"] = str(payload.get("title") or "")[:120]
+            if "body" in payload:
+                current["body"] = str(payload.get("body") or "")[:1000]
+            old["backupNotify"] = current
+            d["adminPush"] = old
+            self.store.save(d)
+        return {"ok": True, "settings": self._admin_push().get("backupNotify")}
+
+    def send_backup_notice(self, item: dict[str, Any], test: bool = False) -> dict[str, Any]:
+        """按后台配置给选中的用户名下发“服务器备份完成”。
+
+        手动备份、每日 03:00 自动备份都会调用；未启用/未选人时不发，绝不群发。
+        返回逐用户结果，后台可直接展示。
+        """
+        settings = self._admin_push().get("backupNotify") or {}
+        if not settings.get("enabled"):
+            return {"ok": False, "reason": "disabled", "sent": 0, "total": 0, "results": []}
+        tokens = [str(t) for t in (settings.get("userTokens") or []) if str(t)]
+        if not tokens:
+            return {"ok": False, "reason": "no_recipient", "sent": 0, "total": 0, "results": []}
+        doc = self.store.doc()
+        users = doc.get("users") if isinstance(doc.get("users"), dict) else {}
+        valid = [t for t in tokens if isinstance(users.get(t), dict)]
+        if not valid:
+            return {"ok": False, "reason": "unknown_user", "sent": 0, "total": 0, "results": []}
+        name = str((item or {}).get("name") or "")
+        size = int((item or {}).get("sizeBytes") or (item or {}).get("size") or 0)
+        size_text = f"{size / 1048576:.2f} MB" if size >= 1048576 else f"{size / 1024:.0f} KB"
+        stats = (item or {}).get("stats") if isinstance((item or {}).get("stats"), dict) else {}
+        vars_map = {
+            "file": name or "（未知文件）",
+            "size": size_text if size else "—",
+            "houses": str(stats.get("houses", "—")),
+            "ledger": str(stats.get("ledger_events", "—")),
+            "media": str(stats.get("media_refs", "—")),
+            "rows": str(stats.get("rows", "—")),
+            "time": time_string(),
+            "mode": "测试" if test else ("自动" if (item or {}).get("auto") else "手动"),
+        }
+        title = render_text(str(settings.get("title") or ""), vars_map)[:120]
+        body = render_text(str(settings.get("body") or ""), vars_map)[:1000]
+        if test:
+            title = ("【测试】" + title)[:120]
+        results: list[dict[str, Any]] = []
+        sent = 0
+        for token in valid:
+            try:
+                res = self.dispatch(token, "system", "backup", title, body,
+                                    data={"backup": name, "test": bool(test)})
+            except Exception as e:  # 单个用户失败不影响其他接收人
+                res = {"ok": False, "reason": "exception", "error": str(e)}
+            results.append({"token": token[:8] + "…", "ok": bool(res.get("ok")),
+                            "sent": int(res.get("sent") or 0),
+                            "reason": str(res.get("reason") or "")})
+            if res.get("ok"):
+                sent += 1
+        return {"ok": sent > 0, "sent": sent, "total": len(valid),
+                "title": title, "body": body, "results": results}
 
     def broadcast(self, module: str, event_type: str, title: str, body: str,
                   exclude_device_id: str = "", data: dict[str, Any] | None = None,

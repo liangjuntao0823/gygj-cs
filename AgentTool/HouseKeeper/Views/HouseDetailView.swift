@@ -906,7 +906,7 @@ struct HouseDetailView: View {
         if HouseServerMode.ready {
             Task {
                 let records = await serverMediaRecords()
-                let download = await HouseRepository.shared.downloadMissingMedia(roomKey: roomKey, records: records)
+                let download = await HouseRepository.shared.downloadMissingMediaTask(roomKey: roomKey, records: records)
                 let files = download.files
                 await MainActor.run {
                     for f in files {
@@ -959,7 +959,7 @@ struct HouseDetailView: View {
         Task {
             if HouseServerMode.ready {
                 let records = house.mediaItems.map { ($0.fileName, $0.kind) }
-                let download = await HouseRepository.shared.downloadMissingMedia(roomKey: roomKey, records: records)
+                let download = await HouseRepository.shared.downloadMissingMediaTask(roomKey: roomKey, records: records)
                 let files = download.files
                 await MainActor.run {
                     for f in files where !house.mediaItems.contains(where: { $0.fileName == f.fileName }) {
@@ -989,7 +989,7 @@ struct HouseDetailView: View {
         Task {
             if HouseServerMode.ready {
                 let records = await serverMediaRecords()
-                let download = await HouseRepository.shared.downloadMissingMedia(roomKey: roomKey, records: records)
+                let download = await HouseRepository.shared.downloadMissingMediaTask(roomKey: roomKey, records: records)
                 let files = download.files
                 await MainActor.run {
                     for f in files {

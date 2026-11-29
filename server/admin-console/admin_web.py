@@ -341,8 +341,29 @@ def route_request(handler: Any, method: str, path: str, admin: Any) -> bool:
         _send_json(handler, 200 if res.get("ok") else 400, res)
         return True
 
+    # b42：定向推送 / 服务器备份完成通知
+    if path == PREFIX + "/api/push/backup-notify" and method == "GET":
+        _send_json(handler, 200, admin.push.backup_notify_settings())
+        return True
+    if path == PREFIX + "/api/push/backup-notify" and method == "POST":
+        body = _read_body(handler)
+        res = admin.push.save_backup_notify(body)
+        _send_json(handler, 200 if res.get("ok") else 400, res)
+        return True
+    if path == PREFIX + "/api/push/backup-notify/test" and method == "POST":
+        latest = admin.backup.list().get("items") or []
+        item = latest[0] if latest else {"name": "manual-test.db", "size": 0, "stats": {}}
+        res = admin.push.send_backup_notice(item, test=True)
+        _send_json(handler, 200 if res.get("ok") else 400, res)
+        return True
+
     rest = path[len(PREFIX + "/api/push"):]
     segs = [urllib.parse.unquote(s) for s in rest.strip("/").split("/") if s]
+    if len(segs) == 3 and segs[0] == "users" and segs[2] == "role" and method == "POST":
+        body = _read_body(handler)
+        res = admin.push.set_user_role(segs[1], body.get("role"))
+        _send_json(handler, 200 if res.get("ok") else 400, res)
+        return True
     if len(segs) == 3 and segs[0] == "users" and segs[2] == "prefs" and method == "POST":
         body = _read_body(handler)
         res = admin.push.set_user(segs[1], enabled=body.get("enabled"),
@@ -366,7 +387,14 @@ def route_request(handler: Any, method: str, path: str, admin: Any) -> bool:
         _send_json(handler, 200, admin.backup.list())
         return True
     if path == PREFIX + "/api/backup/create" and method == "POST":
-        _send_json(handler, 200, admin.backup.create())
+        res = admin.backup.create()
+        if res.get("ok"):
+            # b42：按后台“服务器数据备份通知”接收人发 Bark；未启用/未选人不发。
+            try:
+                res["notify"] = admin.push.send_backup_notice(res.get("item") or {})
+            except Exception as e:
+                res["notify"] = {"ok": False, "reason": "exception", "error": str(e)}
+        _send_json(handler, 200, res)
         return True
     rest = path[len(PREFIX + "/api/backup"):]
     segs = [urllib.parse.unquote(s) for s in rest.strip("/").split("/") if s]

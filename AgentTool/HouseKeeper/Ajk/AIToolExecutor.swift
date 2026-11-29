@@ -620,7 +620,7 @@ struct AIToolExecutor {
                 if HouseServerMode.ready {
                     do {
                         // 服务器硬删旧 key：后端级联移除账本与磁盘媒体
-                        try await HouseRepository.shared.deleteRemote(oldRoomKey)
+                        try await HouseRepository.shared.deleteRemoteTask(oldRoomKey, title: "AI改房号清理旧目录")
                     } catch {
                         BackupLogStore.log(category: "房源", action: "AI改房号清理旧目录", result: "失败",
                                           detail: "\(oldRoomKey)：\(error.localizedDescription)", cloud: false)
@@ -668,7 +668,8 @@ struct AIToolExecutor {
             SyncFailStore.clear(roomKey)
             UnreadCloudHouseStore.clear(roomKey)
             if HouseServerMode.ready {
-                try? await HouseRepository.shared.deleteRemote(roomKey)
+                // b42：统一走任务中心，失败保留可重试
+                try? await HouseRepository.shared.deleteRemoteTask(roomKey, title: "AI删除房源")
             }
             logAI(category: "房源", action: "彻底删除", result: "成功", detail: label + "（本地 + 云端）")
             return "已彻底删除房源 \(label)：本地照片视频、数据库记录、云端目录一并清除，不可恢复，时间 \(dateText(Date()))"
@@ -696,7 +697,7 @@ struct AIToolExecutor {
         // 服务器模式：走服务器权威库（HouseSyncEngine.pushHouse），不进旧对象存储账本链路
         if HouseServerMode.ready {
             do {
-                _ = try await HouseRepository.shared.push(house)
+                _ = try await HouseRepository.shared.pushTask(house)
                 house.cloudStatus = .both
                 try? houseModelContext?.save()
                 SyncFailStore.clear(house.mediaRoomKey)

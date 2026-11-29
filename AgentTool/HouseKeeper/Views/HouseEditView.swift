@@ -879,31 +879,36 @@ struct HouseEditView: View {
                 let removed = removedMediaItems.map { (name: $0.fileName, kind: $0.kind) }
                 if HouseServerMode.ready {
                     Task {
+                        let taskID = SyncTaskCenter.shared.begin(
+                            kind: .mediaDelete, title: "删服务器媒体",
+                            roomKeys: [rk], total: max(1, removed.count),
+                            note: "准备删除", files: removed.map { $0.name })
                         var succeeded: [(name: String, kind: String)] = []
                         var failed: [(name: String, kind: String, error: String)] = []
-                        for item in removed {
+                        for (idx, item) in removed.enumerated() {
                             do {
                                 try await HouseRepository.shared.deleteMedia(roomKey: rk, fileName: item.name)
                                 succeeded.append(item)
                             } catch {
                                 failed.append((name: item.name, kind: item.kind, error: error.localizedDescription))
                             }
+                            SyncTaskCenter.shared.advance(id: taskID, done: idx + 1,
+                                                          note: "已处理 \(idx + 1)/\(removed.count)")
                         }
                         let successSplit = HouseLedgerFormat.split(succeeded)
                         let failSplit = HouseLedgerFormat.split(failed.map { (name: $0.name, kind: $0.kind) })
                         let summary = HouseLedgerFormat.mediaSummary(images: successSplit.images.count, videos: successSplit.videos.count)
                         let failSummary = HouseLedgerFormat.mediaSummary(images: failSplit.images.count, videos: failSplit.videos.count)
                         if failed.isEmpty {
+                            SyncTaskCenter.shared.finish(id: taskID, success: true,
+                                                         note: "服务器已删掉 \(removed.count) 个媒体")
                             BackupLogStore.log(category: "房源", action: "删除媒体（本地→服务器）", result: "成功",
                                                detail: "已删除\(summary)", room: rk, cloud: false)
                         } else {
-                            let failedFiles = failed.map { $0.name }
-                            SyncTaskCenter.shared.reportFailure(
-                                kind: .mediaDelete,
-                                title: "删服务器媒体",
-                                roomKeys: [rk],
-                                failure: "\(rk) 有 \(failed.count) 个媒体没从服务器删掉；点重试",
-                                files: failedFiles)
+                            // b42：失败留在任务中心，由用户点重试；不再另记一条“已挂任务中心”的伪任务。
+                            SyncTaskCenter.shared.finish(
+                                id: taskID, success: false,
+                                failure: "\(rk) 有 \(failed.count) 个媒体没从服务器删掉；点重试")
                             BackupLogStore.log(category: "房源", action: "删除媒体（本地→服务器）", result: "失败",
                                                detail: "\(failSummary) 删除失败，已挂任务中心", room: rk, cloud: false)
                         }

@@ -119,6 +119,8 @@ final class HouseSyncEngine: ObservableObject {
     private var topRevision: Int {
         defaults.integer(forKey: topKey)
     }
+    /// b42：SSE 建连时带给服务器的已追平版本；也用于判断 hello 是否需要补拉。
+    var currentTopRevision: Int { topRevision }
     private func setTop(_ v: Int) {
         defaults.set(v, forKey: topKey)
     }
@@ -907,19 +909,19 @@ enum HouseServerMissingStore {
 }
 
 // MARK: - b41 自动同步（多设备实时）
-
-/// App 在前台时每 60 秒做一次增量对账。服务器已支持 since + 304，正常无变化时
-/// 只回一个 304，不再每次下载全量清单；同步带回的新增/修改房源由 applyRemote
-/// 统一打红框未读（手动刷新与自动同步同一套标记，进入详情后清除）。
+/// b42：SSE 推送到达立即增量对账；同时保留每 60 秒轮询兜底。
+/// 服务器已支持 since + 304，正常无变化时只回一个 304，不再每次下载全量清单。
 @MainActor
 final class HouseAutoSyncCoordinator: ObservableObject {
     static let shared = HouseAutoSyncCoordinator()
     private var timer: Timer?
     private var running = false
+    private var pendingSSE = false
 
     private init() {}
 
     func start() {
+        HouseEventStream.shared.start()
         guard timer == nil else { return }
         let t = Timer(timeInterval: 60, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.syncNowIfPossible() }
@@ -931,20 +933,124 @@ final class HouseAutoSyncCoordinator: ObservableObject {
     func stop() {
         timer?.invalidate()
         timer = nil
+        HouseEventStream.shared.stop()
+    }
+
+    /// SSE 收到服务器修订号变化时调用；正在同步则记一笔，结束后补跑一次。
+    func syncFromServerEvent() {
+        syncNowIfPossible()
     }
 
     func syncNowIfPossible() {
-        guard !running else { return }
+        guard !running else { pendingSSE = true; return }
         guard HouseServerMode.ready else { return }
-        guard !HouseSyncEngine.shared.busy else { return }
+        guard !HouseSyncEngine.shared.busy else { pendingSSE = true; return }
         running = true
         Task { @MainActor in
-            defer { self.running = false }
+            defer {
+                self.running = false
+                if self.pendingSSE {
+                    self.pendingSSE = false
+                    // 给上一轮落库留一点时间，再补一次增量
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(300))
+                        self.syncNowIfPossible()
+                    }
+                }
+            }
             do {
-                _ = try await HouseRepository.shared.pull(reportMediaTask: false, deep: false)
+                _ = try await HouseRepository.shared.autoPull()
             } catch {
                 // 自动同步失败不打扰用户；任务中心/下次手动刷新继续兜底。
             }
         }
+    }
+}
+
+// MARK: - b42 房源变更 SSE 长连接
+
+/// 前台保持一条 `/api/house/events` 长连接：
+/// - 服务端收到房源写入后把全库版本号推进，SSE 立即下发 `houses`；
+/// - 客户端收到后交给 HouseAutoSyncCoordinator 做增量对账；
+/// - 服务端每 60 秒发 `: ping` 心跳，断线自动退避重连；
+/// - HouseAutoSyncCoordinator 的 60 秒轮询继续保留，作为 SSE 被系统挂起/断网时的兜底。
+@MainActor
+final class HouseEventStream {
+    static let shared = HouseEventStream()
+    private var task: Task<Void, Never>?
+    private var connected = false
+
+    private init() {}
+
+    func start() {
+        guard task == nil, HouseServerMode.ready else { return }
+        task = Task { [weak self] in await self?.run() }
+    }
+
+    func stop() {
+        task?.cancel()
+        task = nil
+        connected = false
+    }
+
+    private func run() async {
+        var backoff: UInt64 = 2
+        while !Task.isCancelled {
+            guard HouseServerMode.ready else {
+                try? await Task.sleep(for: .seconds(5))
+                continue
+            }
+            let since = HouseSyncEngine.shared.currentTopRevision
+            guard let req = HouseRemoteClient.shared.makeEventStreamRequest(since: since) else {
+                try? await Task.sleep(for: .seconds(5))
+                continue
+            }
+            do {
+                let (bytes, response) = try await URLSession.shared.bytes(for: req)
+                guard let http = response as? HTTPURLResponse else {
+                    throw HouseAPIError(message: "SSE 无响应")
+                }
+                guard http.statusCode == 200 else {
+                    // 401/403 不重试太快，避免后台被刷；等 30 秒再试。
+                    try? await Task.sleep(for: .seconds(Int64(max(30, backoff))))
+                    backoff = min(60, backoff * 2)
+                    continue
+                }
+                connected = true
+                backoff = 2
+                var eventName = ""
+                var data = ""
+                for try await line in bytes.lines {
+                    if Task.isCancelled { break }
+                    if line.hasPrefix(":") { continue }          // 心跳注释行
+                    if line.hasPrefix("event:") {
+                        eventName = String(line.dropFirst(6)).trimmingCharacters(in: .whitespaces)
+                    } else if line.hasPrefix("data:") {
+                        let value = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+                        data += (data.isEmpty ? "" : "\n") + value
+                    } else if line.isEmpty {
+                        handle(event: eventName, data: data)
+                        eventName = ""
+                        data = ""
+                    }
+                }
+            } catch is CancellationError {
+                break
+            } catch {
+                // 断网/切后台/服务器重启：退避后重连；轮询兜底仍会继续拉。
+            }
+            connected = false
+            if Task.isCancelled { break }
+            try? await Task.sleep(for: .seconds(Int64(backoff)))
+            backoff = min(60, backoff * 2)
+        }
+    }
+
+    private func handle(event: String, data: String) {
+        guard event == "houses" || event == "hello" else { return }
+        guard let obj = try? JSONSerialization.jsonObject(with: Data(data.utf8)) as? [String: Any],
+              let top = obj["topRevision"] as? Int else { return }
+        guard top > HouseSyncEngine.shared.currentTopRevision else { return }
+        HouseAutoSyncCoordinator.shared.syncFromServerEvent()
     }
 }

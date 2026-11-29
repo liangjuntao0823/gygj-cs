@@ -228,6 +228,25 @@ def ops_tick(store: Any, hub: Any) -> None:
             state["lastBackupDay"] = today
             state["lastBackupAt"] = time.time()
             state["lastBackupFile"] = str(target)
+            # b42：自动备份完成也按后台选定接收人发通知（未启用/未选人不发）。
+            try:
+                stats: dict[str, Any] = {}
+                ro = sqlite3.connect(f"file:{target}?mode=ro", uri=True)
+                try:
+                    for table in ("houses", "ledger_events", "media_refs"):
+                        try:
+                            stats[table] = int(ro.execute(
+                                f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+                        except sqlite3.Error:
+                            stats[table] = 0
+                finally:
+                    ro.close()
+                stats["rows"] = sum(int(v) for v in stats.values())
+                hub.send_backup_notice({"name": target.name,
+                                        "size": target.stat().st_size,
+                                        "stats": stats, "auto": True})
+            except Exception:
+                logging.getLogger("house-api").exception("自动备份通知发送失败")
             # 只保留最近 7 份
             files = sorted(dest_dir.glob("house_v2-*.db"), key=lambda p: p.stat().st_mtime,
                            reverse=True)
@@ -866,6 +885,53 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
                 return send(200, {"ok": True, "deleted": name})
             return send(405, {"ok": False, "error": "method_not_allowed"})
 
+
+        # ---- b42：房源变更 SSE 长连接（60 秒心跳；客户端另有 60 秒轮询兜底）----
+        if path == f"{PREFIX}/events" and method == "GET":
+            if not auth_house():
+                return True
+            q = _q(handler)
+            try:
+                since = int(q.get("since") or 0)
+            except ValueError:
+                since = 0
+            # 注意：不能走 handler._send（它会写 Content-Length 并结束响应），
+            # 这里直接写裸 HTTP 响应，保持连接直到客户端断开。
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            handler.send_header("Cache-Control", "no-cache, no-transform")
+            # 不写 Content-Length：用 Connection: close 明确“正文直到连接关闭”，
+            # 服务端保持连接不关，客户端就能持续收到 houses 事件与 60 秒心跳。
+            handler.send_header("Connection", "close")
+            handler.send_header("X-Accel-Buffering", "no")
+            handler.end_headers()
+
+            def _sse(event: str, payload: dict[str, Any]) -> None:
+                data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+                handler.wfile.write(f"event: {event}\ndata: {data}\n\n".encode("utf-8"))
+                handler.wfile.flush()
+
+            last_top = store.top_revision()
+            last_heartbeat = time.monotonic()
+            try:
+                _sse("hello", {"topRevision": last_top, "heartbeat": 60})
+                if last_top > since:
+                    _sse("houses", {"topRevision": last_top})
+                while True:
+                    time.sleep(1)
+                    top = store.top_revision()
+                    if top > last_top:
+                        last_top = top
+                        _sse("houses", {"topRevision": top})
+                    if time.monotonic() - last_heartbeat >= 60:
+                        handler.wfile.write(b": ping\n\n")
+                        handler.wfile.flush()
+                        last_heartbeat = time.monotonic()
+            except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+                pass
+            finally:
+                handler.close_connection = True
+            return True
 
         # ---- 集合级 ----
         if path == f"{PREFIX}/houses" and method == "GET":

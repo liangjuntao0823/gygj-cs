@@ -547,3 +547,35 @@ class TestAdminPushCustomization(unittest.TestCase):
         self.assertTrue(view["enabled"])
         self.assertTrue(view["providers"]["serverChan"]["enabled"])
         self.assertEqual(view["providers"]["miao"]["id"], "ABC")
+
+    def test_backup_notify_only_selected_users(self):
+        self.hub.register(code="123456", username="涛", bark_key=KEY_A)
+        self.hub.register(code="123456", username="阿康", bark_key=KEY_B)
+        users = self.hub.store.doc()["users"]
+        tokens = list(users.keys())
+        self.assertEqual(len(tokens), 2)
+        res = self.hub.set_backup_notify_settings({
+            "enabled": True, "userTokens": [tokens[0]],
+            "title": "备份完成 {file}",
+            "body": "房源 {houses} 套，账本 {ledger} 条，媒体 {media} 个",
+        })
+        self.assertTrue(res["ok"])
+        item = {"name": "house_v2-2026-11-30.db", "size": 2048,
+                "stats": {"houses": 12, "ledger_events": 34, "media_refs": 56}}
+        out = self.hub.send_backup_notice(item)
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["total"], 1)
+        self.assertEqual(len(self.sender.calls), 1)
+        payload = self.sender.calls[0][2]
+        self.assertIn("house_v2-2026-11-30.db", payload.get("title", ""))
+        self.assertIn("12", payload.get("body", ""))
+        self.assertIn("34", payload.get("body", ""))
+
+    def test_backup_notify_disabled_and_no_recipient(self):
+        self.hub.register(code="123456", username="涛", bark_key=KEY_A)
+        out = self.hub.send_backup_notice({"name": "x.db"})
+        self.assertEqual(out["reason"], "disabled")
+        self.hub.set_backup_notify_settings({"enabled": True, "userTokens": []})
+        out = self.hub.send_backup_notice({"name": "x.db"})
+        self.assertEqual(out["reason"], "no_recipient")
+        self.assertEqual(self.sender.calls, [])

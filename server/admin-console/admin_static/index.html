@@ -69,6 +69,8 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
 .chk{display:inline-flex;align-items:center;gap:6px;background:#f8fafc;border:1px solid var(--line);border-radius:8px;padding:6px 10px;margin:0 8px 8px 0}
 .chk input{width:auto}
 .device-name{font-weight:600}
+.hint-box{background:#f8fafc;border:1px dashed #cbd5e1;border-radius:10px;padding:10px 12px;font-size:12px;line-height:1.8;color:var(--txt)}
+.hint-box code{background:#eef2f7;border-radius:5px;padding:1px 5px;margin:0 3px;font-family:ui-monospace,Menlo,Consolas,monospace}
 .table-wrap{width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain}
 .table-wrap table{min-width:760px}
 @media (max-width:720px){
@@ -134,6 +136,7 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
       <button class="on" data-tab="sys">服务器</button>
       <button data-tab="meter">电表值守</button>
       <button data-tab="push">推送中心</button>
+      <button data-tab="target">定向推送</button>
       <button data-tab="house">房源管理</button>
       <button data-tab="backup">数据备份</button>
       <button data-tab="config">远程配置</button>
@@ -200,7 +203,16 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
           <h2 style="margin:0">事件文案与 Bark 分组图标</h2>
           <button class="ghost" id="push-settings-refresh">刷新</button>
         </div>
-        <p class="subtitle" style="margin:8px 0 10px">全局生效：所有设备。模板占位符：<code>{title}</code> <code>{body}</code> <code>{module}</code> <code>{event}</code> <code>{time}</code>。分组模式可选按板块、按事件类型，或自定义分组。</p>
+        <p class="subtitle" style="margin:8px 0 6px">全局生效：所有设备。分组模式可选按板块、按事件类型，或自定义分组。</p>
+        <div class="hint-box" style="margin:8px 0 10px">
+          <strong>Bark 自定义文案怎么写：</strong>直接使用下面占位符，发送时会替换成真实内容；留空则用默认文案。
+          <div style="margin-top:4px">
+            <code>{title}</code> 原通知标题　<code>{body}</code> 原通知正文　
+            <code>{module}</code> 板块（如 house）　<code>{event}</code> 事件类型　
+            <code>{time}</code> 发送时间
+          </div>
+          <div class="muted" style="margin-top:4px">示例：标题写「{title} · 公寓管家」，正文写「{body}&#10;（{time}）」。不认识的占位符会原样保留，不会被吞掉。</div>
+        </div>
         <div class="row" style="margin-bottom:10px">
           <label>分组模式 <select id="push-group-mode">
             <option value="module">按板块（默认）</option>
@@ -231,6 +243,71 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
         <div class="row" style="margin-top:8px">
           <input id="push-send-body" placeholder="通知正文" style="flex:1;min-width:280px">
           <button id="push-send">发送通知</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- b42 定向推送 -->
+    <section class="panel" id="panel-target">
+      <div class="card">
+        <div class="row" style="justify-content:space-between">
+          <h2 style="margin:0">用户身份</h2>
+          <button class="ghost" id="target-refresh">刷新</button>
+        </div>
+        <p class="subtitle" style="margin:8px 0 10px">身份只用于定向推送分组，暂不做任何功能权限限制。管理员 / 普通用户 / 单一用户三档可随时改。</p>
+        <div class="table-wrap"><table id="target-roles"><thead><tr>
+          <th>App 用户</th><th>设备数</th><th>身份</th><th>操作</th>
+        </tr></thead><tbody></tbody></table></div>
+      </div>
+
+      <div class="card">
+        <h2>服务器数据备份通知</h2>
+        <p class="subtitle" style="margin:8px 0 10px">手动备份和每天 03:00 自动备份完成后，只发给下面勾选的用户；一个都不选则不发送。</p>
+        <div class="row" style="margin-bottom:8px">
+          <label class="chk"><input type="checkbox" id="backup-notify-enabled"> 启用备份完成通知</label>
+          <span class="muted">接收人：</span>
+          <span id="backup-recipients"></span>
+        </div>
+        <div class="row" style="margin-bottom:8px">
+          <label style="flex:1;min-width:280px">标题 <input id="backup-title" style="width:100%" placeholder="服务器数据备份完成"></label>
+        </div>
+        <div class="row" style="margin-bottom:8px">
+          <label style="flex:1;min-width:320px">正文 <textarea id="backup-body" rows="3" style="width:100%" placeholder="备份文件：{file}&#10;房屋 {houses} 套｜账本 {ledger} 条｜媒体 {media} 个&#10;时间：{time}"></textarea></label>
+        </div>
+        <div class="hint-box">
+          <strong>可用占位符（直接写进标题/正文即可）：</strong>
+          <code>{file}</code> 备份文件名
+          <code>{size}</code> 文件大小
+          <code>{houses}</code> 房源套数
+          <code>{ledger}</code> 账本事件数
+          <code>{media}</code> 媒体引用数
+          <code>{rows}</code> 合计行数
+          <code>{time}</code> 发送时间
+          <code>{mode}</code> 手动/自动/测试
+          <div class="muted" style="margin-top:6px">示例：服务器备份完成 · {file}（{size}），房源 {houses} 套、账本 {ledger} 条。</div>
+        </div>
+        <div class="row" style="margin-top:10px">
+          <button id="backup-notify-save">保存接收人与文案</button>
+          <button class="ghost" id="backup-notify-test">发送测试通知</button>
+          <span class="muted" id="backup-notify-status"></span>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>自定义定向推送</h2>
+        <p class="subtitle" style="margin:8px 0 10px">勾选接收用户后发送；不勾设备则发给该用户全部启用设备。可一次发给多个用户。</p>
+        <div class="row" style="margin-bottom:8px">
+          <span class="muted">接收用户：</span><span id="target-custom-users"></span>
+        </div>
+        <div class="row" style="margin-bottom:8px">
+          <label style="flex:1;min-width:220px">标题 <input id="target-custom-title" value="管理员通知" style="width:100%"></label>
+        </div>
+        <div class="row" style="margin-bottom:8px">
+          <label style="flex:1;min-width:280px">正文 <textarea id="target-custom-body" rows="2" style="width:100%" placeholder="输入要定向发送的内容"></textarea></label>
+        </div>
+        <div class="row">
+          <button id="target-custom-send">发送给选中用户</button>
+          <span class="muted" id="target-custom-status"></span>
         </div>
       </div>
     </section>
@@ -382,7 +459,7 @@ $('btn-pw').onclick=()=>openModal(`<h3>修改密码</h3>
 
 function enterApp(){
   show('view-app');$('me-name').textContent=STATE.meta.username||'admin';
-  loadSys();loadMeter();loadPush();loadHouseUsers();loadHouses();
+  loadSys();loadMeter();loadPush();loadHouseUsers();loadHouses();loadTarget();
 }
 
 // ---------- tabs ----------
@@ -391,6 +468,7 @@ document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{
   document.querySelectorAll('.panel').forEach(x=>x.classList.remove('on'));
   b.classList.add('on');$('panel-'+b.dataset.tab).classList.add('on');
   if(b.dataset.tab==='backup')loadBackup();
+  if(b.dataset.tab==='target')loadTarget();
   if(b.dataset.tab==='config')loadConfig();
   if(b.dataset.tab==='insight')loadInsight();
 });
@@ -493,6 +571,7 @@ $('meter-export').onclick=()=>{location.href='/admin/api/meter/export'};
 // ---------- 推送中心 ----------
 function modCatalog(){return (STATE.push&&STATE.push.modules)||[]}
 function modName(k){const m=modCatalog().find(x=>x.key===k);return m?m.name:k}
+function roleName(k){return ({admin:'管理员',normal:'普通用户',single:'单一用户'})[k]||'普通用户'}
 function chkBoxes(prefix, values, disabledKeys=[]){
   return modCatalog().map(m=>{
     const off=disabledKeys.includes(m.key);
@@ -519,7 +598,8 @@ async function loadPush(){
     const userCell=`<td rowspan="${Math.max(1,u.devices.length)}">
       <strong>${u.username||'未命名'}</strong><div class="subtitle">${u.tokenMasked}</div>
       <div style="margin-top:6px"><span class="tag ${u.enabled?'g':'r'}">${u.enabled?'总开关开':'总开关关'}</span>
-      <span class="tag ${u.houseAccess?'g':'r'}" style="margin-left:4px">房源${u.houseAccess?'已接入':'未接入'}</span></div></td>`;
+      <span class="tag ${u.houseAccess?'g':'r'}" style="margin-left:4px">房源${u.houseAccess?'已接入':'未接入'}</span>
+      <span class="tag a" style="margin-left:4px">${roleName(u.role)}</span></div></td>`;
     if(!u.devices.length){
       return [`<tr>${userCell}<td colspan="3" class="muted">暂无接收设备</td>
         <td><span class="tag ${u.houseAccess?'g':'r'}">${u.houseAccess?'开启':'关闭'}</span></td>
@@ -818,6 +898,72 @@ async function sendAdminNotice(){
   const d=await api('/admin/api/push/send',{method:'POST',body:JSON.stringify({userToken:token,deviceIds:dev?[dev]:[],title:$('push-send-title').value,body:$('push-send-body').value})});
   if(d.ok){toast(`已发送 ${d.sent||0}/${d.total||0} 台设备`)}else toast(d.error||d.reason||'发送失败');
 }
+
+// ---------- b42 定向推送 ----------
+async function loadTarget(){
+  const d=await api('/admin/api/push/overview');
+  if(!d.ok)return;
+  STATE.push=d;
+  const roles=d.roles||[{key:'admin',name:'管理员'},{key:'normal',name:'普通用户'},{key:'single',name:'单一用户'}];
+  const rows=(d.users||[]).map((u,i)=>{
+    const selects=roles.map(r=>`<option value="${r.key}" ${u.role===r.key?'selected':''}>${r.name}</option>`).join('');
+    return `<tr><td><strong>${esc(u.username||'未命名')}</strong><div class="subtitle">${esc(u.tokenMasked||'')}</div></td>
+      <td>${u.devicesCount||0} 台</td>
+      <td><select id="target-role-${i}">${selects}</select></td>
+      <td><button class="ghost" onclick="saveUserRole(${i})">保存身份</button></td></tr>`;
+  }).join('')||'<tr><td colspan="4" class="muted">暂无接入用户</td></tr>';
+  $('target-roles').querySelector('tbody').innerHTML=rows;
+  $('backup-recipients').innerHTML=(d.users||[]).map((u,i)=>
+    `<label class="chk"><input type="checkbox" id="backup-user-${i}" value="${esc(u.userToken)}">${esc(u.username||u.tokenMasked)} · ${roleName(u.role)}</label>`).join('')||'<span class="muted">暂无用户</span>';
+  $('target-custom-users').innerHTML=(d.users||[]).map((u,i)=>
+    `<label class="chk"><input type="checkbox" id="custom-user-${i}" value="${esc(u.userToken)}">${esc(u.username||u.tokenMasked)} · ${roleName(u.role)}</label>`).join('')||'<span class="muted">暂无用户</span>';
+  await loadBackupNotify();
+}
+async function saveUserRole(i){
+  const u=STATE.push.users[i];
+  const r=await api(`/admin/api/push/users/${encodeURIComponent(u.userToken)}/role`,{method:'POST',body:JSON.stringify({role:$('target-role-'+i).value})});
+  if(r.ok){toast('身份已保存');loadTarget()}else toast(r.error||'保存失败');
+}
+async function loadBackupNotify(){
+  const d=await api('/admin/api/push/backup-notify');
+  if(!d.ok)return;
+  const s=d.settings||{};
+  $('backup-notify-enabled').checked=!!s.enabled;
+  $('backup-title').value=s.title||'';
+  $('backup-body').value=s.body||'';
+  const tokens=new Set(s.userTokens||[]);
+  (STATE.push.users||[]).forEach((u,i)=>{const el=$('backup-user-'+i);if(el)el.checked=tokens.has(u.userToken)});
+}
+async function saveBackupNotify(){
+  const tokens=[];(STATE.push.users||[]).forEach((u,i)=>{const el=$('backup-user-'+i);if(el&&el.checked)tokens.push(u.userToken)});
+  const d=await api('/admin/api/push/backup-notify',{method:'POST',body:JSON.stringify({
+    enabled:$('backup-notify-enabled').checked,userTokens:tokens,
+    title:$('backup-title').value.trim(),body:$('backup-body').value.trim()})});
+  if(d.ok){toast('备份通知设置已保存');$('backup-notify-status').textContent='已保存';loadBackupNotify()}
+  else toast(d.error||'保存失败');
+}
+async function testBackupNotify(){
+  const d=await api('/admin/api/push/backup-notify/test',{method:'POST'});
+  const txt=d.ok?`已发 ${d.sent||0}/${d.total||0} 人`:(d.reason==='disabled'?'未启用，先保存设置':(d.reason==='no_recipient'?'未选择接收人':(d.error||d.reason||'发送失败')));
+  $('backup-notify-status').textContent=txt;toast(txt);
+}
+async function sendTargetCustom(){
+  const tokens=[];(STATE.push.users||[]).forEach((u,i)=>{const el=$('custom-user-'+i);if(el&&el.checked)tokens.push(u.userToken)});
+  if(!tokens.length){toast('先勾选接收用户');return}
+  const title=$('target-custom-title').value.trim(),body=$('target-custom-body').value.trim();
+  if(!title&&!body){toast('标题和正文至少填一项');return}
+  let ok=0,devices=0,fail=0;
+  for(const token of tokens){
+    const d=await api('/admin/api/push/send',{method:'POST',body:JSON.stringify({userToken:token,deviceIds:[],title,body})});
+    if(d.ok){ok++;devices+=Number(d.sent||0)}else fail++;
+  }
+  const txt=`成功 ${ok}/${tokens.length} 人，送达 ${devices} 台设备${fail?`，失败 ${fail} 人`:''}`;
+  $('target-custom-status').textContent=txt;toast(txt);
+}
+$('target-refresh').onclick=loadTarget;
+$('backup-notify-save').onclick=saveBackupNotify;
+$('backup-notify-test').onclick=testBackupNotify;
+$('target-custom-send').onclick=sendTargetCustom;
 
 // ---------- b41 数据备份 ----------
 async function loadBackup(){
