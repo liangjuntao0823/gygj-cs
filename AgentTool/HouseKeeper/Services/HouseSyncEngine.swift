@@ -245,8 +245,12 @@ final class HouseSyncEngine: ObservableObject {
                                                 token: token)
                 HouseSyncProgress.shared.end(token: token)
             }
-            done += 1
-            onHouseProgress?(done, total, r.roomKey)
+            // b54：这套房有媒体没下载成功就不算完成，任务进度不能走到 100%；
+            // 所有房跑完后 autoPull/手动同步会按 mediaFailed 把任务标失败。
+            if media.failed == 0 {
+                done += 1
+                onHouseProgress?(done, total, r.roomKey)
+            }
             await Task.yield()
         }
         if fullSnapshot {
