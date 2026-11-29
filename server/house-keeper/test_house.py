@@ -291,6 +291,21 @@ class HouseStoreTests(unittest.TestCase):
         self.assertTrue(second["hardDelete"])
         self.assertTrue(second.get("alreadyDeleted"))
 
+    def test_reimport_after_hard_delete_starts_fresh(self):
+        """删干净后重新录同房号，必须当作全新房源，不继承旧账本/墓碑。"""
+        self.store.upsert_house(make_house(price=1100), operator="A")
+        old_rev = self.store.get_house("1-2059")["revision"]
+        self.store.hard_delete("1-2059", "A")
+        doc = self.store.upsert_house(make_house(price=1300), operator="B")
+        self.assertEqual(doc["price"], 1300)
+        self.assertGreater(doc["revision"], old_rev)
+        self.assertEqual(len(self.store.ledger("1-2059")), 1)
+        self.assertEqual(self.store.ledger("1-2059")[0]["action"], "新增房源")
+        left = self.store._conn.execute(
+            "SELECT COUNT(*) FROM house_tombstones WHERE room_key=?",
+            ("1-2059",)).fetchone()[0]
+        self.assertEqual(left, 0)
+
     def test_incremental_since(self):
         self.store.upsert_house(make_house("1-2059"), operator="涛(iPhone)")
         self.store.upsert_house(make_house("2-1418", tower=2, media=[{"objectKey": "h/2-1418/a.jpg",
