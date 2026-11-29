@@ -926,7 +926,7 @@ struct HouseBatchImportView: View {
                                    summary: inout BatchImportSummary) async -> [String] {
         let totalUnits = max(1, houses.reduce(0) { $0 + $1.mediaItems.count } + houses.count)
         let allFiles = houses.flatMap { h in h.mediaItems.map { "\(h.mediaRoomKey)/\($0.fileName)" } }
-        let importID = syncCenter.begin(kind: .media, title: flowTitle,
+        let importID = syncCenter.begin(id: UUID(), kind: .media, title: flowTitle,
                                         roomKeys: houses.map { $0.mediaRoomKey }, total: totalUnits,
                                         files: allFiles.isEmpty ? nil : allFiles,
                                         subject: "\(houses.count) 套房",
