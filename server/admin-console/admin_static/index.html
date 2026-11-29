@@ -71,6 +71,25 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
 .device-name{font-weight:600}
 .hint-box{background:#f8fafc;border:1px dashed #cbd5e1;border-radius:10px;padding:10px 12px;font-size:12px;line-height:1.8;color:var(--txt)}
 .hint-box code{background:#eef2f7;border-radius:5px;padding:1px 5px;margin:0 3px;font-family:ui-monospace,Menlo,Consolas,monospace}
+.tpl-box{border:1px solid var(--line);border-radius:10px;padding:12px;margin-top:10px;background:#fbfcfe}
+.tpl-head{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:6px}
+.tpl-head h3{font-size:14px;margin:0}
+.ch-switch{display:inline-flex;background:#eef2f7;border-radius:9px;padding:3px;gap:2px}
+.ch-switch button{background:transparent;color:var(--sub);padding:5px 12px;border-radius:7px}
+.ch-switch button.on{background:#fff;color:var(--txt);box-shadow:0 1px 2px rgba(15,23,42,.12)}
+.tpl-row{display:grid;grid-template-columns:160px minmax(120px,1fr) minmax(160px,1.4fr) 130px;gap:8px;
+  align-items:start;padding:10px 0;border-top:1px dashed var(--line)}
+.tpl-row.no-group{grid-template-columns:160px minmax(120px,1fr) minmax(160px,1.4fr)}
+.tpl-row .ev-name{font-weight:600}
+.tpl-row .ph{font-size:11px;color:var(--sub);line-height:1.8;margin-top:3px}
+.tpl-row .ph code{background:#eef2f7;border-radius:4px;padding:1px 4px;margin-right:2px;white-space:nowrap}
+.tpl-row input,.tpl-row textarea{width:100%}
+.tpl-row textarea{min-height:38px;resize:vertical;font-family:inherit}
+.tpl-actions{display:flex;gap:10px;align-items:center;margin-top:10px}
+.tpl-tip{font-size:12px;color:var(--sub)}
+.board-stats{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+.board-stats .stat{min-width:110px}
+.pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;background:#eef2f7;color:var(--sub)}
 .table-wrap{width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain}
 .table-wrap table{min-width:760px}
 @media (max-width:720px){
@@ -92,6 +111,8 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
   .media-item .media-name{font-size:9px}
   .notify-opt{flex-wrap:wrap}
   th,td{padding:7px 8px;font-size:12px;white-space:nowrap}
+  .tpl-row,.tpl-row.no-group{grid-template-columns:1fr;gap:6px;padding:10px 0}
+  .tpl-row .lbl{font-size:12px;color:var(--sub)}
   .table-wrap table{min-width:720px}
   #media-viewer{padding:8px}
   #media-viewer .close{top:8px;right:8px}
@@ -138,6 +159,8 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
       <button data-tab="push">推送中心</button>
       <button data-tab="target">定向推送</button>
       <button data-tab="house">房源管理</button>
+      <button data-tab="business">经营</button>
+      <button data-tab="todo">待办事项</button>
       <button data-tab="backup">数据备份</button>
       <button data-tab="config">远程配置</button>
       <button data-tab="insight">获客 / 分享</button>
@@ -154,18 +177,29 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
         <h2>后台操作日志</h2>
         <div class="table-wrap"><table id="sys-audit"><thead><tr><th>时间</th><th>操作人</th><th>动作</th><th>目标</th><th>详情</th></tr></thead><tbody></tbody></table></div>
       </div>
+      <div class="card">
+        <h2>接入码（每 24 小时自动更换）</h2>
+        <p class="subtitle" style="margin-bottom:10px">给 App 绑定服务器用；轮换后旧码立即失效。</p>
+        <div class="row">
+          <code id="meter-code" style="font-size:15px"></code>
+          <span class="muted" id="meter-code-ttl"></span>
+          <button class="ghost" id="meter-rotate">立即轮换</button>
+        </div>
+      </div>
+      <div class="card">
+        <h2>系统通知文案</h2>
+        <p class="subtitle" style="margin:8px 0 4px">通道测试、管理员通知可分别给 Bark 和微信公众号写文案；留空用默认。备份完成通知的文案在「定向推送 → 服务器数据备份通知」里单独编辑。</p>
+        <div id="tpl-system"></div>
+      </div>
     </section>
 
     <!-- 电表 -->
     <section class="panel" id="panel-meter">
       <div class="row" id="meter-summary"></div>
       <div class="card">
-        <h2>接入码（每 24 小时自动更换）</h2>
-        <div class="row">
-          <code id="meter-code" style="font-size:15px"></code>
-          <span class="muted" id="meter-code-ttl"></span>
-          <button class="ghost" id="meter-rotate">立即轮换</button>
-        </div>
+        <h2>电表通知文案</h2>
+        <p class="subtitle" style="margin:8px 0 4px">低电量、拉闸、恢复、监控异常可分别给 Bark 和微信公众号写文案；留空用默认。</p>
+        <div id="tpl-meter"></div>
       </div>
       <div class="card">
         <div class="row" style="justify-content:space-between">
@@ -200,19 +234,10 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
       </div>
       <div class="card">
         <div class="row" style="justify-content:space-between">
-          <h2 style="margin:0">事件文案与 Bark 分组图标</h2>
+          <h2 style="margin:0">Bark 分组与图标</h2>
           <button class="ghost" id="push-settings-refresh">刷新</button>
         </div>
-        <p class="subtitle" style="margin:8px 0 6px">全局生效：所有设备。分组模式可选按板块、按事件类型，或自定义分组。</p>
-        <div class="hint-box" style="margin:8px 0 10px">
-          <strong>Bark 自定义文案怎么写：</strong>直接使用下面占位符，发送时会替换成真实内容；留空则用默认文案。
-          <div style="margin-top:4px">
-            <code>{title}</code> 原通知标题　<code>{body}</code> 原通知正文　
-            <code>{module}</code> 板块（如 house）　<code>{event}</code> 事件类型　
-            <code>{time}</code> 发送时间
-          </div>
-          <div class="muted" style="margin-top:4px">示例：标题写「{title} · 公寓管家」，正文写「{body}&#10;（{time}）」。不认识的占位符会原样保留，不会被吞掉。</div>
-        </div>
+        <p class="subtitle" style="margin:8px 0 10px">只保留分组和图标设置；事件文案已移到各业务板块里编辑，微信公众号不使用分组。</p>
         <div class="row" style="margin-bottom:10px">
           <label>分组模式 <select id="push-group-mode">
             <option value="module">按板块（默认）</option>
@@ -220,12 +245,9 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
             <option value="custom">按事件自定义分组</option>
           </select></label>
           <label>全局默认图标 <input id="push-icon" placeholder="https://.../icon.png" style="width:260px"></label>
-          <button id="push-settings-save">保存推送定制</button>
+          <button id="push-settings-save">保存分组设置</button>
         </div>
-        <div class="table-wrap"><table id="push-templates"><thead><tr>
-          <th>事件</th><th>默认标题</th><th>自定义标题</th><th>自定义正文</th><th>自定义分组（仅 custom 模式）</th>
-        </tr></thead><tbody></tbody></table></div>
-        <div class="row" style="margin-top:10px">
+        <div class="row">
           <label>分组图标 <input id="push-group-icon-name" placeholder="分组名，如 公寓管家-房源" style="width:220px"></label>
           <label>图标 URL <input id="push-group-icon-url" placeholder="https://..." style="width:240px"></label>
           <button class="ghost" id="push-group-icon-add">写入分组图标</button>
@@ -342,6 +364,51 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
           <th>房号</th><th>座</th><th>房东</th><th>户型</th><th>租金</th><th>状态</th>
           <th>备注</th><th>媒体</th><th>版本</th><th>最后维护人</th><th>更新时间</th><th>操作</th>
         </tr></thead><tbody></tbody></table></div>
+      </div>
+      <div class="card">
+        <h2>房源通知文案</h2>
+        <p class="subtitle" style="margin:8px 0 4px">新增、编辑、改号、删除和运维告警可分别给 Bark 和微信公众号写文案；留空用默认。</p>
+        <div id="tpl-house"></div>
+      </div>
+    </section>
+
+    <!-- 经营 -->
+    <section class="panel" id="panel-business">
+      <div class="row" id="business-summary"></div>
+      <div class="card">
+        <div class="row" style="justify-content:space-between">
+          <h2 style="margin:0">经营提醒</h2>
+          <button class="ghost" id="business-refresh">刷新</button>
+        </div>
+        <p class="subtitle" style="margin:8px 0 10px">App 上报的收租、租期到期、包租付租到点提醒；到点后由推送中心按下面文案发送。</p>
+        <div class="table-wrap"><table id="business-table"><thead><tr>
+          <th>App 用户</th><th>事项</th><th>内容</th><th>到期时间</th><th>状态</th>
+        </tr></thead><tbody></tbody></table></div>
+      </div>
+      <div class="card">
+        <h2>经营通知文案</h2>
+        <p class="subtitle" style="margin:8px 0 4px">收租、租期到期、包租付租可分别给 Bark 和微信公众号写文案；留空用默认。</p>
+        <div id="tpl-business"></div>
+      </div>
+    </section>
+
+    <!-- 待办事项 -->
+    <section class="panel" id="panel-todo">
+      <div class="row" id="todo-summary"></div>
+      <div class="card">
+        <div class="row" style="justify-content:space-between">
+          <h2 style="margin:0">待办提醒</h2>
+          <button class="ghost" id="todo-refresh">刷新</button>
+        </div>
+        <p class="subtitle" style="margin:8px 0 10px">App 上报的待办事项到点提醒；到点后由推送中心按下面文案发送。</p>
+        <div class="table-wrap"><table id="todo-table"><thead><tr>
+          <th>App 用户</th><th>事项</th><th>内容</th><th>到期时间</th><th>状态</th>
+        </tr></thead><tbody></tbody></table></div>
+      </div>
+      <div class="card">
+        <h2>待办通知文案</h2>
+        <p class="subtitle" style="margin:8px 0 4px">待办到点提醒可分别给 Bark 和微信公众号写文案；留空用默认。</p>
+        <div id="tpl-todo"></div>
       </div>
     </section>
 
@@ -460,6 +527,7 @@ $('btn-pw').onclick=()=>openModal(`<h3>修改密码</h3>
 function enterApp(){
   show('view-app');$('me-name').textContent=STATE.meta.username||'admin';
   loadSys();loadMeter();loadPush();loadHouseUsers();loadHouses();loadTarget();
+  loadPushSettings();loadBoard('business');loadBoard('todo');
 }
 
 // ---------- tabs ----------
@@ -471,6 +539,8 @@ document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{
   if(b.dataset.tab==='target')loadTarget();
   if(b.dataset.tab==='config')loadConfig();
   if(b.dataset.tab==='insight')loadInsight();
+  if(b.dataset.tab==='business')loadBoard('business');
+  if(b.dataset.tab==='todo')loadBoard('todo');
 });
 
 // ---------- 弹窗 / 通知范围 ----------
@@ -848,28 +918,73 @@ $('insight-days').onchange=loadInsight;
 
 boot();
 
-// ---------- b41 推送定制 ----------
+// ---------- b45 推送文案：按板块 + 按通道 ----------
+const TPL_MODULES={system:'tpl-system',meter:'tpl-meter',house:'tpl-house',business:'tpl-business',todo:'tpl-todo'};
+const TPL_TITLES={system:'系统通知',meter:'电表通知',house:'房源通知',business:'经营通知',todo:'待办通知'};
 async function loadPushSettings(){
   const d=await api('/admin/api/push/settings');
   STATE.pushSettings=d;
   $('push-group-mode').value=d.settings.groupMode||'module';
   $('push-icon').value=d.settings.icon||'';
-  const tpls=d.settings.templates||{};
-  $('push-templates').querySelector('tbody').innerHTML=(d.events||[]).map(e=>{
-    const t=tpls[e.key]||{};
-    return `<tr data-key="${esc(e.key)}"><td><code>${esc(e.key)}</code><div class="muted">${esc(e.title||'')}</div></td>
-      <td class="muted">${esc(e.title||'')}</td>
-      <td><input class="tpl-title" placeholder="{title}" value="${esc(t.title||'')}" style="width:150px"></td>
-      <td><input class="tpl-body" placeholder="{body}" value="${esc(t.body||'')}" style="width:220px"></td>
-      <td><input class="tpl-group" placeholder="留空=默认分组" value="${esc(t.group||'')}" style="width:150px"></td></tr>`;
-  }).join('')||'<tr><td colspan="5" class="muted">暂无历史事件，先让 App 产生一条推送再来配置</td></tr>';
   const icons=d.settings.groupIcons||{};
   $('push-group-icons').innerHTML=Object.keys(icons).length?Object.entries(icons).map(([k,v])=>`<code>${esc(k)}</code> → ${esc(v)}`).join('<br>'):'暂无分组图标';
+  renderAllTemplates();
   fillSendUsers();
+}
+function renderAllTemplates(){Object.keys(TPL_MODULES).forEach(renderModuleTemplates)}
+function renderModuleTemplates(module){
+  const host=$(TPL_MODULES[module]);if(!host)return;
+  const mod=(STATE.pushSettings&&STATE.pushSettings.modules||[]).find(m=>m.module===module);
+  if(!mod||!mod.events.length){host.innerHTML='<p class="muted">这个板块还没有可编辑的事件</p>';return}
+  const ch=host.dataset.ch||'bark';
+  const custom=(STATE.pushSettings.settings.groupMode==='custom');
+  const rows=mod.events.map(e=>{
+    const t=(e.channels||{})[ch]||{};
+    const ph=(e.placeholders||[]).map(x=>`<code>${esc(x)}</code>`).join('');
+    const groupCell=(ch==='bark'&&custom)
+      ?`<div><div class="lbl">自定义分组</div><input class="tpl-group" placeholder="留空=默认分组" value="${esc(t.group||'')}"></div>`
+      :'';
+    return `<div class="tpl-row ${groupCell?'':'no-group'}" data-key="${esc(e.key)}">
+      <div><div class="ev-name">${esc(e.name)}</div><div class="ph">可用：${ph}</div></div>
+      <div><div class="lbl">标题</div><input class="tpl-title" placeholder="{title}" value="${esc(t.title||'')}"></div>
+      <div><div class="lbl">正文</div><textarea class="tpl-body" placeholder="{body}">${esc(t.body||'')}</textarea></div>
+      ${groupCell}
+    </div>`;
+  }).join('');
+  host.innerHTML=`<div class="tpl-box">
+    <div class="tpl-head">
+      <span class="tpl-tip">按事件编辑 · 标题和正文留空＝用默认</span>
+      <div class="ch-switch">
+        <button data-ch="bark" class="${ch==='bark'?'on':''}">BARK</button>
+        <button data-ch="wechat" class="${ch==='wechat'?'on':''}">微信公众号</button>
+      </div>
+    </div>
+    <p class="tpl-tip">${ch==='bark'?'Bark 通知文案；分组只在「按事件自定义分组」模式下生效。':'微信公众号副本文案，不支持分组。'}标题和正文都留空＝恢复默认。</p>
+    ${rows}
+    <div class="tpl-actions"><button class="save-tpl">保存本板块文案</button><span class="tpl-tip">保存后立即生效</span></div>
+  </div>`;
+  host.querySelectorAll('.ch-switch button').forEach(b=>b.onclick=()=>{
+    host.dataset.ch=b.dataset.ch;renderModuleTemplates(module)});
+  host.querySelector('.save-tpl').onclick=()=>saveModuleTemplates(module);
+}
+async function saveModuleTemplates(module){
+  const host=$(TPL_MODULES[module]);if(!host)return;
+  const ch=host.dataset.ch||'bark';
+  const templates={};
+  host.querySelectorAll('.tpl-row[data-key]').forEach(row=>{
+    const g=row.querySelector('.tpl-group');
+    templates[row.dataset.key]={
+      title:row.querySelector('.tpl-title').value.trim(),
+      body:row.querySelector('.tpl-body').value.trim(),
+      group:g?g.value.trim():'',
+    };
+  });
+  const d=await api('/admin/api/push/settings',{method:'POST',body:JSON.stringify({channels:{[ch]:templates}})});
+  if(d.ok){toast('文案已保存');loadPushSettings()}else toast(d.error||'保存失败');
 }
 function fillSendUsers(){
   const users=(STATE.push&&STATE.push.users)||[];
-  $('push-send-user').innerHTML=users.map(u=>`<option value="${esc(u.userToken)}">${esc(u.name||u.userToken.slice(0,12))}</option>`).join('');
+  $('push-send-user').innerHTML=users.map(u=>`<option value="${esc(u.userToken)}">${esc(u.name||u.username||u.userToken.slice(0,12))}</option>`).join('');
   fillSendDevices();
 }
 function fillSendDevices(){
@@ -878,21 +993,44 @@ function fillSendDevices(){
   $('push-send-device').innerHTML='<option value="">全部设备</option>'+(u? u.devices.map(d=>`<option value="${esc(d.deviceId)}">${esc(d.name||d.deviceId)}</option>`).join(''):'');
 }
 async function savePushSettings(){
-  const templates={};
-  document.querySelectorAll('#push-templates tbody tr[data-key]').forEach(tr=>{
-    const key=tr.dataset.key;const t={title:tr.querySelector('.tpl-title').value.trim(),body:tr.querySelector('.tpl-body').value.trim(),group:tr.querySelector('.tpl-group').value.trim()};
-    if(t.title||t.body||t.group)templates[key]=t;
-  });
-  const d=await api('/admin/api/push/settings',{method:'POST',body:JSON.stringify({templates,groupMode:$('push-group-mode').value,icon:$('push-icon').value.trim(),groupIcons:(STATE.pushSettings&&STATE.pushSettings.settings.groupIcons)||{}})});
-  if(d.ok){toast('推送定制已保存');loadPushSettings()}else toast(d.error||'保存失败');
+  const d=await api('/admin/api/push/settings',{method:'POST',body:JSON.stringify({
+    groupMode:$('push-group-mode').value,
+    icon:$('push-icon').value.trim(),
+    groupIcons:(STATE.pushSettings&&STATE.pushSettings.settings.groupIcons)||{}})});
+  if(d.ok){toast('分组设置已保存');loadPushSettings()}else toast(d.error||'保存失败');
 }
 async function addGroupIcon(){
   const name=$('push-group-icon-name').value.trim(),url=$('push-group-icon-url').value.trim();
   if(!name||!url){toast('分组名和图标 URL 都要填');return}
   const icons={...(STATE.pushSettings?.settings?.groupIcons||{}),[name]:url};
-  const d=await api('/admin/api/push/settings',{method:'POST',body:JSON.stringify({groupIcons:icons,groupMode:$('push-group-mode').value,icon:$('push-icon').value.trim(),templates:(STATE.pushSettings?.settings?.templates||{})})});
+  const d=await api('/admin/api/push/settings',{method:'POST',body:JSON.stringify({
+    groupIcons:icons,groupMode:$('push-group-mode').value,icon:$('push-icon').value.trim()})});
   if(d.ok){toast('分组图标已写入');loadPushSettings()}else toast(d.error||'写入失败');
 }
+// ---------- b45 经营 / 待办 板块 ----------
+const BOARD_STATUS={pending:'未到点',due:'待发送',sent:'已发送',failed:'发送失败'};
+async function loadBoard(module){
+  const prefix=module==='business'?'business':'todo';
+  const d=await api('/admin/api/push/reminders?module='+module);
+  if(!d.ok){$(prefix+'-summary').innerHTML=`<span class="muted">${esc(d.error||'读取失败')}</span>`;return}
+  const s=d.summary||{};
+  const re=m=>(STATE.pushSettings&&STATE.pushSettings.modules||[]).find(x=>x.module===m);
+  const mod=re(module);
+  $(prefix+'-summary').innerHTML=[
+    ['待发送',s.due||0],['未到点',s.upcoming||0],['已发送',s.sent||0],['合计',s.total||0]
+  ].map(([l,n])=>`<div class="stat"><div class="n">${n}</div><div class="l">${l}</div></div>`).join('');
+  const rows=(d.items||[]).map(x=>{
+    const st=x.status==='sent'?'<span class="tag g">已发送</span>':
+      x.status==='due'?'<span class="tag a">待发送</span>':
+      x.status==='failed'?'<span class="tag r">发送失败</span>':'<span class="tag gray">未到点</span>';
+    return `<tr><td>${esc(x.username||'—')}</td><td>${esc(x.title||'')}</td>
+      <td>${esc((x.body||'').slice(0,80))}</td><td>${esc(x.dueText||'—')}</td><td>${st}</td></tr>`;
+  }).join('')||`<tr><td colspan="5" class="muted">还没有${module==='business'?'经营':'待办'}提醒</td></tr>`;
+  $(prefix+'-table').querySelector('tbody').innerHTML=rows;
+  if(!mod){/* 模板由 loadPushSettings 渲染 */}
+}
+$('business-refresh').onclick=()=>loadBoard('business');
+$('todo-refresh').onclick=()=>loadBoard('todo');
 async function sendAdminNotice(){
   const token=$('push-send-user').value,dev=$('push-send-device').value;
   const d=await api('/admin/api/push/send',{method:'POST',body:JSON.stringify({userToken:token,deviceIds:dev?[dev]:[],title:$('push-send-title').value,body:$('push-send-body').value})});

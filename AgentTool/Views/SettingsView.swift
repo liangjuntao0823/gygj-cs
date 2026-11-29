@@ -1255,6 +1255,18 @@ struct VersionHistoryView: View {
     @State private var cloudFailed = false
     @State private var didLoadCloud = false
     let versions: [(version: String, date: String, changes: [String])] = [
+        ("v1.0-b45", "2026-11-29", [
+            "恢复：【分享卡片又变成裸 IP 长链接】——单房分享改回 ?roomKey=&n=&p= 的名片式地址，按房号回查最近一次分享记录；撤销或过期后旧链接一并失效",
+            "调整：【BARK 设置页精简】——删掉「通道服务器」和「投递隔离」两栏，地址统一跟随「账号与服务器」，不再单独维护",
+            "调整：【总开关重排】——「远程推送总开关」改名「Bark 推送总开关」；微信公众号总开关上移到同一页、放在 Bark 下面，不再藏在二级页",
+            "调整：【微信公众号教程】——Server 酱 / PushPlus / WxPusher / 喵提醒 按官方文档写清入口和要复制的字段，控制在一两行内",
+            "调整：【低电量/拉闸文案编辑移出 App】——远程推送页不再有自定义文案入口，统一到管理后台对应板块按 Bark / 微信公众号分别编辑",
+            "新增：【后台经营板块】——收租、租期到期、包租付租提醒可查看待发送清单，并分别编辑 Bark / 微信文案",
+            "新增：【后台待办事项板块】——待办到点提醒清单与文案编辑",
+            "调整：【后台文案按板块+通道拆分】——系统、电表、房源、经营、待办各板块都能给 Bark 和微信公众号各写一套文案，每类事件都有占位符提示",
+            "调整：【后台推送中心只留分组】——事件文案表移出，分组模式保存后只保存不再弹编辑框；接入用户与设备、刷新按钮保留",
+            "调整：【接入码移到服务器板块】——电表值守页不再重复显示，统一在「服务器」页轮换",
+        ]),
         ("v1.0-b44", "2026-11-29", [
             "修复：【远程推送双开关重叠】——BARK/微信两个开关加大间距和触控宽度，不再挤在一起；微信明确标注为「微信副本」",
             "修复：【BARK 测试通知成功却弹 HTTP 501】——服务端先消费测试请求的请求体，避免同一连接的下一个 GET 被残留 JSON 污染；测试通知现在只提示成功或真实失败",
@@ -3456,14 +3468,6 @@ struct WeChatPushSettingsView: View {
     var body: some View {
         Form {
             Section {
-                Toggle("微信公众号推送总开关", isOn: $settings.enabled)
-                Text("开启后，服务器按「远程推送」首页各板块的微信开关分别投递；微信和 Bark 互相独立，可以只开微信、也可以按板块关闭。")
-                    .font(.caption).foregroundStyle(.secondary)
-            } header: {
-                Text("总开关")
-            }
-
-            Section {
                 Toggle("Server 酱", isOn: $settings.serverChan.enabled)
                 if settings.serverChan.enabled {
                     SecureField("SendKey（SCT...）", text: $settings.serverChan.sendKey)
@@ -3472,7 +3476,7 @@ struct WeChatPushSettingsView: View {
             } header: {
                 Text("Server 酱")
             } footer: {
-                Text("在 sct.ftqq.com 微信扫码登录后复制 SendKey；免费版每天有额度限制。")
+                Text("sct.ftqq.com 微信扫码登录 → 「SendKey」页复制 SCT 开头的 Key；免费版有每日条数限制，超额会发送失败。")
             }
 
             Section {
@@ -3484,7 +3488,7 @@ struct WeChatPushSettingsView: View {
             } header: {
                 Text("PushPlus")
             } footer: {
-                Text("在 pushplus.plus 微信登录后复制 token；默认走「一对一推送」。")
+                Text("pushplus.plus 微信扫码登录 → 「一对一推送」复制 token；关注公众号「pushplus 推送加」后才能收到。")
             }
 
             Section {
@@ -3500,7 +3504,7 @@ struct WeChatPushSettingsView: View {
             } header: {
                 Text("WxPusher")
             } footer: {
-                Text("在 wxpusher.zjiecode.com 创建应用后获取 appToken；用户关注应用后可得 UID。")
+                Text("wxpusher.zjiecode.com 微信扫码登录 → 创建应用，复制 AT 开头的 appToken；微信关注该应用后，在「用户管理」复制 UID（UID_ 开头）。UID 和主题至少填一项。")
             }
 
             Section {
@@ -3512,7 +3516,7 @@ struct WeChatPushSettingsView: View {
             } header: {
                 Text("喵提醒")
             } footer: {
-                Text("在 miaotixing.com 创建提醒后复制「提醒码」；喵提醒按官方 trigger 接口发送。")
+                Text("miaotixing.com 微信扫码登录 → 新建提醒，复制「提醒码」（即 t 参数）；按官方 trigger 接口发送。")
             }
 
             Section {
@@ -3538,7 +3542,7 @@ struct WeChatPushSettingsView: View {
                     Text(hub.wechatLastError).font(.caption).foregroundStyle(.red)
                 }
             } footer: {
-                Text(hub.isBound ? "配置保存在服务器推送中心，对所有设备生效。" : "请先到「设置 → 远程推送」绑定 BARK 账号。")
+                Text(hub.isBound ? "配置保存在服务器推送中心，对所有设备生效；总开关在上一级「远程推送」页。" : "请先到「设置 → 远程推送」绑定 BARK 账号。")
             }
         }
         .navigationTitle("微信公众号推送")

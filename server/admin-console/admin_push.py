@@ -21,6 +21,7 @@ MODULES: list[dict[str, str]] = [
     {"key": "meter", "name": "电表值守", "desc": "低电量、拉闸、电表轮询异常"},
     {"key": "house", "name": "房源板块", "desc": "新增、修改、删除房源同步"},
     {"key": "todo", "name": "待办提醒", "desc": "待办事项到点提醒"},
+    {"key": "business", "name": "经营提醒", "desc": "收租、租期到期、包租付租等经营事件"},
 ]
 
 # b42：用户身份三档。当前只用于定向推送分组，不做任何功能权限限制。
@@ -210,6 +211,69 @@ class PushConsole:
         if view is None:
             return {"ok": False, "error": "unauthorized"}
         return {"ok": True, "user": view}
+
+    # ---- b45：经营 / 待办 板块的提醒清单 ----
+    def reminder_board(self, module: str) -> dict[str, Any]:
+        """按模块汇总各账号上报的到点提醒，供后台「经营」「待办事项」板块查看。"""
+        module = str(module or "todo")[:32]
+        if self.hub is None:
+            return {"ok": False, "error": "notify_hub_unavailable"}
+        doc = self.hub.store.doc()
+        now = time.time()
+        items: list[dict[str, Any]] = []
+        for token, user in (doc.get("users") or {}).items():
+            if not isinstance(user, dict):
+                continue
+            all_rem = user.get("reminders")
+            if not isinstance(all_rem, dict):
+                continue
+            seen_ids: set[str] = set()
+            for src, lst in all_rem.items():
+                if not isinstance(lst, list):
+                    continue
+                for r in lst:
+                    if not isinstance(r, dict):
+                        continue
+                    if str(r.get("module") or "todo") != module:
+                        continue
+                    rid = str(r.get("id") or "")
+                    if rid and rid in seen_ids:
+                        continue
+                    if rid:
+                        seen_ids.add(rid)
+                    try:
+                        due = float(r.get("due_at") or 0)
+                    except (TypeError, ValueError):
+                        due = 0
+                    sent_at = float(r.get("sent_at") or 0)
+                    status = "sent" if sent_at else ("pending" if due > now else "due")
+                    if r.get("status") == "failed_too_many_attempts":
+                        status = "failed"
+                    items.append({
+                        "id": rid,
+                        "userToken": str(token),
+                        "username": str(user.get("username") or ""),
+                        "title": str(r.get("title") or ""),
+                        "body": str(r.get("body") or ""),
+                        "dueAt": due,
+                        "dueText": time.strftime("%Y-%m-%d %H:%M", time.localtime(due)) if due else "",
+                        "sentAt": sent_at,
+                        "status": status,
+                        "source": str(src)[:80],
+                    })
+        items.sort(key=lambda x: (x["sentAt"] > 0, x["dueAt"] or 9e18))
+        upcoming = [x for x in items if not x["sentAt"] and x["dueAt"] > now]
+        return {
+            "ok": True,
+            "module": module,
+            "summary": {
+                "total": len(items),
+                "upcoming": len(upcoming),
+                "sent": sum(1 for x in items if x["sentAt"]),
+                "due": sum(1 for x in items if x["status"] == "due"),
+            },
+            "items": items[:200],
+        }
 
     # ---- 房源板块接入用户 ----
     def house_users(self) -> dict[str, Any]:

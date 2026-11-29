@@ -164,6 +164,65 @@ class FakeShareStore:
         return None
 
 
+class FakeLegacyStore:
+    """b45：旧名片式分享地址 ?roomKey=&n=&p= 的回查桩。"""
+
+    class _Signer:
+        def verify(self, token):
+            return None
+
+    share_signer = _Signer()
+
+    def __init__(self, rec):
+        self.rec = rec
+        self.visits = []
+
+    def share_record_by_token(self, token):
+        return None
+
+    def share_record_latest_by_room(self, room_key):
+        return self.rec
+
+    def share_visit_add(self, **kw):
+        self.visits.append(kw)
+
+    def profile_get(self, owner):
+        return {}
+
+    def public_single(self, room_key, mode="masked"):
+        return None
+
+
+class FakeShareCreateStore:
+    """b45：单房分享改回 ?roomKey=&n=&p= ，这里校验返回给 App 的 URL 形状。"""
+
+    class _Signer:
+        def expires(self, days):
+            return 1893456000
+
+        def sign(self, share_id, exp):
+            return "tok"
+
+        def verify(self, token):
+            return None
+
+    share_signer = _Signer()
+
+    def __init__(self):
+        self.url = ""
+
+    def profile_get(self, owner):
+        return {"name": "梁涛", "phone": "13288251132"}
+
+    def share_records_add(self, **kw):
+        self.added = kw
+        return {"id": 9}
+
+    def share_record_finalize(self, share_id, token, url, exp):
+        self.url = url
+        return {"id": share_id, "url": url}
+
+
 class StatsStore:
     def stats(self):
         return {"total": 1}
@@ -196,6 +255,69 @@ class HouseAuthTests(unittest.TestCase):
         done = house_api.route_request(h, "GET", "/s/bogus", FakeShareStore(), None)
         self.assertTrue(done)
         self.assertEqual(h.sent[0][0], 410)
+
+
+class LegacyShareLinkTests(unittest.TestCase):
+    def _handler(self, path):
+        h = FakeAuthHandler(None)
+        h.path = path
+        return h
+
+    def test_legacy_room_key_link_renders(self):
+        store = FakeLegacyStore({"id": 7, "token": "tok", "kind": "single",
+                                 "roomKey": "1-0123测试", "mode": "masked",
+                                 "owner": "", "name": "梁涛",
+                                 "phone": "13288251132", "revoked": 0,
+                                 "expiresAt": 0})
+        h = self._handler("/api/public/h5?roomKey=1-0123%E6%B5%8B%E8%AF%95&n=%E6%A2%81%E6%B6%9B&p=13288251132")
+        done = house_api.route_request(h, "GET", "/api/public/h5", store, None)
+        self.assertTrue(done)
+        codes = [c for c, _ in h.sent]
+        self.assertIn(200, codes)
+        self.assertEqual(len(store.visits), 1)
+        self.assertEqual(store.visits[0]["room_key"], "1-0123测试")
+
+    def test_legacy_room_key_without_record_denied(self):
+        store = FakeLegacyStore(None)
+        h = self._handler("/api/public/h5?roomKey=1-9999")
+        done = house_api.route_request(h, "GET", "/api/public/h5", store, None)
+        self.assertTrue(done)
+        self.assertEqual(h.sent[0][0], 410)
+
+    def test_legacy_room_key_revoked_denied(self):
+        store = FakeLegacyStore({"id": 8, "token": "tok", "kind": "single",
+                                 "roomKey": "1-0123", "mode": "masked",
+                                 "revoked": 1, "expiresAt": 0})
+        h = self._handler("/api/public/h5?roomKey=1-0123")
+        done = house_api.route_request(h, "GET", "/api/public/h5", store, None)
+        self.assertTrue(done)
+        self.assertEqual(h.sent[0][0], 410)
+
+
+class ShareCreateUrlTests(unittest.TestCase):
+    def test_single_share_uses_legacy_room_key_url(self):
+        store = FakeShareCreateStore()
+        h = FakeAuthHandler({"house_access": True})
+        h.path = "/api/house/share/create"
+        h.headers = {"Host": "114.132.93.85:8082"}
+        h._read_json = lambda: {"kind": "single", "roomKey": "1-0123测试",
+                                "name": "梁涛", "phone": "13288251132"}
+        done = house_api.route_request(h, "POST", "/api/house/share/create", store, None)
+        self.assertTrue(done)
+        url = store.url
+        self.assertIn("/api/public/h5?roomKey=", url)
+        self.assertIn("n=%E6%A2%81%E6%B6%9B", url)
+        self.assertIn("p=13288251132", url)
+        self.assertNotIn("/s/", url)
+
+    def test_collection_share_keeps_short_link(self):
+        store = FakeShareCreateStore()
+        h = FakeAuthHandler({"house_access": True})
+        h.path = "/api/house/share/create"
+        h.headers = {"Host": "114.132.93.85:8082"}
+        h._read_json = lambda: {"kind": "collection", "roomKeys": ["1-1", "2-2"]}
+        house_api.route_request(h, "POST", "/api/house/share/create", store, None)
+        self.assertIn("/s/tok", store.url)
 
 
 if __name__ == "__main__":

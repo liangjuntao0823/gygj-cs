@@ -1701,6 +1701,22 @@ class HouseStore:
                 "UPDATE share_records SET owner=? WHERE owner=''", (owner,))
             self._conn.commit()
 
+    def share_record_latest_by_room(self, room_key: str) -> dict[str, Any] | None:
+        """取该房号最近一条单房分享记录（含已撤销/已过期）。
+
+        用于旧的 ?roomKey=&n=&p= 名片式分享地址：链接本身不带 token，服务端按房号
+        回查最近一条记录来统计访问、沿用分享设置，并据此判断是否已被撤销。
+        调用方负责判断 revoked / expiresAt。
+        """
+        room_key = str(room_key or "").strip()
+        if not room_key:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM share_records WHERE room_key=? AND kind='single' "
+                "ORDER BY id DESC LIMIT 1", (room_key,)).fetchone()
+        return self._share_row(row) if row else None
+
     def share_record_by_token(self, token: str) -> dict[str, Any] | None:
         if not token:
             return None

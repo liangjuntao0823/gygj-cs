@@ -334,6 +334,11 @@ def route_request(handler: Any, method: str, path: str, admin: Any) -> bool:
         res = admin.push.save_settings(body)
         _send_json(handler, 200 if res.get("ok") else 400, res)
         return True
+    if path == PREFIX + "/api/push/reminders" and method == "GET":
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(handler.path).query)
+        module = str((q.get("module") or ["todo"])[0])[:20]
+        _send_json(handler, 200, admin.push.reminder_board(module))
+        return True
     if path == PREFIX + "/api/push/send" and method == "POST":
         body = _read_body(handler)
         res = admin.push.send_custom(body.get("userToken"), body.get("deviceIds"),

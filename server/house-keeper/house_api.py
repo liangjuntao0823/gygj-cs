@@ -363,10 +363,42 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
             if not _rate_limit(handler, "h5", 120):
                 return send(429, {"ok": False, "error": "too_many_requests"})
             import h5_page
-            token, rec = public_record()
-            if not rec:
-                return public_denied()
             q = _q(handler)
+            token, rec = public_record()
+            # b45：恢复旧版名片式分享地址 ?roomKey=&n=&p=（不带 token）。
+            # 旧地址可能仍被昨天的卡片引用，服务端按房号回查最近一条有效分享记录：
+            # 有记录就沿用其 mode/名片并统计访问；没有记录也允许只读脱敏渲染，
+            # 保证已经发出去的链接不倒。带 token 的旧短链继续优先。
+            legacy_link = False
+            if not rec and not str(q.get("t") or "").strip():
+                legacy_key = str(q.get("roomKey") or "").strip()
+                if not legacy_key:
+                    return public_denied()
+                latest = store.share_record_latest_by_room(legacy_key)
+                if not latest:
+                    # 没有分享记录的房号不渲染：避免有人拿房号穷举整栋楼。
+                    # 从 App 正常分享过的房源一定会留下记录。
+                    return public_denied("这条分享链接已失效，请让房东在 App 里重新分享。")
+                if latest.get("revoked") or (int(latest.get("expiresAt") or 0)
+                                             and int(latest["expiresAt"]) < int(time.time())):
+                    # 撤销/过期后，旧名片链接也一并失效，避免绕过撤销。
+                    return public_denied()
+                rec = dict(latest or {})
+                token = str(rec.get("token") or "")
+                rec["kind"] = "single"
+                rec["roomKey"] = legacy_key
+                rec["mode"] = "masked" if not rec.get("mode") else rec["mode"]
+                rec["name"] = str(rec.get("name") or q.get("n") or "")
+                rec["phone"] = str(rec.get("phone") or q.get("p") or "")
+                legacy_link = True
+                if rec.get("id"):
+                    # 旧地址没有 t 参数，访问统计直接在这里记一条。
+                    store.share_visit_add(
+                        share_id=int(rec.get("id") or 0), room_key=legacy_key,
+                        mode=str(rec.get("mode") or "masked"),
+                        ref=str(q.get("ref") or ""),
+                        visitor="", ip_hash=_ip_hash(handler),
+                        ua=str(handler.headers.get("User-Agent") or ""))
             wm = None
             try:
                 import json as _json
@@ -375,6 +407,8 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
                     wm = _json.loads(raw_wm)
             except Exception:
                 wm = None
+            if not rec:
+                return public_denied()
             kind = rec.get("kind") or "single"
             mode = "full" if rec.get("mode") == "full" else "masked"
             if kind == "list":
@@ -392,9 +426,15 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
                                                int(rec.get("id") or 0), str(rec.get("owner") or ""),
                                                str(rec.get("name") or ""), str(rec.get("phone") or ""))
             else:
+                # b45：旧名片地址要把 og:url 写成当前这条带 roomKey 的地址，
+                # 否则微信会把已分享的链接又指回 /s/<token>。
+                override = ""
+                if legacy_link:
+                    override = f"{h5_page._origin(handler)}{handler.path}"
                 page = h5_page.render_single(store, handler, token, rec.get("roomKey") or "", mode, wm,
                                           int(rec.get("id") or 0), str(rec.get("owner") or ""),
-                                          str(rec.get("name") or ""), str(rec.get("phone") or ""))
+                                          str(rec.get("name") or ""), str(rec.get("phone") or ""),
+                                          share_url_override=override)
             body = page.encode("utf-8")
             handler.send_response(200)
             handler.send_header("Content-Type", "text/html; charset=utf-8")
@@ -690,10 +730,15 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
                 proto = (handler.headers.get("X-Forwarded-Proto") or "http").split(",")[0].strip()
                 host = handler.headers.get("Host") or ""
                 origin = f"{proto}://{host}".rstrip("/")
-            # b44：短链路径，微信里不再显示一长串 /api/public/h5?t=...；
-            # 老链接 /api/public/h5 继续可用，不影响已发出的分享。
-            url = f"{origin}/s/{urllib.parse.quote(token)}?v={int(time.time())}"
+            # b45：单房分享恢复成旧版名片式地址 ?roomKey=&n=&p=
+            # 微信抓取时显示的是页面标题/图片，不再是一长串 /api/public/h5?t=...；
+            # 合集/选房页仍用 /s/<token>，因为一个链接要带多套房，塞不进 roomKey。
             wm = body.get("watermark")
+            if kind == "single":
+                url = (f"{origin}/api/public/h5?roomKey={urllib.parse.quote(keys[0])}"
+                       f"&n={urllib.parse.quote(name)}&p={urllib.parse.quote(phone)}")
+            else:
+                url = f"{origin}/s/{urllib.parse.quote(token)}?v={int(time.time())}"
             if isinstance(wm, dict) and wm:
                 import json as _json
                 url += "&wm=" + urllib.parse.quote(_json.dumps(wm, ensure_ascii=False))

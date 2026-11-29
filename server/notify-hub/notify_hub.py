@@ -852,18 +852,66 @@ class HubRuntime:
                 "house": "公寓管家-房源", "todo": "公寓管家-待办",
                 "business": "公寓管家-经营提醒"}.get(
                     module, f"公寓管家-{module}")
-
-    # ---- b41 后台推送定制（全局，对所有设备生效）----
+    # ---- b41/b45 后台推送定制（全局，对所有设备生效）----
     # notify.json 顶层 adminPush:
-    #   templates: {"module:event": {"title": "...", "body": "...", "subtitle": ""}}
-    #   groupMode: module | event | custom
+    #   channels: {"bark": {"module:event": {...}}, "wechat": {...}}
+    #   groupMode: module | event | custom   （只影响 Bark 分组）
     #   icon: 默认全局 Bark 图标 URL
     #   groupIcons: {groupName: iconURL}
-    # 模板支持占位符 {title}=原通知主标题, {body}=原正文, {module}, {event}, {time}
+    # 模板支持占位符 {title}=原通知主标题, {body}=原正文, {module}, {event}, {time}，
+    # 以及 dispatch/broadcast 传入 data 里的标量字段（电表：{label}{uid}{remain}{threshold}）。
+    ADMIN_CHANNELS = ("bark", "wechat")
+
+    # 后台每个板块可编辑的推送事件（固定清单，不依赖历史事件是否出现过）。
+    ADMIN_EVENT_CATALOG: tuple[dict[str, Any], ...] = (
+        # 服务器备份的标题/正文在后台「定向推送 → 服务器数据备份通知」单独编辑，
+        # 这里不重复放，避免两套模板叠加。
+        {"module": "system", "name": "通道", "events": (
+            {"event": "test", "name": "通道测试"},
+            {"event": "admin_custom", "name": "管理员通知"},
+        )},
+        {"module": "meter", "name": "电表", "events": (
+            {"event": "low", "name": "低电量",
+             "placeholders": ("{label}", "{remain}", "{threshold}", "{uid}")},
+            {"event": "off", "name": "拉闸",
+             "placeholders": ("{label}", "{remain}", "{threshold}", "{uid}")},
+            {"event": "recover", "name": "恢复合闸", "placeholders": ("{label}", "{uid}")},
+            {"event": "monitor", "name": "监控异常/恢复", "placeholders": ("{body}",)},
+            {"event": "summary", "name": "启动汇总", "placeholders": ("{body}",)},
+        )},
+        {"module": "house", "name": "房源", "events": (
+            {"event": "新增房源", "name": "新增房源"},
+            {"event": "编辑保存", "name": "编辑保存"},
+            {"event": "修改房号", "name": "修改房号"},
+            {"event": "删除房源", "name": "删除房源"},
+            {"event": "ops", "name": "服务器运维告警"},
+        )},
+        {"module": "todo", "name": "待办事项", "events": (
+            {"event": "reminder", "name": "待办提醒"},
+        )},
+        {"module": "business", "name": "经营", "events": (
+            {"event": "rent", "name": "收租提醒"},
+            {"event": "expiry", "name": "租期到期"},
+            {"event": "payout", "name": "包租付租"},
+        )},
+    )
+
     def _admin_push(self, doc: dict[str, Any] | None = None) -> dict[str, Any]:
         d = doc if isinstance(doc, dict) else self.store.doc()
         raw = d.get("adminPush") if isinstance(d.get("adminPush"), dict) else {}
-        templates = raw.get("templates") if isinstance(raw.get("templates"), dict) else {}
+        legacy = raw.get("templates") if isinstance(raw.get("templates"), dict) else {}
+        channels_raw = raw.get("channels") if isinstance(raw.get("channels"), dict) else {}
+
+        def _clean_tpls(src: Any) -> dict[str, dict[str, Any]]:
+            if not isinstance(src, dict):
+                return {}
+            return {str(k): v for k, v in src.items() if isinstance(v, dict)}
+
+        bark = _clean_tpls(channels_raw.get("bark"))
+        if not bark:
+            # b41~b44 存的是单套 templates，迁移成 Bark 通道，微信通道默认留空。
+            bark = _clean_tpls(legacy)
+        wechat = _clean_tpls(channels_raw.get("wechat"))
         group_icons = raw.get("groupIcons") if isinstance(raw.get("groupIcons"), dict) else {}
         backup = raw.get("backupNotify") if isinstance(raw.get("backupNotify"), dict) else {}
         raw_tokens = backup.get("userTokens") if isinstance(backup.get("userTokens"), list) else []
@@ -873,7 +921,9 @@ class HubRuntime:
             if s and s not in tokens:
                 tokens.append(s)
         return {
-            "templates": {str(k): v for k, v in templates.items() if isinstance(v, dict)},
+            "channels": {"bark": bark, "wechat": wechat},
+            # 兼容旧后台页面/旧接口读取
+            "templates": bark,
             "groupMode": str(raw.get("groupMode") or "module"),
             "icon": str(raw.get("icon") or ""),
             "groupIcons": {str(k): str(v) for k, v in group_icons.items()},
@@ -907,45 +957,70 @@ class HubRuntime:
             for label in ("新增房源", "编辑保存", "修改房号", "删除房源"):
                 if event_type == label:
                     keys.append(f"house:{label}")
+        if module == "house" and event_type.startswith("ops_"):
+            keys.append("house:ops")
         return keys
 
-    def _customize(self, module: str, event_type: str, title: str, body: str,
-                   subtitle: str) -> tuple[str, str, str, str, str]:
-        """返回 title/body/subtitle/group/icon；没有后台定制时原样返回默认分组。"""
+    def _customize(self, channel: str, module: str, event_type: str, title: str, body: str,
+                   subtitle: str = "", data: dict[str, Any] | None = None
+                   ) -> tuple[str, str, str, str, str]:
+        """按通道渲染文案并返回 title/body/subtitle/group/icon。
+
+        b45：Bark 与微信公众号各用一套模板，互不覆盖；没配的通道保持原始文案。
+        分组与图标只用于 Bark。
+        """
         doc = self.store.doc()
         settings = self._admin_push(doc)
-        tpls = settings.get("templates") if isinstance(settings.get("templates"), dict) else {}
+        channel = channel if channel in self.ADMIN_CHANNELS else "bark"
+        channel_tpls = settings["channels"].get(channel) or {}
+        bark_tpls = settings["channels"].get("bark") or {}
         template_key = ""
         tpl = None
         for key in self._template_keys(module, event_type):
-            candidate = tpls.get(key)
+            candidate = channel_tpls.get(key)
             if isinstance(candidate, dict):
                 tpl = candidate
                 template_key = key
                 break
         if tpl is None:
             template_key = f"{module}:{event_type}"
+        vars_map: dict[str, Any] = {"title": title, "body": body, "module": module,
+                                    "event": event_type, "time": time_string()}
+        if isinstance(data, dict):
+            for key, val in data.items():
+                if key not in vars_map and isinstance(val, (str, int, float, bool)):
+                    vars_map[key] = str(val)
         if isinstance(tpl, dict):
-            vars_map = {"title": title, "body": body, "module": module,
-                        "event": event_type, "time": time_string()}
-            title = render_text(str(tpl.get("title") or "{title}"), vars_map)[:120] or title
-            body = render_text(str(tpl.get("body") or "{body}"), vars_map)[:1000] or body
-            subtitle = render_text(str(tpl.get("subtitle") or ""), vars_map)[:120]
+            tpl_title = str(tpl.get("title") or "").strip()
+            tpl_body = str(tpl.get("body") or "").strip()
+            tpl_sub = str(tpl.get("subtitle") or "").strip()
+            if tpl_title:
+                title = render_text(tpl_title, vars_map)[:120] or title
+            if tpl_body:
+                body = render_text(tpl_body, vars_map)[:1000] or body
+            subtitle = render_text(tpl_sub, vars_map)[:120] if tpl_sub else ""
         mode = settings.get("groupMode") or "module"
         if mode == "event":
             group = f"{self._group(module)}-{event_type}"
         elif mode == "custom":
-            group = str(tpls.get(template_key, {}).get("group") or self._group(module))
+            group = str(bark_tpls.get(template_key, {}).get("group") or self._group(module))
         else:
             group = self._group(module)
         icon = str(settings.get("icon") or "")
         group_icon = str(settings.get("groupIcons", {}).get(group) or "")
         return title, body, subtitle, group, (group_icon or icon)
 
+    def _wechat_text(self, module: str, event_type: str, title: str, body: str,
+                     data: dict[str, Any] | None = None) -> tuple[str, str]:
+        wx_title, wx_body, _, _, _ = self._customize(
+            "wechat", module, event_type, title, body, "", data)
+        return wx_title, wx_body
+
     def admin_catalog(self) -> dict[str, Any]:
-        """后台可选事件清单：内置模块 + 各用户历史事件类型，并回显默认文案。"""
+        """后台可编辑事件清单：按板块返回固定事件 + 自定义文案 + 占位符。"""
         doc = self.store.doc()
-        seen: dict[str, dict[str, Any]] = {}
+        settings = self._admin_push(doc)
+        seen: dict[str, dict[str, str]] = {}
         for user in doc.get("users", {}).values():
             if not isinstance(user, dict):
                 continue
@@ -953,37 +1028,53 @@ class HubRuntime:
                 if not isinstance(ev, dict):
                     continue
                 mod, typ = str(ev.get("module") or ""), str(ev.get("type") or "")
-                if not mod or not typ:
-                    continue
-                key = f"{mod}:{typ}"
-                if key not in seen:
-                    seen[key] = {"key": key, "module": mod, "event": typ,
-                                 "title": str(ev.get("title") or ""),
-                                 "body": str(ev.get("body") or "")}
-        for mod, name in (("system", "通道"), ("meter", "电表"), ("house", "房源"),
-                          ("todo", "待办"), ("business", "经营提醒")):
-            for typ, label in (("low", "低电量"), ("off", "拉闸"), ("test", "通道测试")):
-                key = f"{mod}:{typ}"
-                seen.setdefault(key, {"key": key, "module": mod, "event": typ,
-                                      "title": f"【{name}{label}】", "body": "{body}"})
-        # b41：这些事件类型带唯一 ID（或业务里是动态文案），后台必须直接看到
-        # 稳定的归类模板 key，而不是等第一条推送出现后才可编辑。
-        for key, module, event, title in (
-                ("house:新增房源", "house", "新增房源", "房源新增"),
-                ("house:编辑保存", "house", "编辑保存", "房源修改"),
-                ("house:修改房号", "house", "修改房号", "房源改号"),
-                ("house:删除房源", "house", "删除房源", "房源删除"),
-                ("todo:reminder", "todo", "reminder", "待办提醒"),
-                ("business:rent", "business", "rent", "收租提醒"),
-                ("business:expiry", "business", "expiry", "租期到期提醒"),
-                ("business:payout", "business", "payout", "包租付租提醒"),
-                ("system:backup", "system", "backup", "服务器备份"),
-                ("system:admin_custom", "system", "admin_custom", "管理员通知")):
-            seen.setdefault(key, {"key": key, "module": module, "event": event,
-                                  "title": title, "body": "{body}"})
-        settings = self._admin_push(doc)
-        return {"ok": True, "settings": settings,
-                "events": sorted(seen.values(), key=lambda x: (x["module"], x["event"]))}
+                if mod and typ:
+                    seen.setdefault(f"{mod}:{typ}", {"module": mod, "event": typ})
+        modules: list[dict[str, Any]] = []
+        known: set[str] = set()
+        for group in self.ADMIN_EVENT_CATALOG:
+            events = []
+            for item in group["events"]:
+                event = item["event"]
+                key = f"{group['module']}:{event}"
+                known.add(key)
+                placeholders = ["{title}", "{body}", "{time}"]
+                for extra in item.get("placeholders", ()):
+                    if extra not in placeholders:
+                        placeholders.append(extra)
+                channels = {}
+                for channel in self.ADMIN_CHANNELS:
+                    tpl = (settings["channels"].get(channel) or {}).get(key) or {}
+                    channels[channel] = {"title": str(tpl.get("title") or ""),
+                                         "body": str(tpl.get("body") or "")}
+                events.append({"key": key, "event": event, "name": item["name"],
+                               "placeholders": placeholders,
+                               "defaultTitle": "{title}", "defaultBody": "{body}",
+                               "channels": channels})
+            modules.append({"module": group["module"], "name": group["name"],
+                            "events": events})
+        # 历史里出现过但不在固定清单的事件（如房源 ops_xxx）：挂到对应板块末尾，避免无法编辑。
+        names = {g["module"]: g["name"] for g in self.ADMIN_EVENT_CATALOG}
+        extra_by_module: dict[str, list[dict[str, Any]]] = {}
+        for key, meta in seen.items():
+            if key in known:
+                continue
+            mod = meta["module"]
+            extra_by_module.setdefault(mod, []).append({
+                "key": key, "event": meta["event"], "name": meta["event"],
+                "placeholders": ["{title}", "{body}", "{time}"],
+                "defaultTitle": "{title}", "defaultBody": "{body}",
+                "channels": {ch: {"title": str(((settings["channels"].get(ch) or {}).get(key) or {}).get("title") or ""),
+                                  "body": str(((settings["channels"].get(ch) or {}).get(key) or {}).get("body") or "")}
+                             for ch in self.ADMIN_CHANNELS},
+            })
+        for mod, items in extra_by_module.items():
+            target = next((m for m in modules if m["module"] == mod), None)
+            if target is None:
+                target = {"module": mod, "name": names.get(mod, mod), "events": []}
+                modules.append(target)
+            target["events"].extend(items)
+        return {"ok": True, "settings": settings, "modules": modules}
 
     def set_admin_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(payload, dict):
@@ -991,19 +1082,29 @@ class HubRuntime:
         with self.store.lock:
             d = self.store.doc()
             old = self._admin_push(d)
-            templates = payload.get("templates")
-            if isinstance(templates, dict):
-                clean = {}
-                for key, tpl in templates.items():
+            channels_in = payload.get("channels") if isinstance(payload.get("channels"), dict) else {}
+            # 兼容旧后台：只传 templates 时按 Bark 通道处理
+            if not channels_in and isinstance(payload.get("templates"), dict):
+                channels_in = {"bark": payload.get("templates")}
+            for channel in self.ADMIN_CHANNELS:
+                src = channels_in.get(channel)
+                if not isinstance(src, dict):
+                    continue
+                current = dict(old["channels"].get(channel) or {})
+                for key, tpl in src.items():
+                    key = str(key)[:80]
                     if not isinstance(tpl, dict):
                         continue
-                    clean[str(key)[:80]] = {
-                        "title": str(tpl.get("title") or "")[:120],
-                        "body": str(tpl.get("body") or "")[:1000],
-                        "subtitle": str(tpl.get("subtitle") or "")[:120],
-                        "group": str(tpl.get("group") or "")[:60],
-                    }
-                old["templates"] = clean
+                    clean = {"title": str(tpl.get("title") or "")[:120],
+                             "body": str(tpl.get("body") or "")[:1000],
+                             "subtitle": str(tpl.get("subtitle") or "")[:120],
+                             "group": str(tpl.get("group") or "")[:60]}
+                    if not any(clean[k] for k in ("title", "body", "subtitle")):
+                        # 三个都清空 = 恢复默认，不再占着 key
+                        current.pop(key, None)
+                    else:
+                        current[key] = clean
+                old["channels"][channel] = current
             if "groupMode" in payload:
                 old["groupMode"] = payload["groupMode"] if payload["groupMode"] in (
                     "module", "event", "custom") else "module"
@@ -1012,10 +1113,11 @@ class HubRuntime:
             if isinstance(payload.get("groupIcons"), dict):
                 old["groupIcons"] = {str(k)[:60]: str(v)[:300]
                                      for k, v in payload["groupIcons"].items()}
+            # 兼容旧字段：把 Bark 模板同步回扁平 templates
+            old["templates"] = dict(old["channels"].get("bark") or {})
             d["adminPush"] = old
             self.store.save(d)
         return {"ok": True, "settings": self._admin_push()}
-
     def send_admin_custom(self, user_token: str, device_ids: list[str] | None,
                           title: str, body: str) -> dict[str, Any]:
         title = str(title or "").strip()[:120] or "管理员通知"
@@ -1111,8 +1213,10 @@ class HubRuntime:
         title = str(title or "通知")[:120]
         body = str(body or "")[:1000]
 
+        # b45：微信与 Bark 各用一套后台模板，微信先按原始文案渲染，避免套用 Bark 定制。
+        wx_title, wx_body = self._wechat_text(module, event_type, title, body, data)
         title, body, subtitle, group, icon = self._customize(
-            module, event_type, title, body, subtitle)
+            "bark", module, event_type, title, body, subtitle, data)
         # 阶段 A：锁内收集每个用户的投递设备快照（跨用户）
         targets: list[tuple[str, dict, list, bool]] = []
         with self.store.lock:
@@ -1183,7 +1287,7 @@ class HubRuntime:
             wx: dict[str, Any] = {}
             if wechat_ready:
                 try:
-                    wx = self.wechat_deliver(user_token, title, body)
+                    wx = self.wechat_deliver(user_token, wx_title, wx_body)
                 except Exception as exc:
                     wx = {"ok": False, "error": str(exc)[:120]}
                     log.exception("微信推送补发失败")
@@ -1240,8 +1344,9 @@ class HubRuntime:
         title = str(title or "通知")[:120]
         body = str(body or "")[:1000]
         user_token = str(user_token or "")
+        wx_title, wx_body = self._wechat_text(module, event_type, title, body, data)
         title, body, subtitle, group, icon = self._customize(
-            module, event_type, title, body, subtitle)
+            "bark", module, event_type, title, body, subtitle, data)
 
         # 阶段 A：锁内校验/去重/建事件/取设备快照
         with self.store.lock:
@@ -1338,7 +1443,7 @@ class HubRuntime:
         wx: dict[str, Any] = {}
         if wechat_ready:
             try:
-                wx = self.wechat_deliver(user_token, title, body)
+                wx = self.wechat_deliver(user_token, wx_title, wx_body)
             except Exception as exc:
                 wx = {"ok": False, "error": str(exc)[:120]}
 

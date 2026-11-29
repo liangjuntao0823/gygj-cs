@@ -549,6 +549,12 @@ def format_uid_room(uid: str) -> str:
     return ""
 
 
+def _meter_vars(uid: str, label: str, shengyu: float, threshold: float) -> dict[str, Any]:
+    """b45：给后台电表文案模板提供与 App 一致的占位符。"""
+    return {"label": label, "uid": uid, "remain": f"{shengyu:g}",
+            "threshold": f"{threshold:g}"}
+
+
 def meter_label(uid: str, room: str = "") -> str:
     """告警/汇总文案里的电表显示名：App 同步房号备注优先，缺失时按户号规则兜底，再不行用户号尾号。"""
     room = str(room or "").strip()
@@ -728,7 +734,8 @@ class Engine:
                 ts["last_error"] = ""
                 ts["last_ok_at"] = now_ts()
                 if was_failing:
-                    self._push_tenant(svc, tenant, "【电表监控恢复】", "电表查询已恢复正常。")
+                    self._push_tenant(svc, tenant, "【电表监控恢复】", "电表查询已恢复正常。",
+                                      event_type="monitor")
                 if startup and svc.get("startup_summary", True) and not ts.get("startup_sent"):
                     self._startup_summary(svc, tenant, ts, threshold)
                     ts["startup_sent"] = True
@@ -770,6 +777,7 @@ class Engine:
                 svc, tenant, "【电表监控异常】",
                 f"云端值守已连续 {ts['consecutive_failures']} 轮无法查询电表平台，"
                 "请检查服务器网络或在 App 重新粘贴微信查询链接。",
+                event_type="monitor",
             )
 
     # ---- 判定与推送（纯状态迁移，便于单测直接调用）----
@@ -819,7 +827,8 @@ class Engine:
                         title, subtitle, body = rendered
                     else:
                         title, subtitle, body = "【电表拉闸】", "", f"{label} 电表已拉闸，请及时处理。"
-                    if self._push_tenant(svc, tenant, title, body, keys=keys, subtitle=subtitle) > 0:
+                    if self._push_tenant(svc, tenant, title, body, keys=keys, subtitle=subtitle,
+                                         event_type="off", data=_meter_vars(uid, label, shengyu, threshold)) > 0:
                         m["last_off_push"] = now
                         sent_titles.append(title)
             elif not self._within_period(m, "last_off_push", now, period_seconds):
@@ -829,7 +838,8 @@ class Engine:
                     title, subtitle, body = rendered
                 else:
                     title, subtitle, body = "【电表拉闸提醒】", "", f"{label} 仍处于拉闸状态，请尽快处理。"
-                if self._push_tenant(svc, tenant, title, body, keys=keys, subtitle=subtitle) > 0:
+                if self._push_tenant(svc, tenant, title, body, keys=keys, subtitle=subtitle,
+                                     event_type="off", data=_meter_vars(uid, label, shengyu, threshold)) > 0:
                     m["last_off_push"] = now
                     sent_titles.append(title)
             # 拉闸期间挂起低电量状态，避免重复噪音
@@ -838,7 +848,8 @@ class Engine:
             m["off_active"] = False
             if svc.get("notify_recovery", True):
                 title, body = "【电表恢复】", f"{label} 已恢复合闸供电。"
-                if self._push_tenant(svc, tenant, title, body, keys=keys) > 0:
+                if self._push_tenant(svc, tenant, title, body, keys=keys,
+                                     event_type="recover", data=_meter_vars(uid, label, shengyu, threshold)) > 0:
                     sent_titles.append(title)
 
         # 2) 低电量：边沿立即推 + 持续复提醒 + 回升恢复
@@ -852,7 +863,8 @@ class Engine:
                         title, subtitle, body = rendered
                     else:
                         title, subtitle, body = "【电表低电量】", "", f"{label} 剩余 {shengyu:g} 度（阈值 {threshold:g} 度），请及时充值。"
-                    if self._push_tenant(svc, tenant, title, body, keys=keys, subtitle=subtitle) > 0:
+                    if self._push_tenant(svc, tenant, title, body, keys=keys, subtitle=subtitle,
+                                         event_type="low", data=_meter_vars(uid, label, shengyu, threshold)) > 0:
                         m["last_low_push"] = now
                         sent_titles.append(title)
             elif not self._within_period(m, "last_low_push", now, period_seconds):
@@ -862,7 +874,8 @@ class Engine:
                     title, subtitle, body = rendered
                 else:
                     title, subtitle, body = "【电表低电量提醒】", "", f"{label} 仍剩 {shengyu:g} 度（阈值 {threshold:g} 度），请尽快充值。"
-                if self._push_tenant(svc, tenant, title, body, keys=keys, subtitle=subtitle) > 0:
+                if self._push_tenant(svc, tenant, title, body, keys=keys, subtitle=subtitle,
+                                     event_type="low", data=_meter_vars(uid, label, shengyu, threshold)) > 0:
                     m["last_low_push"] = now
                     sent_titles.append(title)
         elif m.get("low_active") and not is_off:
@@ -870,7 +883,8 @@ class Engine:
             if low_alert_on and svc.get("notify_recovery", True) and shengyu > 0 and shengyu >= threshold:
                 title = "【电量恢复】"
                 body = f"{label} 剩余 {shengyu:g} 度，已高于阈值 {threshold:g} 度。"
-                if self._push_tenant(svc, tenant, title, body, keys=keys) > 0:
+                if self._push_tenant(svc, tenant, title, body, keys=keys,
+                                     event_type="recover", data=_meter_vars(uid, label, shengyu, threshold)) > 0:
                     sent_titles.append(title)
         return sent_titles
 
@@ -921,7 +935,7 @@ class Engine:
         else:
             period_text = f"每 {period // 60:g} 分钟轮询"
         body = f"云端值守已启动：共 {total} 块表，最低 {head}；拉闸 {off_n} 户。阈值 {threshold:g} 度，{period_text}。"
-        self._push_tenant(svc, tenant, "公寓管家电表值守", body)
+        self._push_tenant(svc, tenant, "公寓管家电表值守", body, event_type="summary")
 
     # ---- CLI 辅助 ----
     def cli_bindings(self) -> int:

@@ -160,7 +160,8 @@ def _qr(store: Any, origin: str, token: str, owner: str = "") -> str:
 def render_single(store: Any, handler: Any, token: str, room_key: str,
                   mode: str, wm: dict[str, Any] | None = None,
                   share_id: int = 0, owner: str = "",
-                  display_name: str = "", display_phone: str = "") -> str:
+                  display_name: str = "", display_phone: str = "",
+                  share_url_override: str = "") -> str:
     origin = _origin(handler)
     profile = store.profile_get(owner)
     name = display_name or profile.get("name") or ""
@@ -168,7 +169,7 @@ def render_single(store: Any, handler: Any, token: str, room_key: str,
     room = _room_view(store, origin, token, room_key, mode, share_id)
     if not room:
         return tpl.simple_error("该房源暂不可见", "房源已出租或已下架，请联系房东获取最新房源。")
-    share_url = page_url(origin, token)
+    share_url = share_url_override or page_url(origin, token)
     wm_html = _watermark_html(wm)
     track = _track_script(origin, token, room_key, mode)
     contact = f"{name}-{phone}" if phone else name

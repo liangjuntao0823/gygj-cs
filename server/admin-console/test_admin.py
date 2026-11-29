@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,7 @@ import admin_auth as aauth          # noqa: E402
 import admin_sys as asym            # noqa: E402
 import admin_meter as amet          # noqa: E402
 import admin_house as ahou          # noqa: E402
+import admin_push as apush        # noqa: E402
 import admin_web as aw              # noqa: E402
 import house_store as hs            # noqa: E402
 
@@ -504,6 +506,27 @@ class RouteTests(unittest.TestCase):
     def test_non_admin_path_returns_false(self) -> None:
         self.assertFalse(aw.route_request(FakeHandler("/api/meter/health"), "GET",
                                           "/api/meter/health", self._admin()))
+
+
+class ReminderBoardTests(unittest.TestCase):
+    def test_business_and_todo_split(self) -> None:
+        now = time.time()
+        users = {"tk1": {"username": "涛", "reminders": {"dev1": [
+            {"id": "biz-rent-1", "module": "business", "title": "收租提醒",
+             "body": "1-101 本月租金", "due_at": now + 3600},
+            {"id": "todo-1", "module": "todo", "title": "待办提醒",
+             "body": "换门锁", "due_at": now - 10},
+        ]}}}
+        hub = FakeHub(users)
+        pc = apush.PushConsole(hub, None)
+        biz = pc.reminder_board("business")
+        self.assertTrue(biz["ok"])
+        self.assertEqual(biz["summary"]["total"], 1)
+        self.assertEqual(biz["summary"]["upcoming"], 1)
+        self.assertEqual(biz["items"][0]["title"], "收租提醒")
+        todo = pc.reminder_board("todo")
+        self.assertEqual(todo["summary"]["total"], 1)
+        self.assertEqual(todo["items"][0]["status"], "due")
 
 
 if __name__ == "__main__":

@@ -551,7 +551,7 @@ class TestAdminPushCustomization(unittest.TestCase):
         }
         self.hub.store.save(d)
         title, body, _sub, group, icon = self.hub._customize(
-            "house", "change", "原标题", "原正文", "")
+            "bark", "house", "change", "原标题", "原正文", "")
         self.assertEqual(title, "改房提醒-change")
         self.assertEqual(body, "原：原正文")
         self.assertEqual(group, "自定义组")
@@ -566,15 +566,44 @@ class TestAdminPushCustomization(unittest.TestCase):
         }
         self.hub.store.save(d)
         title, body, _sub, group, _icon = self.hub._customize(
-            "business", "business_biz-rent-20261129-house1", "收租提醒", "1-101 交租", "")
+            "bark", "business", "business_biz-rent-20261129-house1", "收租提醒", "1-101 交租", "")
         self.assertEqual(title, "收租自定义")
         self.assertEqual(body, "提醒：1-101 交租")
         catalog = self.hub.admin_catalog()
-        keys = {e["key"] for e in catalog["events"]}
+        keys = {e["key"] for m in catalog["modules"] for e in m["events"]}
         self.assertIn("business:rent", keys)
         self.assertIn("business:expiry", keys)
         self.assertIn("business:payout", keys)
         self.assertIn("todo:reminder", keys)
+
+    def test_channel_templates_are_independent(self):
+        self.hub.register(code="123456", username="涛", bark_key=KEY_A)
+        res = self.hub.set_admin_settings({"channels": {
+            "bark": {"meter:low": {"title": "BARK低电", "body": "余{remain}度"}},
+            "wechat": {"meter:low": {"title": "微信低电", "body": "房{label}剩{remain}度"}},
+        }})
+        self.assertTrue(res["ok"])
+        bark = self.hub._customize("bark", "meter", "low", "原标题", "原正文", "",
+                                   {"label": "1-101", "remain": "9"})
+        wx = self.hub._customize("wechat", "meter", "low", "原标题", "原正文", "",
+                                 {"label": "1-101", "remain": "9"})
+        self.assertEqual(bark[0], "BARK低电")
+        self.assertEqual(bark[1], "余9度")
+        self.assertEqual(wx[0], "微信低电")
+        self.assertEqual(wx[1], "房1-101剩9度")
+        # 只改 Bark 时微信保持原文案，不串用
+        wx2 = self.hub._customize("wechat", "meter", "off", "原拉闸", "原拉闸正文", "")
+        self.assertEqual(wx2[0], "原拉闸")
+        self.assertEqual(wx2[1], "原拉闸正文")
+        # 清空微信这篇即恢复默认，且不影响 Bark
+        cleared = self.hub.set_admin_settings({"channels": {"wechat": {
+            "meter:low": {"title": "", "body": "", "subtitle": ""}}}})
+        self.assertTrue(cleared["ok"])
+        wx3 = self.hub._customize("wechat", "meter", "low", "原标题", "原正文", "")
+        self.assertEqual(wx3[0], "原标题")
+        bark_again = self.hub._customize("bark", "meter", "low", "原标题", "原正文", "",
+                                         {"label": "1-101", "remain": "9"})
+        self.assertEqual(bark_again[0], "BARK低电")
 
     def test_wechat_config_roundtrip(self):
         self.hub.register(code="123456", username="涛", bark_key=KEY_A)

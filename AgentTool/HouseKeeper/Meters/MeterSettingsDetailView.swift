@@ -322,7 +322,6 @@ struct NotifyHubSettingsView: View {
     @State private var formTip: String?
     @State private var testTip: String?
     @State private var confirmLogout = false
-    @State private var serverInput = ""
     @State private var renameDevice: NotifyHubDevice?
     @State private var renameText = ""
 
@@ -333,36 +332,6 @@ struct NotifyHubSettingsView: View {
 
     var body: some View {
         Form {
-            Section {
-                VStack(alignment: .leading, spacing: 7) {
-                    Label("通道服务器", systemImage: "server.rack")
-                        .font(.system(size: 13))
-                    TextField("留空则使用「账号与服务器」里的地址", text: $serverInput)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .keyboardType(.URL)
-                        .font(.system(size: 13))
-                    if serverInput != (MeterStore.shared.settings.barkEndpointRaw ?? "") {
-                        Button("保存这个地址") {
-                            hub.updateBarkEndpoint(serverInput)
-                            serverInput = MeterStore.shared.settings.barkEndpointRaw ?? ""
-                        }
-                        .font(.system(size: 12, weight: .semibold))
-                        .disabled(hub.busy)
-                    }
-                }
-                HStack {
-                    Label("投递隔离", systemImage: "person.crop.circle.badge.checkmark")
-                        .font(.system(size: 13))
-                    Spacer()
-                    Text("仅发本账号设备")
-                        .font(.system(size: 12))
-                        .foregroundColor(.themeAccentDark)
-                }
-            } footer: {
-                Text("这里默认留空，表示跟随「设置 → 账号与服务器」的地址，不再写死某台服务器；需要单独指定时在上一栏填写并保存。推送通道按账号隔离，服务器只把事件发到该账号绑定的手机；各业务模块与微信公众号的开关在「设置 → 远程推送」首页。")
-            }
-
             if !hub.isBound {
                 bindSection
             } else {
@@ -380,7 +349,6 @@ struct NotifyHubSettingsView: View {
                 let cosName = CloudUser.username.trimmingCharacters(in: .whitespacesAndNewlines)
                 usernameInput = cosName.isEmpty ? hub.username : cosName
             }
-            serverInput = MeterStore.shared.settings.barkEndpointRaw ?? ""
             if hub.isBound { Task { await hub.refreshMe() } }
         }
         .alert("重命名这台设备", isPresented: Binding(
@@ -741,7 +709,19 @@ struct CloudPushSettingsView: View {
                         }
                     }
                 )) {
-                    Label("远程推送总开关", systemImage: "bell.badge.fill")
+                    Label("Bark 推送总开关", systemImage: "bell.badge.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                }
+                .disabled(!hub.isBound)
+                Toggle(isOn: Binding(
+                    get: { hub.wechatSettings.enabled },
+                    set: { on in
+                        var s = hub.wechatSettings
+                        s.enabled = on
+                        Task { await hub.saveWeChatSettings(s) }
+                    }
+                )) {
+                    Label("微信公众号推送总开关", systemImage: "message.badge.filled.fill")
                         .font(.system(size: 14, weight: .semibold))
                 }
                 .disabled(!hub.isBound)
@@ -749,7 +729,7 @@ struct CloudPushSettingsView: View {
                 Text("总开关")
             } footer: {
                 Text(hub.isBound
-                     ? "关闭后 Bark 与微信公众号都不再发送任何板块通知；单个板块的 BARK / 微信开关只停对应通道，互不影响。"
+                     ? "Bark 总开关关掉后所有板块都不再发 Bark，也不再发微信公众号（微信只是副本）。微信公众号总开关只控制微信副本，不影响 Bark；单个板块的 BARK / 微信开关只停对应通道。"
                      : "先到下方「推送通道」绑定 Bark 账号，绑定后总开关才可操作。")
             }
 
@@ -850,26 +830,6 @@ struct CloudPushSettingsView: View {
             } footer: {
                 Text(moduleFooter)
             }
-
-            Section {
-                NavigationLink {
-                    MeterTemplateEditView(eventKey: "low", navTitle: "低电量文案")
-                } label: {
-                    Label("低电量通知文案", systemImage: "battery.25")
-                        .font(.system(size: 13))
-                }
-                NavigationLink {
-                    MeterTemplateEditView(eventKey: "off", navTitle: "拉闸文案")
-                } label: {
-                    Label("拉闸通知文案", systemImage: "power")
-                        .font(.system(size: 13))
-                }
-            } header: {
-                Text("自定义文案")
-            } footer: {
-                Text("自定义主标题、副标题、正文与时间显示，支持占位符，可先预览真实推送；留空字段自动回退默认文案。需先绑定推送通道。")
-            }
-            .disabled(!hub.isBound)
         }
         .navigationTitle("远程推送")
         .navigationBarTitleDisplayMode(.inline)
@@ -932,7 +892,7 @@ struct CloudPushSettingsView: View {
             return "请先绑定 BARK 推送通道；微信公众号也使用同一个服务器账号。"
         }
         if !hub.channelEnabled {
-            return "远程推送总开关已关闭，BARK 与微信两列开关暂不可操作；先打开顶部总开关。"
+            return "Bark 推送总开关已关闭，BARK 与微信两列开关暂不可操作；先打开顶部 Bark 总开关。"
         }
         var text = "每行右侧两个开关互相独立：BARK 决定本板块通知是否下发；微信只控制是否额外抄送一份公众号，不影响 BARK 和本机通知判定。"
         if !hub.wechatSettings.enabled {
