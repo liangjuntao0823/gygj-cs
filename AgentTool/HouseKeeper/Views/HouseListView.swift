@@ -385,7 +385,15 @@ struct HouseListView: View {
             }
             // b50：刷新时发现未配置服务器，点「去配置」直接进服务器配置页
             .sheet(isPresented: $showServerConfig) {
-                NavigationStack { ServerConfigView() }
+                NavigationStack {
+                    ServerConfigView()
+                        // b52：从刷新提示直接进配置页时，给一个明确的关闭入口，避免只能下滑关窗
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("关闭") { showServerConfig = false }
+                            }
+                        }
+                }
             }
             .navigationDestination(item: $showDetailHouse) { house in
                 HouseDetailView(house: house)
@@ -480,7 +488,10 @@ struct HouseListView: View {
                         title: Text("请先配置服务器"),
                         message: Text("还没有配置服务器地址或绑定授权令牌。请先到服务器配置页填写地址并连接，再刷新房源。"),
                         primaryButton: .default(Text("去配置")) {
-                            showServerConfig = true
+                            // b52：等系统弹窗完成收起再拉起 sheet，避免 iOS 17 上同帧呈现被丢弃
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                                showServerConfig = true
+                            }
                         },
                         secondaryButton: .cancel(Text("取消")))
                 case .confirm(let deep, let summary):
