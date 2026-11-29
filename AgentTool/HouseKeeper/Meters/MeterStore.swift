@@ -1075,6 +1075,9 @@ final class NotifyHub: ObservableObject {
             "platform": "ios"
         ]
         _ = try? await request("register", method: "POST", body: body)
+        // b44：冷启动就拉一次公众号配置，只开微信的账号不必先进「远程推送」页，
+        // 待办/经营提醒的远程可用判断（wechatReady）才能立即生效。
+        await fetchWeChatSettings()
     }
 
     func refreshMe() async {
