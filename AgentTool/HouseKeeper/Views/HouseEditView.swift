@@ -880,6 +880,7 @@ struct HouseEditView: View {
                 if HouseServerMode.ready {
                     Task {
                         let taskID = SyncTaskCenter.shared.begin(
+                            id: UUID(),
                             kind: .mediaDelete, title: "删服务器媒体",
                             roomKeys: [rk], total: max(1, removed.count),
                             note: "准备删除", files: removed.map { $0.name })
