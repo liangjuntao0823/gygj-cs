@@ -182,7 +182,8 @@ def render_single(store: Any, handler: Any, token: str, room_key: str,
     desc = f"利保米兰公馆\n{contact}"
     # 微信聊天卡片标题用“小区 · 户型”，不再只显示一个“复式”；
     # 正文保留姓名电话，旧版个人信息卡片观感由自定义域名 + HTTPS 恢复。
-    title = f"利保米兰公馆 · {room['title']}"
+    # b44：微信卡片标题带上名片姓名，恢复“个人信息卡片”的观感；没填名片时只显示小区+户型。
+    title = f"{name + ' · ' if name else ''}利保米兰公馆 · {room['title']}"
     return tpl.masked_single(title, desc, name, phone, room["video_tags"],
                              room["image_urls"], room["cover_url"], _qr(store, origin, token, owner),
                              share_url, wm_html, track)

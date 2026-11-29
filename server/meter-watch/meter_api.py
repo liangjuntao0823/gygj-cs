@@ -199,7 +199,8 @@ class CloudHandler(BaseHTTPRequestHandler):
             nh.route_request(self, "GET", path, self.ctx.hub)
             return
         if (path == ha.PREFIX or path.startswith(ha.PREFIX + "/")
-                or path == ha.PUBLIC_PREFIX or path.startswith(ha.PUBLIC_PREFIX + "/")):
+                or path == ha.PUBLIC_PREFIX or path.startswith(ha.PUBLIC_PREFIX + "/")
+                or path == "/s" or path.startswith("/s/")):
             ha.route_request(self, "GET", path, self.ctx.house_store, self.ctx.hub)
             return
         if path == "/api/meter/health":
