@@ -869,7 +869,13 @@ final class TaskRetryPerformer {
         case .cloudDelete:
             await retryCloudDelete(item, completion: completion)
         case .pushUp:
-            await retryPushUp(item, completion: completion)
+            // b47 兼容：旧版本把「上传收租账本」错记成 .pushUp，升级后这些历史任务
+            // 仍在任务中心；按标题识别并改走账本上行，否则点重试还是只推房源。
+            if item.title.contains("上传收租账本") {
+                await retryLedgerUpload(item, completion: completion)
+            } else {
+                await retryPushUp(item, completion: completion)
+            }
         case .mediaDelete:
             await retryMediaDelete(item, completion: completion)
         case .mediaDownload:
