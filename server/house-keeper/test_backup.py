@@ -91,6 +91,15 @@ class BackupStoreTests(unittest.TestCase):
         self.assertEqual(self.store.list_backups("default"), [])
         self.assertFalse((self.store._owner_dir("default") / "快速_bad.zip.part").exists())
 
+    def test_header_text_accepts_utf8_and_percent_encoded_names(self):
+        import urllib.parse
+        from house_api import _header_text
+        name = "快速_测试_自动.zip"
+        mojibake = name.encode("utf-8").decode("latin-1")
+        self.assertEqual(_header_text(mojibake), name)
+        self.assertEqual(_header_text(urllib.parse.quote(name)), name)
+        self.assertEqual(_header_text(name), name)
+
 
 class HouseStoreBackupMountTests(unittest.TestCase):
     def test_backups_attached_to_house_store(self):

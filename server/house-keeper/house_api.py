@@ -53,6 +53,21 @@ def _q(handler: Any) -> dict[str, str]:
     return dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
 
 
+def _header_text(value: Any) -> str:
+    """还原 HTTP 头里的备份文件名。
+
+    http.server 按 latin-1 解析头部字节；iOS URLSession 可能直接发 UTF-8，
+    也可能发百分号编码。这里先按 latin-1 还原字节再按 UTF-8 解码，最后 unquote，
+    两种客户端写法都能得到同一份中文文件名。
+    """
+    text = str(value or "")
+    try:
+        text = text.encode("latin-1").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        pass
+    return urllib.parse.unquote(text)
+
+
 def _bearer(handler: Any) -> str:
     h = handler.headers.get("Authorization") or ""
     return h[7:].strip() if h.startswith("Bearer ") else ""
@@ -1037,7 +1052,7 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
         if path == f"{PREFIX}/backups" and method == "POST":
             if not auth_house():
                 return True
-            file_name = handler.headers.get("X-Backup-Name") or _q(handler).get("name", "")
+            file_name = _header_text(handler.headers.get("X-Backup-Name")) or _q(handler).get("name", "")
             is_auto = (handler.headers.get("X-Is-Auto") or "").lower() in ("1", "true", "yes")
             try:
                 length = int(handler.headers.get("Content-Length") or 0)

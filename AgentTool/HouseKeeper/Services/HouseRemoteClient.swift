@@ -809,7 +809,7 @@ final class HouseRemoteClient {
         req.timeoutInterval = 600
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         req.setValue(sha, forHTTPHeaderField: "X-Content-SHA256")
-        req.setValue(name, forHTTPHeaderField: "X-Backup-Name")
+        req.setValue(Self.percentEncodedHeaderValue(name), forHTTPHeaderField: "X-Backup-Name")
         req.setValue(isAuto ? "1" : "0", forHTTPHeaderField: "X-Is-Auto")
         if let t = token, !t.isEmpty {
             req.setValue("Bearer \(t)", forHTTPHeaderField: "Authorization")
@@ -868,6 +868,13 @@ final class HouseRemoteClient {
         defer { try? FileManager.default.removeItem(at: temp) }
         try await downloadBackup(name: name, to: temp)
         return try Data(contentsOf: temp)
+    }
+
+    /// HTTP 头只能安全放 ASCII；备份名含「快速_/全量_/自动」中文，统一百分号编码，
+    /// 服务端 _header_text 会先还原 UTF-8 再 unquote，落盘仍是中文原名。
+    private static func percentEncodedHeaderValue(_ value: String) -> String {
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
     }
 
     /// 流式计算备份文件 SHA256（不整包读入内存）。
