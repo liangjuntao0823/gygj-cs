@@ -1260,6 +1260,13 @@ struct VersionHistoryView: View {
     @State private var cloudFailed = false
     @State private var didLoadCloud = false
     let versions: [(version: String, date: String, changes: [String])] = [
+        ("v1.0-b61", "2026-11-30", [
+            "调整：【远程推送一页看清】顶部通道总览直接显示 BARK、微信公众号、企业微信是否接入和是否开启，点一行只进对应通道配置",
+            "调整：【板块开关三列合一】电表、待办、经营、房源同一张表里分别开关 BARK、微信副本、企业微信，不再去企业微信页重复设置",
+            "调整：【企业微信页只留接入】企业微信页保留 UserID、启用、测试、关注码和系统通知；电表/待办/经营/房源的板块开关收回远程推送首页",
+            "调整：【后台推送通道收口】定向推送并入推送通道，备份通知移入数据备份；企业微信卡片增加首次配置六步提示",
+            "安全：【企微独立配置页关闭】公网不再能打开自建企微测试页，配置统一走后台；后台仍通过带密钥的本地接口管理企业微信",
+        ]),
         ("v1.0-b45", "2026-11-29", [
             "恢复：【分享卡片又变成裸 IP 长链接】——单房分享改回 ?roomKey=&n=&p= 的名片式地址，按房号回查最近一次分享记录；撤销或过期后旧链接一并失效",
             "调整：【BARK 设置页精简】——删掉「通道服务器」和「投递隔离」两栏，地址统一跟随「账号与服务器」，不再单独维护",
@@ -3487,14 +3494,6 @@ struct WeComPushSettingsView: View {
     @State private var qr: NotifyHubWeComQR?
     @State private var showQR = false
 
-    private let modules: [(key: String, name: String, icon: String)] = [
-        ("system", "系统通知", "gearshape.fill"),
-        ("meter", "电表告警", "bolt.fill"),
-        ("house", "房源动态", "building.2.fill"),
-        ("todo", "待办提醒", "checklist"),
-        ("business", "经营提醒", "calendar.badge.clock"),
-    ]
-
     var body: some View {
         Form {
             Section {
@@ -3566,23 +3565,21 @@ struct WeComPushSettingsView: View {
             }
 
             Section {
-                ForEach(modules.indices, id: \.self) { index in
-                    let item = modules[index]
-                    Toggle(isOn: Binding(
-                        get: { hub.wecomModuleEnabled(item.key) },
-                        set: { on in
-                            Task { await saveModules([item.key: on]) }
-                        }
-                    )) {
-                        Label(item.name, systemImage: item.icon)
-                            .font(.system(size: 14))
-                    }
-                    .disabled(!hub.isBound || busy || hub.wecomUserId.isEmpty)
+                Text("板块开关已经统一到「远程推送」首页，和其他通道放在同一张表里。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                Toggle(isOn: Binding(
+                    get: { hub.wecomModuleEnabled("system") },
+                    set: { on in Task { await saveModules(["system": on]) } }
+                )) {
+                    Label("系统通知（仅企微）", systemImage: "gearshape.fill")
+                        .font(.system(size: 14))
                 }
+                .disabled(!hub.isBound || busy || hub.wecomUserId.isEmpty)
             } header: {
                 Text("板块通知")
             } footer: {
-                Text("只控制企业微信这一条通道。BARK 和微信公众号的板块开关仍在上一级页面；三者互不覆盖。")
+                Text("系统通知只在企业微信里单独保留；电表、待办、经营、房源四个板块统一回上一级切换三条通道。")
             }
 
             Section {

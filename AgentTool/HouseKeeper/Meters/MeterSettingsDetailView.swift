@@ -725,11 +725,11 @@ struct CloudPushSettingsView: View {
                 }
                 .disabled(!hub.isBound)
             } header: {
-                Text("总开关")
+                Text("BARK / 微信总开关")
             } footer: {
                 Text(hub.isBound
-                     ? "Bark 总开关关掉后所有板块都不再发 Bark，也不再发微信公众号（微信只是副本）。微信公众号总开关只控制微信副本，不影响 Bark；单个板块的 BARK / 微信开关只停对应通道。"
-                     : "先到下方「推送通道」绑定 Bark 账号，绑定后总开关才可操作。")
+                     ? "Bark 总开关关掉后所有板块都不再发 Bark，也不再发微信公众号（微信只是副本）。微信公众号总开关只控制微信副本，不影响 Bark。企业微信不在这两个开关下面，它在「企业微信推送设置」里独立开关。"
+                     : "先到下方「通道总览」绑定 Bark 账号，绑定后总开关才可操作。")
             }
 
             Section {
@@ -769,16 +769,16 @@ struct CloudPushSettingsView: View {
                             Text("企业微信推送设置")
                             Text(wecomSummary)
                                 .font(.caption2)
-                                .foregroundStyle(hub.wecomReady ? Color.secondary : Color.secondary)
+                                .foregroundStyle(hub.wecomReady ? Color.secondary : Color.red)
                         }
                     } icon: {
                         Image(systemName: "building.2.crop.circle.fill")
                     }
                 }
             } header: {
-                Text("推送通道")
+                Text("通道总览")
             } footer: {
-                Text("BARK 是主通道：板块 BARK 开关决定这条通知发不发。微信公众号只是补充副本，只有 BARK 正常时才额外发一份。企业微信是独立通道，有自己的总开关和板块开关，不受 BARK 总开关影响。")
+                Text(channelOverviewFooter)
             }
 
             Section {
@@ -790,6 +790,10 @@ struct CloudPushSettingsView: View {
                           wechat: Binding(
                             get: { hub.meterWechatModuleEnabled },
                             set: { on in Task { await hub.updatePrefs(meterWechatEnabled: on) } }
+                          ),
+                          wecom: Binding(
+                            get: { hub.wecomModuleEnabled("meter") },
+                            set: { on in Task { _ = await hub.saveWeComSettings(modules: ["meter": on]) } }
                           ))
                 moduleRow("待办提醒", icon: "checklist",
                           bark: Binding(
@@ -806,6 +810,15 @@ struct CloudPushSettingsView: View {
                             set: { on in
                                 Task {
                                     await hub.updatePrefs(todoWechatEnabled: on)
+                                    TodoReminderSync.shared.refresh(modelContext: modelContext)
+                                }
+                            }
+                          ),
+                          wecom: Binding(
+                            get: { hub.wecomModuleEnabled("todo") },
+                            set: { on in
+                                Task {
+                                    _ = await hub.saveWeComSettings(modules: ["todo": on])
                                     TodoReminderSync.shared.refresh(modelContext: modelContext)
                                 }
                             }
@@ -828,6 +841,15 @@ struct CloudPushSettingsView: View {
                                     BusinessReminderSync.shared.refresh(modelContext: modelContext)
                                 }
                             }
+                          ),
+                          wecom: Binding(
+                            get: { hub.wecomModuleEnabled("business") },
+                            set: { on in
+                                Task {
+                                    _ = await hub.saveWeComSettings(modules: ["business": on])
+                                    BusinessReminderSync.shared.refresh(modelContext: modelContext)
+                                }
+                            }
                           ))
                 moduleRow("房源推送", icon: "building.2.fill",
                           bark: Binding(
@@ -837,6 +859,10 @@ struct CloudPushSettingsView: View {
                           wechat: Binding(
                             get: { hub.houseWechatModuleEnabled },
                             set: { on in Task { await hub.updatePrefs(houseWechatEnabled: on) } }
+                          ),
+                          wecom: Binding(
+                            get: { hub.wecomModuleEnabled("house") },
+                            set: { on in Task { _ = await hub.saveWeComSettings(modules: ["house": on]) } }
                           ))
             } header: {
                 Text("板块通知开关")
@@ -858,15 +884,16 @@ struct CloudPushSettingsView: View {
         }
     }
 
-    /// 每个板块一行，右侧并排两个独立开关：BARK 与微信公众号。
+    /// 每个板块一行，右侧并排三个独立开关：BARK、微信公众号、企业微信。
     private func moduleRow(_ title: String, icon: String,
-                           bark: Binding<Bool>, wechat: Binding<Bool>) -> some View {
-        HStack(spacing: 16) {
+                           bark: Binding<Bool>, wechat: Binding<Bool>, wecom: Binding<Bool>) -> some View {
+        HStack(spacing: 8) {
             Label(title, systemImage: icon)
                 .font(.system(size: 14))
-            Spacer(minLength: 8)
+            Spacer(minLength: 4)
             channelToggle("BARK", isOn: bark, enabled: hub.isBound && hub.channelEnabled)
-            channelToggle("微信副本", isOn: wechat, enabled: hub.isBound && hub.channelEnabled)
+            channelToggle("微信", isOn: wechat, enabled: hub.isBound && hub.channelEnabled)
+            channelToggle("企微", isOn: wecom, enabled: hub.isBound && hub.wecomReady)
         }
         .padding(.vertical, 2)
     }
@@ -883,7 +910,7 @@ struct CloudPushSettingsView: View {
                 .font(.system(size: 9, weight: .semibold))
                 .foregroundColor(enabled ? .secondary : .secondary.opacity(0.45))
         }
-        .frame(width: 58, alignment: .center)
+        .frame(width: 50, alignment: .center)
     }
 
     private var barkSummary: String {
@@ -909,18 +936,30 @@ struct CloudPushSettingsView: View {
         return "已接入 · \(hub.wecomUserId)"
     }
 
+    private var channelOverviewFooter: String {
+        var names: [String] = []
+        if hub.isBound && hub.channelEnabled { names.append("BARK") }
+        if hub.isBound && hub.channelEnabled && hub.wechatReady { names.append("微信公众号") }
+        if hub.wecomReady { names.append("企业微信") }
+        let joined = names.joined(separator: " + ")
+        let active = names.isEmpty ? "当前没有可用通道" : "当前有效通道：\(joined)"
+        return active + "\nBARK 是主通道；微信公众号只在 BARK 正常时作为副本；企业微信独立开关，不受 BARK 总开关影响。"
+    }
+
     private var moduleFooter: String {
         if !hub.isBound {
-            return "请先绑定 BARK 推送通道；微信公众号也使用同一个服务器账号。"
+            return "请先绑定 BARK 推送通道；微信公众号和企微也都使用同一个服务器账号。"
         }
+        var text = "每行右侧三个开关互相独立：BARK 决定本板块是否发主通道；微信只控制是否额外抄送公众号，不影响 BARK；企微只控制企业微信这一条通道，不受 BARK 总开关影响。"
         if !hub.channelEnabled {
-            return "Bark 推送总开关已关闭，BARK 与微信两列开关暂不可操作；先打开顶部 Bark 总开关。"
+            text += "\nBark 总开关已关闭，BARK / 微信两列暂不可操作；企业微信列仍按自己的开关工作。"
         }
-        var text = "每行右侧两个开关互相独立：BARK 决定本板块通知是否下发；微信只控制是否额外抄送一份公众号，不影响 BARK 和本机通知判定。"
         if !hub.wechatSettings.enabled {
             text += "\n微信公众号总开关当前未开启，微信列即使打开也不会实际发送，先点「微信公众号推送设置」启用并选择渠道。"
         }
-        text += "\n企业微信是独立通道，在「企业微信推送设置」里单独开关；这里的两列只管 BARK / 微信公众号。"
+        if !hub.wecomReady {
+            text += "\n企业微信还没接入或后台未开启，企微列暂不可操作，先点「企业微信推送设置」填 UserID 并启用。"
+        }
         text += "\n电表“服务器要不要轮询查询”仍在「电表监控设置 → 云端轮询」，与本页通知开关相互独立。"
         return text
     }

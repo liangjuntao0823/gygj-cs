@@ -71,6 +71,11 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
 .device-name{font-weight:600}
 .hint-box{background:#f8fafc;border:1px dashed #cbd5e1;border-radius:10px;padding:10px 12px;font-size:12px;line-height:1.8;color:var(--txt)}
 .hint-box code{background:#eef2f7;border-radius:5px;padding:1px 5px;margin:0 3px;font-family:ui-monospace,Menlo,Consolas,monospace}
+.guide{background:#f8fafc;border:1px solid var(--line);border-radius:10px;padding:10px 12px;font-size:12px;line-height:1.75}
+.guide summary{cursor:pointer;font-weight:600;color:var(--txt)}
+.guide ol{padding-left:20px;margin:8px 0 0}
+.guide li{margin:4px 0}
+.guide .mono{font-family:ui-monospace,Menlo,Consolas,monospace;background:#eef2f7;border-radius:4px;padding:1px 5px}
 .qr-preview{margin-top:10px;display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 .qr-preview img{width:150px;height:150px;object-fit:contain;border:1px solid var(--line);border-radius:10px;background:#fff;padding:6px}
 .tpl-box{border:1px solid var(--line);border-radius:10px;padding:12px;margin-top:10px;background:#fbfcfe}
@@ -163,7 +168,6 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
       <button data-tab="meter">电表值守</button>
       <button data-tab="push">推送通道</button>
       <button data-tab="users">用户管理</button>
-      <button data-tab="target">定向推送</button>
       <button data-tab="house">房源管理</button>
       <button data-tab="business">经营</button>
       <button data-tab="todo">待办事项</button>
@@ -194,7 +198,7 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
       </div>
       <div class="card">
         <h2>系统通知文案</h2>
-        <p class="subtitle" style="margin:8px 0 4px">通道测试、管理员通知可分别给 Bark 和微信公众号写文案；留空用默认。备份完成通知的文案在「定向推送 → 服务器数据备份通知」里单独编辑。</p>
+        <p class="subtitle" style="margin:8px 0 4px">通道测试、管理员通知可分别给 Bark 和微信公众号写文案；留空用默认。备份完成通知的文案在「数据备份 → 服务器数据备份通知」里单独编辑。</p>
         <div id="tpl-system"></div>
       </div>
     </section>
@@ -236,6 +240,18 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
           <button class="ghost" id="wecom-refresh">刷新状态</button>
         </div>
         <div id="wecom-status" class="hint-box" style="margin-top:10px">加载中…</div>
+        <details class="guide" style="margin-top:10px">
+          <summary>第一次配置，按这 6 步做</summary>
+          <ol>
+            <li>企业微信管理后台 →「我的企业」→ 复制<b>企业ID</b>。</li>
+            <li>「应用管理」→ 自建 → 创建应用，名字随便，比如「公寓管家推送」。</li>
+            <li>进应用详情，复制 <b>AgentId</b> 和 <b>Secret</b>。</li>
+            <li>应用「可见范围」把自己加进去；「企业可信IP」加入 <span class="mono">114.132.93.85</span>。</li>
+            <li>「我的企业」→「微信插件」→ 获取邀请关注二维码，用微信扫码关注。</li>
+            <li>「通讯录」里点开自己，复制 <b>UserID</b>（不是姓名、不是手机号），填到下面「接入用户」里。</li>
+          </ol>
+          <p class="subtitle" style="margin-top:8px">扫了微信插件二维码后，微信通讯录会出现「企业微信」联系人；应用消息会进这个联系人，不需要安装企业微信 App。</p>
+        </details>
         <div class="row" style="margin-top:10px">
           <label>通道总开关 <select id="wecom-enabled">
             <option value="0">关闭</option><option value="1">开启</option>
@@ -320,59 +336,8 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
           <button id="push-send">发送通知</button>
         </div>
       </div>
-    </section>
-
-    <!-- b54 用户管理 -->
-    <section class="panel" id="panel-users">
       <div class="card">
-        <div class="row" style="justify-content:space-between">
-          <h2 style="margin:0">用户管理</h2>
-          <button class="ghost" id="users-refresh">刷新</button>
-        </div>
-        <p class="subtitle" style="margin:8px 0 10px">这里统一管理 App 用户身份和服务器接入通道。删除用户会立即移除其全部租户令牌，断开电表、房源、推送等所有服务器通道；App 下次联网会弹窗提示“服务器已断开与你的连接，请与管理员联系”。</p>
-        <div class="table-wrap"><table id="user-table"><thead><tr>
-          <th>App 用户</th><th>身份</th><th>设备</th><th>房源接入</th><th>服务器通道</th><th>更新时间</th><th>操作</th>
-        </tr></thead><tbody></tbody></table></div>
-      </div>
-    </section>
-
-    <!-- b42 定向推送 -->
-    <section class="panel" id="panel-target">
-      <div class="card">
-        <h2>服务器数据备份通知</h2>
-        <p class="subtitle" style="margin:8px 0 10px">手动备份和每天 03:00 自动备份完成后，只发给下面勾选的用户；一个都不选则不发送。</p>
-        <div class="row" style="margin-bottom:8px">
-          <label class="chk"><input type="checkbox" id="backup-notify-enabled"> 启用备份完成通知</label>
-          <span class="muted">接收人：</span>
-          <span id="backup-recipients"></span>
-        </div>
-        <div class="row" style="margin-bottom:8px">
-          <label style="flex:1;min-width:280px">标题 <input id="backup-title" style="width:100%" placeholder="服务器数据备份完成"></label>
-        </div>
-        <div class="row" style="margin-bottom:8px">
-          <label style="flex:1;min-width:320px">正文 <textarea id="backup-body" rows="3" style="width:100%" placeholder="备份文件：{file}&#10;房屋 {houses} 套｜账本 {ledger} 条｜媒体 {media} 个&#10;时间：{time}"></textarea></label>
-        </div>
-        <div class="hint-box">
-          <strong>可用占位符（直接写进标题/正文即可）：</strong>
-          <code>{file}</code> 备份文件名
-          <code>{size}</code> 文件大小
-          <code>{houses}</code> 房源套数
-          <code>{ledger}</code> 账本事件数
-          <code>{media}</code> 媒体引用数
-          <code>{rows}</code> 合计行数
-          <code>{time}</code> 发送时间
-          <code>{mode}</code> 手动/自动/测试
-          <div class="muted" style="margin-top:6px">示例：服务器备份完成 · {file}（{size}），房源 {houses} 套、账本 {ledger} 条。</div>
-        </div>
-        <div class="row" style="margin-top:10px">
-          <button id="backup-notify-save">保存接收人与文案</button>
-          <button class="ghost" id="backup-notify-test">发送测试通知</button>
-          <span class="muted" id="backup-notify-status"></span>
-        </div>
-      </div>
-
-      <div class="card">
-        <h2>自定义定向推送</h2>
+        <h2>批量手动推送</h2>
         <p class="subtitle" style="margin:8px 0 10px">勾选接收用户后发送；不勾设备则发给该用户全部启用设备。可一次发给多个用户。</p>
         <div class="row" style="margin-bottom:8px">
           <span class="muted">接收用户：</span><span id="target-custom-users"></span>
@@ -387,6 +352,20 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
           <button id="target-custom-send">发送给选中用户</button>
           <span class="muted" id="target-custom-status"></span>
         </div>
+      </div>
+    </section>
+
+    <!-- b54 用户管理 -->
+    <section class="panel" id="panel-users">
+      <div class="card">
+        <div class="row" style="justify-content:space-between">
+          <h2 style="margin:0">用户管理</h2>
+          <button class="ghost" id="users-refresh">刷新</button>
+        </div>
+        <p class="subtitle" style="margin:8px 0 10px">这里统一管理 App 用户身份和服务器接入通道。删除用户会立即移除其全部租户令牌，断开电表、房源、推送等所有服务器通道；App 下次联网会弹窗提示“服务器已断开与你的连接，请与管理员联系”。</p>
+        <div class="table-wrap"><table id="user-table"><thead><tr>
+          <th>App 用户</th><th>身份</th><th>设备</th><th>房源接入</th><th>服务器通道</th><th>更新时间</th><th>操作</th>
+        </tr></thead><tbody></tbody></table></div>
       </div>
     </section>
 
@@ -480,6 +459,38 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
         <div class="table-wrap"><table id="backup-table"><thead><tr>
           <th>文件</th><th>时间</th><th>大小</th><th>内容统计</th><th>操作</th>
         </tr></thead><tbody></tbody></table></div>
+      </div>
+      <div class="card">
+        <h2>服务器数据备份通知</h2>
+        <p class="subtitle" style="margin:8px 0 10px">手动备份和每天 03:00 自动备份完成后，只发给下面勾选的用户；一个都不选则不发送。</p>
+        <div class="row" style="margin-bottom:8px">
+          <label class="chk"><input type="checkbox" id="backup-notify-enabled"> 启用备份完成通知</label>
+          <span class="muted">接收人：</span>
+          <span id="backup-recipients"></span>
+        </div>
+        <div class="row" style="margin-bottom:8px">
+          <label style="flex:1;min-width:280px">标题 <input id="backup-title" style="width:100%" placeholder="服务器数据备份完成"></label>
+        </div>
+        <div class="row" style="margin-bottom:8px">
+          <label style="flex:1;min-width:320px">正文 <textarea id="backup-body" rows="3" style="width:100%" placeholder="备份文件：{file}&#10;房屋 {houses} 套｜账本 {ledger} 条｜媒体 {media} 个&#10;时间：{time}"></textarea></label>
+        </div>
+        <div class="hint-box">
+          <strong>可用占位符（直接写进标题/正文即可）：</strong>
+          <code>{file}</code> 备份文件名
+          <code>{size}</code> 文件大小
+          <code>{houses}</code> 房源套数
+          <code>{ledger}</code> 账本事件数
+          <code>{media}</code> 媒体引用数
+          <code>{rows}</code> 合计行数
+          <code>{time}</code> 发送时间
+          <code>{mode}</code> 手动/自动/测试
+          <div class="muted" style="margin-top:6px">示例：服务器备份完成 · {file}（{size}），房源 {houses} 套、账本 {ledger} 条。</div>
+        </div>
+        <div class="row" style="margin-top:10px">
+          <button id="backup-notify-save">保存接收人与文案</button>
+          <button class="ghost" id="backup-notify-test">发送测试通知</button>
+          <span class="muted" id="backup-notify-status"></span>
+        </div>
       </div>
     </section>
 
@@ -1226,7 +1237,7 @@ async function sendAdminNotice(){
   if(d.ok){toast(`已发送 ${d.sent||0}/${d.total||0} 台设备`)}else toast(d.error||d.reason||'发送失败');
 }
 
-// ---------- b42 定向推送 ----------
+// ---------- 手动推送 / 数据备份通知 ----------
 async function loadTarget(){
   const d=await api('/admin/api/push/overview');
   if(!d.ok)return;
