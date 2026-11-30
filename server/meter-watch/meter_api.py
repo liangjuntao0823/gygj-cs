@@ -192,6 +192,17 @@ class CloudHandler(BaseHTTPRequestHandler):
             return False
         return aw.route_request(self, method, path, admin)
 
+    def _request_path(self) -> str:
+        path = self.path.split("?", 1)[0].rstrip("/") or "/"
+        # b57 兼容：老客户端把服务器地址末尾的反引号带进了 URL，
+        # 实际请求会变成 /api/public/app-update%60。服务端容忍这一种尾字符，
+        # 让仍停留在 b54 的设备也能刷新到新版本并完成更新检查。
+        if path.endswith("%60"):
+            path = path[:-3].rstrip("/") or "/"
+        elif path.endswith("`"):
+            path = path[:-1].rstrip("/") or "/"
+        return path
+
     # ---- GET ----
     def do_GET(self) -> None:  # noqa: N802
         try:
@@ -201,7 +212,7 @@ class CloudHandler(BaseHTTPRequestHandler):
             self._send({"ok": False, "error": "server_error"}, 500)
 
     def _route_get(self) -> None:
-        path = self.path.split("?", 1)[0].rstrip("/") or "/"
+        path = self._request_path()
         if self._admin_route("GET", path):
             return
         if path == nh.PREFIX or path.startswith(nh.PREFIX + "/"):
@@ -298,7 +309,7 @@ class CloudHandler(BaseHTTPRequestHandler):
             self._send({"ok": False, "error": "server_error"}, 500)
 
     def _route_post(self) -> None:
-        path = self.path.split("?", 1)[0].rstrip("/") or "/"
+        path = self._request_path()
         if self._admin_route("POST", path):
             return
         if path == nh.PREFIX or path.startswith(nh.PREFIX + "/"):
@@ -414,7 +425,7 @@ class CloudHandler(BaseHTTPRequestHandler):
             self._send({"ok": False, "error": "server_error"}, 500)
 
     def _route_put(self) -> None:
-        path = self.path.split("?", 1)[0].rstrip("/") or "/"
+        path = self._request_path()
         if self._admin_route("PUT", path):
             return
         if (path == ha.PREFIX or path.startswith(ha.PREFIX + "/")
@@ -459,7 +470,7 @@ class CloudHandler(BaseHTTPRequestHandler):
 
     def _route_nonstandard(self, method: str) -> None:
         try:
-            path = self.path.split("?", 1)[0].rstrip("/") or "/"
+            path = self._request_path()
             if self._admin_route(method, path):
                 return
             if path == nh.PREFIX or path.startswith(nh.PREFIX + "/"):
