@@ -1177,7 +1177,11 @@ final class NotifyHub: ObservableObject {
             "deviceName": UIDevice.current.name,
             "platform": "ios"
         ]
-        _ = try? await request("register", method: "POST", body: body)
+        // 启动时就把账号下的 Bark 设备带回来：待办/经营提醒的远程归属依赖 devices，
+        // 只在设置页刷新会留下“已绑定但 devices 为空”的空窗，导致本机误以为远程可用而漏提醒。
+        if let obj = try? await request("register", method: "POST", body: body) {
+            applyProfile(obj)
+        }
         // 公众号配置只用于「远程推送」页展示/测试；它不参与本地通知与 Bark 的判定。
         await fetchWeChatSettings()
     }

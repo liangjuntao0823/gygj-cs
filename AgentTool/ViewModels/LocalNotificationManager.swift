@@ -300,9 +300,10 @@ final class BusinessReminderSync {
     func sync(properties: [Property], payouts: [PayoutRecord],
               modelContext: ModelContext? = nil, force: Bool = false) {
         let hub = NotifyHub.shared
-        // b44：本地通知和远程 Bark 的原判定只看 Bark 开关；微信公众号只是服务端补充副本，
-        // 不能让“微信开着”改变本机是否排本地通知或是否上报提醒。
+        // b59：和待办一样，只有账号令牌但没有 Bark 设备时不能把未来提醒交给服务端，
+        // 否则服务端 no_device 抑制后，本机也没有本地兜底。
         let available = hub.isBound && hub.channelEnabled && hub.businessModuleEnabled
+            && !hub.devices.isEmpty
         guard available else {
             let wasReady = remoteReady
             remoteReady = false
@@ -366,8 +367,11 @@ final class TodoReminderSync {
 
     func sync(todos: [TodoItem], modelContext: ModelContext? = nil, force: Bool = false) {
         let hub = NotifyHub.shared
-        // b44：待办原判定只看 Bark；微信公众号不参与，避免微信开关改变本地通知归属。
+        // b59：远程可用必须同时满足“已绑定 + 总开关/板块开关开 + 至少一台 Bark 设备”。
+        // 只有账号令牌、没有设备时，服务端投递会返回 no_device；若这里仍判定 remoteReady，
+        // 本机会取消未来待办的本地通知，最终 Bark 和本机都不响。
         let available = hub.isBound && hub.channelEnabled && hub.todoModuleEnabled
+            && !hub.devices.isEmpty
         guard available else {
             let wasReady = remoteReady
             remoteReady = false

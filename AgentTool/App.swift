@@ -529,7 +529,12 @@ struct MainTabView: View {
             RemoteConfig.loadCache()
             // b34：已绑定旧账号若没有本机安装标识映射，启动时补一次，房源本机动作才不会被 Bark 重复推。
             if NotifyHub.shared.isBound {
-                Task { await NotifyHub.shared.ensureSourceMapping() }
+                Task { @MainActor in
+                    await NotifyHub.shared.ensureSourceMapping()
+                    // b59：设备列表回来后重算一次，避免启动瞬间 devices 为空、
+                    // 待办被误判成“本机兜底”而错过 Bark 投递。
+                    LocalNotificationManager.shared.rebuildAll(modelContext: modelContext)
+                }
             }
             // v2.21：每次进 App 都检查一次更新——先按本地缓存判断（离线也能显示），
             // 再复用同一次 config.json 拉取完成在线检查，不额外发请求。
