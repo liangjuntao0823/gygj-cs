@@ -193,7 +193,7 @@ final class HouseRepository {
     /// b55：传入 resumeTaskID 表示用户点了「继续」，从任务保存的断点接着跑，不重新预览、不从头开始。
     func autoPull(resumeTaskID: UUID? = nil) async throws -> HousePullResult {
         let taskID: UUID
-        let preview: HouseChangePreview?
+        let previewData: HouseChangePreview?
         var resumeKeys: Set<String> = []
         if let resumeTaskID {
             guard let task = SyncTaskCenter.shared.task(id: resumeTaskID) else {
@@ -201,7 +201,7 @@ final class HouseRepository {
                                        mediaFailed: 0, mediaTaskID: nil)
             }
             taskID = resumeTaskID
-            preview = nil
+            previewData = nil
             resumeKeys = Set(task.checkpoint?.completedKeys ?? [])
             SyncTaskCenter.shared.advance(id: taskID, done: resumeKeys.count,
                                           total: max(task.total, resumeKeys.count),
@@ -217,7 +217,7 @@ final class HouseRepository {
                 return HousePullResult(changed: 0, mediaTotal: 0, mediaDownloaded: 0,
                                        mediaFailed: 0, mediaTaskID: nil)
             }
-            preview = p
+            previewData = p
             taskID = SyncTaskCenter.shared.begin(kind: .cloudPull,
                                                  title: "自动同步服务器房源",
                                                  total: max(1, p.newKeys.count + p.updatedKeys.count),
@@ -238,7 +238,7 @@ final class HouseRepository {
                 return result
             }
             let detailText = autoSyncDetailText(result)
-            let summary = preview?.resultText
+            let summary = previewData?.resultText
                 ?? (result.changed > 0 ? "已同步 \(result.changed) 套房源" : "已核对服务器")
             if result.mediaFailed > 0 {
                 SyncTaskCenter.shared.finish(

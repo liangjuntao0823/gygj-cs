@@ -936,7 +936,7 @@ final class NotifyHub: ObservableObject {
 
     // MARK: 微信公众号推送（b41）
     private func requestRaw(_ sub: String, method: String, body: [String: Any]? = nil,
-                            auth: Bool = true) async throws -> [String: Any] {
+                            auth: Bool = true, bearer: String? = nil) async throws -> [String: Any] {
         guard let url = buildURL(sub) else {
             throw NSError(domain: "NotifyHub", code: -1,
                           userInfo: [NSLocalizedDescriptionKey: "服务器地址无效"])
