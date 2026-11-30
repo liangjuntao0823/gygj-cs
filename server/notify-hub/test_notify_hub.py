@@ -207,7 +207,7 @@ class TestDispatchIsolation(unittest.TestCase):
         # 关掉 meter 模块不影响 system 通道测试
         rt = self.hub.send_test(self.t1)
         self.assertEqual((rt["sent"], rt["total"]), (1, 1))
-        self.assertIn("通道", self.sender.calls[-1][2]["group"])
+        self.assertEqual(self.sender.calls[-1][2]["group"], "")
 
     def test_fingerprint_dedup_window(self):
         a = self.hub.dispatch(self.t1, "meter", "low", "同标题", "同正文")
@@ -310,7 +310,7 @@ class TestTodoReminders(unittest.TestCase):
         self.assertEqual(sent, 1)
         self.assertEqual(len(self.sender.calls), 1)
         self.assertEqual(self.sender.calls[0][2]["body"], "今天收租")
-        self.assertIn("待办", self.sender.calls[0][2]["group"])
+        self.assertEqual(self.sender.calls[0][2]["group"], "")
         # 第二次扫描不重复发送
         self.assertEqual(self.hub.run_due_reminders(now=now + 1), 0)
         # 客户端再次同步同一 dueAt，保留 sent_at
@@ -547,23 +547,26 @@ class TestAdminPushCustomization(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_templates_group_mode_and_icon(self):
+    def test_templates_icon_only_without_grouping(self):
         self.hub.register(code="123456", username="涛", bark_key=KEY_A)
         token = next(iter(self.hub.store.doc()["users"]))
         d = self.hub.store.doc()
         d["adminPush"] = {
             "templates": {"house:change": {"title": "改房提醒-{event}",
-                                            "body": "原：{body}", "group": "自定义组"}},
+                                            "body": "原：{body}", "group": "旧分组"}},
             "groupMode": "custom", "icon": "https://x/icon.png",
-            "groupIcons": {"自定义组": "https://x/group.png"},
+            "groupIcons": {"旧分组": "https://x/group.png"},
         }
         self.hub.store.save(d)
         title, body, _sub, group, icon = self.hub._customize(
             "bark", "house", "change", "原标题", "原正文", "")
         self.assertEqual(title, "改房提醒-change")
         self.assertEqual(body, "原：原正文")
-        self.assertEqual(group, "自定义组")
-        self.assertEqual(icon, "https://x/group.png")
+        self.assertEqual(group, "")
+        self.assertEqual(icon, "https://x/icon.png")
+        saved = self.hub.admin_catalog()["settings"]
+        self.assertNotIn("groupMode", saved)
+        self.assertNotIn("groupIcons", saved)
 
     def test_business_reminder_template_alias(self):
         self.hub.register(code="123456", username="涛", bark_key=KEY_A)
@@ -708,6 +711,60 @@ class TestDualChannelModules(unittest.TestCase):
         self.assertEqual(self.wx_calls, [])
         ev = self.hub.public_view(self.hub.store.get_user(self.token))["events"][0]
         self.assertEqual(ev["status"], "module_disabled")
+
+    def test_channels_status_and_explicit_wechat_after_bark_off(self):
+        """b62：Bark 总开关关闭后，显式选微信仍可独立投递。"""
+        self.hub.set_prefs(self.token, enabled=False,
+                           modules={"meter": True}, wechat_modules={"meter": True})
+        status = self.hub.channels_status(self.token)
+        self.assertTrue(status["ok"])
+        self.assertEqual([c["key"] for c in status["channels"]], ["bark", "wechat", "wecom"])
+        bark = next(c for c in status["channels"] if c["key"] == "bark")
+        self.assertEqual(bark["state"], "gray")
+        self.assertFalse(bark["enabled"])
+        r = self.hub.dispatch(self.token, "meter", "low", "只发微信", "Bark 总开关已关",
+                              channels=["wechat"])
+        self.assertTrue(r["ok"])
+        self.assertEqual(len(self.wx_calls), 1)
+        self.assertEqual(self.sender.calls, [])
+        ev = self.hub.public_view(self.hub.store.get_user(self.token))["events"][0]
+        self.assertEqual(ev["status"], "wechat")
+        self.assertEqual([x["key"] for x in ev["channels"]], ["wechat"])
+
+    def test_wecom_remains_available_when_bark_switch_off(self):
+        """b62：Bark 总开关关闭不能连坐企业微信。"""
+        self.hub.set_admin_settings({"wecom": {"enabled": True,
+                                               "relayUrl": "http://127.0.0.1:8090"}})
+        r = self.hub.set_wecom(self.token, {"enabled": True, "userId": "YongHu4436"})
+        self.assertTrue(r["ok"])
+        self.hub.wecom_deliver = lambda *a, **k: {"ok": True, "sent": 1, "configured": True}
+        self.hub.set_prefs(self.token, enabled=False)
+        out = self.hub.dispatch(self.token, "meter", "low", "只发企微", "Bark 已关闭",
+                                channels=["wecom"])
+        self.assertTrue(out["ok"])
+        self.assertEqual(self.sender.calls, [])
+        self.assertEqual(self.wx_calls, [])
+        ev = self.hub.public_view(self.hub.store.get_user(self.token))["events"][0]
+        self.assertEqual(ev["status"], "wecom")
+        self.assertEqual([x["key"] for x in ev["channels"]], ["wecom"])
+        status = self.hub.channels_status(self.token)
+        bark = next(c for c in status["channels"] if c["key"] == "bark")
+        wecom = next(c for c in status["channels"] if c["key"] == "wecom")
+        self.assertEqual(bark["state"], "gray")
+        self.assertTrue(wecom["configured"])
+        self.assertTrue(wecom["enabled"])
+
+    def test_channel_configured_requires_credentials(self):
+        """b62：渠道开关打开但关键参数为空，不算已配置，板块开关应保持不可用。"""
+        self.hub.set_wechat(self.token, {"enabled": True, "providers": {
+            "serverChan": {"enabled": True, "sendKey": ""},
+        }})
+        status = self.hub.channels_status(self.token)
+        wx = next(c for c in status["channels"] if c["key"] == "wechat")
+        self.assertFalse(wx["configured"])
+        self.assertTrue(wx["enabled"])  # 总开关是开的，但关键参数不完整
+        self.assertEqual(wx["state"], "gray")
+        self.assertIn("关键参数", wx["reason"])
 
     def test_wechat_off_bark_on_only_sends_bark(self):
         self.hub.set_prefs(self.token, modules={"meter": True},

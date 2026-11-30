@@ -340,7 +340,6 @@ struct NotifyHubSettingsView: View {
                 accountSection
                 devicesSection
                 testSection
-                eventsSection
             }
         }
         .navigationTitle("BARK 推送设置")
@@ -613,43 +612,6 @@ struct NotifyHubSettingsView: View {
         }
     }
 
-    // MARK: 最近投递
-
-    private var eventsSection: some View {
-        Section {
-            if hub.events.isEmpty {
-                Text("暂无投递记录")
-                    .font(.system(size: 12))
-                    .foregroundColor(.themeText3)
-            }
-            ForEach(Array(hub.events.prefix(20))) { event in
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack {
-                        Text(event.title ?? "通知")
-                            .font(.system(size: 13, weight: .medium))
-                            .lineLimit(1)
-                        Spacer()
-                        Text(statusLabel(event.status))
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(statusColor(event.status))
-                    }
-                    if let body = event.body, !body.isEmpty {
-                        Text(body)
-                            .font(.system(size: 11))
-                            .foregroundColor(.secondary)
-                            .lineLimit(2)
-                    }
-                    Text("\(event.at ?? "") · \(moduleLabel(event.module)) · 成功 \(event.sent ?? 0)/\(event.total ?? 0)")
-                        .font(.system(size: 10))
-                        .foregroundColor(.themeText3)
-                }
-                .padding(.vertical, 2)
-            }
-        } header: {
-            Text("最近投递")
-        }
-    }
-
     private func moduleLabel(_ module: String?) -> String {
         switch module {
         case "meter": return "电表"
@@ -703,6 +665,7 @@ struct CloudPushSettingsView: View {
                     set: { on in
                         Task {
                             await hub.updatePrefs(channelEnabled: on)
+                            await hub.fetchChannels()
                             TodoReminderSync.shared.refresh(modelContext: modelContext)
                             BusinessReminderSync.shared.refresh(modelContext: modelContext)
                         }
@@ -717,62 +680,138 @@ struct CloudPushSettingsView: View {
                     set: { on in
                         var s = hub.wechatSettings
                         s.enabled = on
-                        Task { await hub.saveWeChatSettings(s) }
+                        Task {
+                            await hub.saveWeChatSettings(s)
+                            await hub.fetchChannels()
+                        }
                     }
                 )) {
                     Label("微信公众号推送总开关", systemImage: "message.badge.filled.fill")
                         .font(.system(size: 14, weight: .semibold))
                 }
                 .disabled(!hub.isBound)
+                Toggle(isOn: Binding(
+                    get: { hub.wecomEnabled },
+                    set: { on in
+                        Task {
+                            _ = await hub.saveWeComSettings(enabled: on)
+                            await hub.fetchChannels()
+                        }
+                    }
+                )) {
+                    Label("企业微信推送总开关", systemImage: "building.2.crop.circle.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                }
+                .disabled(!hub.isBound || !hub.wecomGlobalEnabled || hub.wecomUserId.isEmpty)
             } header: {
-                Text("BARK / 微信总开关")
+                Text("推送总开关")
             } footer: {
                 Text(hub.isBound
-                     ? "Bark 总开关关掉后所有板块都不再发 Bark，也不再发微信公众号（微信只是副本）。微信公众号总开关只控制微信副本，不影响 Bark。企业微信不在这两个开关下面，它在「企业微信推送设置」里独立开关。"
+                     ? "三个总开关互相独立：Bark 关掉只停 Bark；微信总开关只控制公众号副本；企业微信不受前两个影响。通道未配置或总开关关闭时，下方板块开关会自动显示关闭且不能打开，避免误以为仍在推送。"
                      : "先到下方「通道总览」绑定 Bark 账号，绑定后总开关才可操作。")
+            }
+
+            Section {
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Circle()
+                            .fill(overallChannelColor)
+                            .frame(width: 9, height: 9)
+                            .padding(.top, 4)
+                        Text(hub.channelSummaryText)
+                            .font(.system(size: 13, weight: .semibold))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if !hub.channelsError.isEmpty {
+                        Text("状态读取失败：\(hub.channelsError)")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.red)
+                    }
+                    ForEach(hub.channelWarnings, id: \.self) { warning in
+                        Text(warning)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.red)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(.vertical, 2)
+            } header: {
+                Text("当前状态")
+            } footer: {
+                Text("绿点＝已配置且通畅；红点＝已配置但当前不通，下面直接给失败原因；灰点＝未配置或总开关已关闭。")
             }
 
             Section {
                 NavigationLink {
                     NotifyHubSettingsView()
                 } label: {
-                    Label {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("BARK 推送设置")
-                            Text(barkSummary)
-                                .font(.caption2)
-                                .foregroundStyle(hub.isBound ? Color.secondary : Color.red)
+                    HStack(spacing: 8) {
+                        Label {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("BARK 推送设置")
+                                Text(barkSummary)
+                                    .font(.caption2)
+                                    .foregroundStyle(hub.isBound ? Color.secondary : Color.red)
+                                if let reason = channelReason("bark") {
+                                    Text(reason)
+                                        .font(.caption2)
+                                        .foregroundStyle(.red)
+                                        .lineLimit(2)
+                                }
+                            }
+                        } icon: {
+                            Image(systemName: "bell.badge.fill")
                         }
-                    } icon: {
-                        Image(systemName: "bell.badge.fill")
+                        Spacer(minLength: 4)
+                        channelDot("bark")
                     }
                 }
                 NavigationLink {
                     WeChatPushSettingsView()
                 } label: {
-                    Label {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("微信公众号推送设置")
-                            Text(wechatSummary)
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        Label {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("微信公众号推送设置")
+                                Text(wechatSummary)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                if let reason = channelReason("wechat") {
+                                    Text(reason)
+                                        .font(.caption2)
+                                        .foregroundStyle(.red)
+                                        .lineLimit(2)
+                                }
+                            }
+                        } icon: {
+                            Image(systemName: "message.badge.filled.fill")
                         }
-                    } icon: {
-                        Image(systemName: "message.badge.filled.fill")
+                        Spacer(minLength: 4)
+                        channelDot("wechat")
                     }
                 }
                 NavigationLink {
                     WeComPushSettingsView()
                 } label: {
-                    Label {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("企业微信推送设置")
-                            Text(wecomSummary)
-                                .font(.caption2)
-                                .foregroundStyle(hub.wecomReady ? Color.secondary : Color.red)
+                    HStack(spacing: 8) {
+                        Label {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("企业微信推送设置")
+                                Text(wecomSummary)
+                                    .font(.caption2)
+                                    .foregroundStyle(hub.wecomReady ? Color.secondary : Color.red)
+                                if let reason = channelReason("wecom") {
+                                    Text(reason)
+                                        .font(.caption2)
+                                        .foregroundStyle(.red)
+                                        .lineLimit(2)
+                                }
+                            }
+                        } icon: {
+                            Image(systemName: "building.2.crop.circle.fill")
                         }
-                    } icon: {
-                        Image(systemName: "building.2.crop.circle.fill")
+                        Spacer(minLength: 4)
+                        channelDot("wecom")
                     }
                 }
             } header: {
@@ -784,20 +823,20 @@ struct CloudPushSettingsView: View {
             Section {
                 moduleRow("电表推送", icon: "bolt.fill",
                           bark: Binding(
-                            get: { hub.meterModuleEnabled },
+                            get: { barkModuleAvailable && hub.meterModuleEnabled },
                             set: { on in Task { await hub.updatePrefs(meterEnabled: on) } }
                           ),
                           wechat: Binding(
-                            get: { hub.meterWechatModuleEnabled },
+                            get: { wechatModuleAvailable && hub.meterWechatModuleEnabled },
                             set: { on in Task { await hub.updatePrefs(meterWechatEnabled: on) } }
                           ),
                           wecom: Binding(
-                            get: { hub.wecomModuleEnabled("meter") },
+                            get: { wecomModuleAvailable && hub.wecomModuleEnabled("meter") },
                             set: { on in Task { _ = await hub.saveWeComSettings(modules: ["meter": on]) } }
                           ))
                 moduleRow("待办提醒", icon: "checklist",
                           bark: Binding(
-                            get: { hub.todoModuleEnabled },
+                            get: { barkModuleAvailable && hub.todoModuleEnabled },
                             set: { on in
                                 Task {
                                     await hub.updatePrefs(todoEnabled: on)
@@ -806,7 +845,7 @@ struct CloudPushSettingsView: View {
                             }
                           ),
                           wechat: Binding(
-                            get: { hub.todoWechatModuleEnabled },
+                            get: { wechatModuleAvailable && hub.todoWechatModuleEnabled },
                             set: { on in
                                 Task {
                                     await hub.updatePrefs(todoWechatEnabled: on)
@@ -815,7 +854,7 @@ struct CloudPushSettingsView: View {
                             }
                           ),
                           wecom: Binding(
-                            get: { hub.wecomModuleEnabled("todo") },
+                            get: { wecomModuleAvailable && hub.wecomModuleEnabled("todo") },
                             set: { on in
                                 Task {
                                     _ = await hub.saveWeComSettings(modules: ["todo": on])
@@ -825,7 +864,7 @@ struct CloudPushSettingsView: View {
                           ))
                 moduleRow("经营提醒", icon: "calendar.badge.clock",
                           bark: Binding(
-                            get: { hub.businessModuleEnabled },
+                            get: { barkModuleAvailable && hub.businessModuleEnabled },
                             set: { on in
                                 Task {
                                     await hub.updatePrefs(businessEnabled: on)
@@ -834,7 +873,7 @@ struct CloudPushSettingsView: View {
                             }
                           ),
                           wechat: Binding(
-                            get: { hub.businessWechatModuleEnabled },
+                            get: { wechatModuleAvailable && hub.businessWechatModuleEnabled },
                             set: { on in
                                 Task {
                                     await hub.updatePrefs(businessWechatEnabled: on)
@@ -843,7 +882,7 @@ struct CloudPushSettingsView: View {
                             }
                           ),
                           wecom: Binding(
-                            get: { hub.wecomModuleEnabled("business") },
+                            get: { wecomModuleAvailable && hub.wecomModuleEnabled("business") },
                             set: { on in
                                 Task {
                                     _ = await hub.saveWeComSettings(modules: ["business": on])
@@ -853,15 +892,15 @@ struct CloudPushSettingsView: View {
                           ))
                 moduleRow("房源推送", icon: "building.2.fill",
                           bark: Binding(
-                            get: { hub.houseModuleEnabled },
+                            get: { barkModuleAvailable && hub.houseModuleEnabled },
                             set: { on in Task { await hub.updatePrefs(houseEnabled: on) } }
                           ),
                           wechat: Binding(
-                            get: { hub.houseWechatModuleEnabled },
+                            get: { wechatModuleAvailable && hub.houseWechatModuleEnabled },
                             set: { on in Task { await hub.updatePrefs(houseWechatEnabled: on) } }
                           ),
                           wecom: Binding(
-                            get: { hub.wecomModuleEnabled("house") },
+                            get: { wecomModuleAvailable && hub.wecomModuleEnabled("house") },
                             set: { on in Task { _ = await hub.saveWeComSettings(modules: ["house": on]) } }
                           ))
             } header: {
@@ -869,6 +908,8 @@ struct CloudPushSettingsView: View {
             } footer: {
                 Text(moduleFooter)
             }
+
+            deliverySection
         }
         .navigationTitle("远程推送")
         .navigationBarTitleDisplayMode(.inline)
@@ -876,6 +917,7 @@ struct CloudPushSettingsView: View {
             guard hub.isBound else { return }
             Task {
                 await hub.refreshMe()
+                await hub.fetchChannels()
                 await hub.fetchWeChatSettings()
                 await hub.fetchWeComSettings()
                 TodoReminderSync.shared.refresh(modelContext: modelContext)
@@ -884,16 +926,158 @@ struct CloudPushSettingsView: View {
         }
     }
 
+    /// 通道可用性只认服务端聚合状态：总开关关闭、通道未配置、或关键参数不完整时，
+    /// 板块开关强制显示关闭并禁用，避免出现“通道都关了但板块还亮着”的假象。
+    private func channelAvailable(_ key: String) -> Bool {
+        guard hub.isBound, let health = hub.channelHealth(key) else { return false }
+        return health.configured == true && health.enabled == true
+    }
+    private var barkModuleAvailable: Bool { channelAvailable("bark") }
+    private var wechatModuleAvailable: Bool { channelAvailable("wechat") }
+    private var wecomModuleAvailable: Bool { channelAvailable("wecom") }
+
+    /// b62：最近投递统一放在「远程推送」上级页，BARK/微信/企微三条通道共用。
+    private var deliverySection: some View {
+        Section {
+            if hub.events.isEmpty {
+                Text("暂无投递记录")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(Array(hub.events.prefix(20))) { event in
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .top, spacing: 6) {
+                        Text(event.title ?? "通知")
+                            .font(.system(size: 13, weight: .medium))
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Text(deliveryStatusLabel(event.status))
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(deliveryStatusColor(event.status))
+                    }
+                    if let body = event.body, !body.isEmpty {
+                        Text(body)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                    HStack(spacing: 5) {
+                        ForEach(deliveryChannels(event)) { channel in
+                            Text(channel.displayName)
+                                .font(.system(size: 9, weight: .semibold))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(channel.ok == false ? Color.red.opacity(0.12) : Color.accentColor.opacity(0.12))
+                                .foregroundStyle(channel.ok == false ? Color.red : Color.accentColor)
+                                .clipShape(Capsule())
+                        }
+                        Text("·")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.secondary)
+                        Text("\(event.at ?? "") · \(moduleLabel(event.module)) · \(deliverySummary(event))")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    if let failed = event.channels?.first(where: { $0.ok == false && !($0.error ?? "").isEmpty }),
+                       let reason = failed.error, !reason.isEmpty {
+                        Text("\(failed.displayName)失败：\(reason)")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.red)
+                            .lineLimit(2)
+                    }
+                }
+                .padding(.vertical, 3)
+            }
+        } header: {
+            Text("最近投递")
+        } footer: {
+            Text("三条通道共用一个投递记录；胶囊标签就是来源通道。旧记录没有通道字段时按历史状态推断，显示“未知通道”。")
+        }
+    }
+
+    private func deliveryChannels(_ event: NotifyHubEvent) -> [NotifyHubEventChannel] {
+        if let channels = event.channels, !channels.isEmpty { return channels }
+        if event.status == "wechat" {
+            return [NotifyHubEventChannel(key: "wechat", name: "微信公众号", ok: true,
+                                          status: "sent", error: nil, sent: nil, total: nil)]
+        }
+        if event.status == "wecom" {
+            return [NotifyHubEventChannel(key: "wecom", name: "企业微信", ok: true,
+                                          status: "sent", error: nil, sent: nil, total: nil)]
+        }
+        if (event.total ?? 0) > 0 {
+            return [NotifyHubEventChannel(key: "bark", name: "BARK", ok: event.status == "sent",
+                                          status: event.status, error: nil,
+                                          sent: event.sent, total: event.total)]
+        }
+        return [NotifyHubEventChannel(key: "unknown", name: "未知通道", ok: nil,
+                                      status: event.status, error: nil, sent: nil, total: nil)]
+    }
+
+    private func deliverySummary(_ event: NotifyHubEvent) -> String {
+        var parts: [String] = []
+        for channel in deliveryChannels(event) {
+            if channel.key == "bark" {
+                parts.append("BARK \(channel.sent ?? event.sent ?? 0)/\(channel.total ?? event.total ?? 0)")
+            } else if channel.key == "unknown" {
+                parts.append("未知通道")
+            } else {
+                parts.append("\(channel.displayName)\(channel.ok == true ? "成功" : "失败")")
+            }
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func deliveryStatusLabel(_ status: String?) -> String {
+        switch status {
+        case "sent": return "已送达"
+        case "partial": return "部分送达"
+        case "failed": return "发送失败"
+        case "no_device": return "无设备"
+        case "user_disabled": return "总开关关"
+        case "module_disabled": return "模块关闭"
+        case "pending": return "发送中"
+        case "stale": return "旧记录未回写"
+        case "wechat": return "仅微信"
+        case "wecom": return "仅企微"
+        default: return status ?? ""
+        }
+    }
+
+    private func deliveryStatusColor(_ status: String?) -> Color {
+        switch status {
+        case "sent": return .themeAccentDark
+        case "partial": return .orange
+        case "failed": return .red
+        default: return .themeText3
+        }
+    }
+
+    private func moduleLabel(_ module: String?) -> String {
+        switch module {
+        case "meter": return "电表"
+        case "house": return "房源"
+        case "todo": return "待办"
+        case "business": return "经营"
+        case "system": return "通道"
+        default: return module ?? "通知"
+        }
+    }
+
     /// 每个板块一行，右侧并排三个独立开关：BARK、微信公众号、企业微信。
     private func moduleRow(_ title: String, icon: String,
                            bark: Binding<Bool>, wechat: Binding<Bool>, wecom: Binding<Bool>) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
             Label(title, systemImage: icon)
-                .font(.system(size: 14))
+                .font(.system(size: 13))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
             Spacer(minLength: 4)
-            channelToggle("BARK", isOn: bark, enabled: hub.isBound && hub.channelEnabled)
-            channelToggle("微信", isOn: wechat, enabled: hub.isBound && hub.channelEnabled)
-            channelToggle("企微", isOn: wecom, enabled: hub.isBound && hub.wecomReady)
+            channelToggle("BARK", isOn: bark, enabled: barkModuleAvailable)
+            channelToggle("微信", isOn: wechat, enabled: wechatModuleAvailable)
+            channelToggle("企微", isOn: wecom, enabled: wecomModuleAvailable)
         }
         .padding(.vertical, 2)
     }
@@ -904,13 +1088,38 @@ struct CloudPushSettingsView: View {
                 .labelsHidden()
                 .toggleStyle(.switch)
                 .controlSize(.mini)
+                .scaleEffect(0.88)
+                .frame(width: 36, height: 24)
                 .disabled(!enabled)
                 .accessibilityLabel("\(label)推送")
             Text(label)
-                .font(.system(size: 9, weight: .semibold))
+                .font(.system(size: 8.5, weight: .semibold))
+                .lineLimit(1)
                 .foregroundColor(enabled ? .secondary : .secondary.opacity(0.45))
         }
-        .frame(width: 50, alignment: .center)
+        .frame(width: 38, alignment: .center)
+    }
+
+    private func channelDot(_ key: String) -> some View {
+        let state = hub.channelHealth(key)?.state
+        let color: Color = state == "green" ? .green : (state == "red" ? .red : .gray)
+        return Circle()
+            .fill(color)
+            .frame(width: 9, height: 9)
+            .accessibilityLabel(state == "green" ? "通畅" : (state == "red" ? "不通" : "未配置或已关闭"))
+    }
+
+    private func channelReason(_ key: String) -> String? {
+        guard let health = hub.channelHealth(key), health.isRed,
+              let reason = health.reason?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !reason.isEmpty else { return nil }
+        return reason
+    }
+
+    private var overallChannelColor: Color {
+        if hub.channels.contains(where: { $0.isGreen }) { return .green }
+        if hub.channels.contains(where: { $0.isRed }) { return .red }
+        return .gray
     }
 
     private var barkSummary: String {
@@ -937,13 +1146,14 @@ struct CloudPushSettingsView: View {
     }
 
     private var channelOverviewFooter: String {
-        var names: [String] = []
-        if hub.isBound && hub.channelEnabled { names.append("BARK") }
-        if hub.isBound && hub.channelEnabled && hub.wechatReady { names.append("微信公众号") }
-        if hub.wecomReady { names.append("企业微信") }
-        let joined = names.joined(separator: " + ")
-        let active = names.isEmpty ? "当前没有可用通道" : "当前有效通道：\(joined)"
-        return active + "\nBARK 是主通道；微信公众号只在 BARK 正常时作为副本；企业微信独立开关，不受 BARK 总开关影响。"
+        var text = "绿点＝已配置且通畅；红点＝已配置但当前不通，行内会直接显示原因；灰点＝未配置或总开关已关闭。"
+        if !hub.isBound {
+            text = "尚未绑定服务器推送账号；绑定后这里会显示三个通道的实时状态灯。" + "\n" + text
+        }
+        if !hub.channelWarnings.isEmpty {
+            text += "\n当前失败原因已在上方「当前状态」逐条列出。"
+        }
+        return text + "\nBARK 是主通道；微信公众号默认作为 Bark 副本，企业微信独立开关，不受 Bark 总开关影响。"
     }
 
     private var moduleFooter: String {
@@ -952,7 +1162,7 @@ struct CloudPushSettingsView: View {
         }
         var text = "每行右侧三个开关互相独立：BARK 决定本板块是否发主通道；微信只控制是否额外抄送公众号，不影响 BARK；企微只控制企业微信这一条通道，不受 BARK 总开关影响。"
         if !hub.channelEnabled {
-            text += "\nBark 总开关已关闭，BARK / 微信两列暂不可操作；企业微信列仍按自己的开关工作。"
+            text += "\nBark 总开关已关闭，BARK 列暂不可操作；微信公众号和企业微信仍按各自的总开关独立工作。"
         }
         if !hub.wechatSettings.enabled {
             text += "\n微信公众号总开关当前未开启，微信列即使打开也不会实际发送，先点「微信公众号推送设置」启用并选择渠道。"
@@ -960,6 +1170,7 @@ struct CloudPushSettingsView: View {
         if !hub.wecomReady {
             text += "\n企业微信还没接入或后台未开启，企微列暂不可操作，先点「企业微信推送设置」填 UserID 并启用。"
         }
+        text += "\n通道总开关关闭或通道未配置时，对应列的板块开关会自动显示关闭且不能打开；恢复通道后按原板块设置继续。"
         text += "\n电表“服务器要不要轮询查询”仍在「电表监控设置 → 云端轮询」，与本页通知开关相互独立。"
         return text
     }

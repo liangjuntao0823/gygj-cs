@@ -334,6 +334,40 @@ def route_request(handler: Any, method: str, path: str, admin: Any) -> bool:
         res = admin.push.save_settings(body)
         _send_json(handler, 200 if res.get("ok") else 400, res)
         return True
+    if path == PREFIX + "/api/push/channels" and method == "GET":
+        _send_json(handler, 200, admin.push.channels_status())
+        return True
+    if path == PREFIX + "/api/push/bark/test" and method == "POST":
+        body = _read_body(handler)
+        res = admin.push.test_bark(body)
+        _send_json(handler, 200 if res.get("ok") else 400, res)
+        return True
+    if path == PREFIX + "/api/push/bark/users/remove" and method == "POST":
+        body = _read_body(handler)
+        res = admin.push.remove_bark_user(str(body.get("userToken") or ""))
+        _send_json(handler, 200 if res.get("ok") else 400, res)
+        return True
+    if path == PREFIX + "/api/push/bark/devices/remove" and method == "POST":
+        body = _read_body(handler)
+        res = admin.push.remove_bark_device(str(body.get("userToken") or ""),
+                                            str(body.get("deviceId") or ""))
+        _send_json(handler, 200 if res.get("ok") else 400, res)
+        return True
+    if path == PREFIX + "/api/push/wechat/test" and method == "POST":
+        body = _read_body(handler)
+        res = admin.push.test_wechat(body)
+        _send_json(handler, 200 if res.get("ok") else 400, res)
+        return True
+    if path.startswith(PREFIX + "/api/push/wechat/users/") and path.endswith("/remove") and method == "POST":
+        token = urllib.parse.unquote(path[len(PREFIX + "/api/push/wechat/users/"):-len("/remove")].strip("/"))
+        res = admin.push.remove_wechat_user(token)
+        _send_json(handler, 200 if res.get("ok") else 400, res)
+        return True
+    if path.startswith(PREFIX + "/api/push/wecom/users/") and path.endswith("/remove") and method == "POST":
+        token = urllib.parse.unquote(path[len(PREFIX + "/api/push/wecom/users/"):-len("/remove")].strip("/"))
+        res = admin.push.remove_wecom_user(token)
+        _send_json(handler, 200 if res.get("ok") else 400, res)
+        return True
     if path == PREFIX + "/api/push/wecom" and method == "GET":
         _send_json(handler, 200, admin.push.wecom_info())
         return True
@@ -366,7 +400,8 @@ def route_request(handler: Any, method: str, path: str, admin: Any) -> bool:
     if path == PREFIX + "/api/push/send" and method == "POST":
         body = _read_body(handler)
         res = admin.push.send_custom(body.get("userToken"), body.get("deviceIds"),
-                                     body.get("title"), body.get("body"))
+                                     body.get("title"), body.get("body"),
+                                     body.get("channels"))
         _send_json(handler, 200 if res.get("ok") else 400, res)
         return True
 

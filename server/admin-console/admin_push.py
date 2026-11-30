@@ -31,6 +31,11 @@ ROLES: list[dict[str, str]] = [
     {"key": "single", "name": "单一用户"},
 ]
 ROLE_KEYS = {r["key"] for r in ROLES}
+WX_PROVIDER_KEYS = ("serverChan", "pushPlus", "wxPusher", "miao")
+WX_PROVIDER_NAMES = {
+    "serverChan": "Server酱", "pushPlus": "PushPlus",
+    "wxPusher": "WxPusher", "miao": "喵提醒",
+}
 
 
 def _mask(t: str, head: int = 6, tail: int = 4) -> str:
@@ -166,6 +171,28 @@ class PushConsole:
                 })
             total_devices += len(devices)
             hub_tokens.add(str(token))
+            # b62：三通道各自的接入摘要，后台按通道分区展示；不返回任何密钥。
+            wx_raw = user.get("wechat") if isinstance(user.get("wechat"), dict) else {}
+            wx_providers_raw = (wx_raw.get("providers")
+                                if isinstance(wx_raw.get("providers"), dict) else {})
+            wx_providers = [{
+                "key": k, "name": WX_PROVIDER_NAMES.get(k, k),
+                "enabled": bool((wx_providers_raw.get(k) or {}).get("enabled")),
+                "configured": bool(
+                    hub is not None
+                    and hub._wechat_provider_configured(k, wx_providers_raw.get(k) or {})),
+            } for k in WX_PROVIDER_KEYS]
+            wx_configured = any(x["enabled"] and x["configured"] for x in wx_providers)
+            bark_last_ok = max([float(d.get("last_ok_at") or 0) for d in user.get("devices", [])
+                                if isinstance(d, dict)] or [0])
+            bark_error = next((str(d.get("last_error") or "") for d in user.get("devices", [])
+                               if isinstance(d, dict) and d.get("last_error")), "")
+            wecom_cfg = (hub._wecom_user_cfg(user)
+                         if hub is not None and hasattr(hub, "_wecom_user_cfg") else {})
+            try:
+                ch_status = hub.channels_status(str(token)) if hub is not None else {"ok": False}
+            except Exception:
+                ch_status = {"ok": False}
             items.append({
                 "userToken": str(token),
                 "tokenMasked": _mask(str(token)),
@@ -175,8 +202,21 @@ class PushConsole:
                 "modules": user_modules,
                 "houseAccess": bool(house_access),
                 "hasTenant": bool(tenant),
-                "wecom": (hub._wecom_user_cfg(user)
-                          if hub is not None and hasattr(hub, "_wecom_user_cfg") else {}),
+                "wecom": wecom_cfg,
+                "wechat": {
+                    "enabled": bool(wx_raw.get("enabled")),
+                    "configured": wx_configured,
+                    "providers": wx_providers,
+                    "lastOkAt": str(wx_raw.get("lastOkAt") or ""),
+                    "lastError": str(wx_raw.get("lastError") or "")[:300],
+                },
+                "bark": {
+                    "configured": bool(devices),
+                    "deviceCount": len(devices),
+                    "lastOkAt": bark_last_ok,
+                    "lastError": bark_error,
+                },
+                "channelStatus": ch_status,
                 "devices": devices,
                 "devicesCount": len(devices),
                 "updatedAt": str(user.get("updated_at") or ""),
@@ -198,12 +238,31 @@ class PushConsole:
                 "modules": {m["key"]: True for m in catalog},
                 "houseAccess": tenant.get("house_access", True) is not False,
                 "hasTenant": True,
+                "wechat": {"enabled": False, "configured": False, "providers": [],
+                           "lastOkAt": "", "lastError": ""},
+                "bark": {"configured": False, "deviceCount": 0,
+                         "lastOkAt": 0, "lastError": ""},
+                "channelStatus": {"ok": False},
                 "devices": [],
                 "devicesCount": 1,
                 "updatedAt": str(tenant.get("updated_at") or ""),
             })
             total_devices += 1
         items.sort(key=lambda x: (not x["enabled"], x["username"]))
+        channels: dict[str, dict[str, int]] = {}
+        for key in ("bark", "wechat", "wecom"):
+            rows = []
+            for it in items:
+                st = (it.get("channelStatus") or {}).get("channels") or []
+                row = next((x for x in st if x.get("key") == key), None)
+                if isinstance(row, dict):
+                    rows.append(row)
+            channels[key] = {
+                "users": sum(1 for r in rows if r.get("configured")),
+                "healthy": sum(1 for r in rows if r.get("state") == "green"),
+                "unhealthy": sum(1 for r in rows if r.get("state") == "red"),
+                "unconfigured": sum(1 for r in rows if r.get("state") == "gray"),
+            }
         return {
             "ok": True,
             "modules": catalog,
@@ -217,8 +276,15 @@ class PushConsole:
                                   if isinstance(x.get("wecom"), dict)
                                   and x["wecom"].get("enabled")
                                   and x["wecom"].get("userId")),
+                "wechatUsers": sum(1 for x in items
+                                   if isinstance(x.get("wechat"), dict)
+                                   and x["wechat"].get("configured")),
+                "barkUsers": sum(1 for x in items
+                                 if isinstance(x.get("bark"), dict)
+                                 and x["bark"].get("configured")),
                 "moduleDevices": module_counts,
             },
+            "channels": channels,
             "users": items,
             "serverTime": time.strftime("%Y-%m-%d %H:%M:%S"),
         }
@@ -575,7 +641,56 @@ class PushConsole:
             return {"ok": False, "error": "notify_hub_unavailable"}
         return self.hub.set_wecom(str(token or ""), payload)
 
-    # ---- b41：全局事件文案 / Bark 分组图标 / 指定设备通知 ----
+    # ---- b62：三通道测试 / 移除 ----
+    def channels_status(self) -> dict[str, Any]:
+        data = self.overview()
+        return {"ok": data.get("ok", False), "channels": data.get("channels", {}),
+                "summary": data.get("summary", {}), "users": data.get("users", []),
+                "serverTime": data.get("serverTime", "")}
+
+    def test_bark(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.hub is None:
+            return {"ok": False, "error": "notify_hub_unavailable"}
+        token = str((payload or {}).get("userToken") or "").strip()
+        if not token:
+            return {"ok": False, "error": "user_required"}
+        return self.hub.send_test(token, channels=["bark"])
+
+    def test_wechat(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.hub is None:
+            return {"ok": False, "error": "notify_hub_unavailable"}
+        token = str((payload or {}).get("userToken") or "").strip()
+        if not token:
+            return {"ok": False, "error": "user_required"}
+        return self.hub.test_wechat(token)
+
+    def remove_bark_device(self, token: str, device_id: str) -> dict[str, Any]:
+        if self.hub is None:
+            return {"ok": False, "error": "notify_hub_unavailable"}
+        view = self.hub.remove_device(str(token or ""), device_id=str(device_id or ""))
+        if view is None:
+            return {"ok": False, "error": "unauthorized"}
+        return {"ok": True, "user": view}
+
+    def remove_bark_user(self, token: str) -> dict[str, Any]:
+        if self.hub is None:
+            return {"ok": False, "error": "notify_hub_unavailable"}
+        view = self.hub.clear_bark_devices(str(token or ""))
+        if view is None:
+            return {"ok": False, "error": "unauthorized"}
+        return {"ok": True, "user": view}
+
+    def remove_wechat_user(self, token: str) -> dict[str, Any]:
+        if self.hub is None:
+            return {"ok": False, "error": "notify_hub_unavailable"}
+        return self.hub.clear_wechat(str(token or ""))
+
+    def remove_wecom_user(self, token: str) -> dict[str, Any]:
+        if self.hub is None:
+            return {"ok": False, "error": "notify_hub_unavailable"}
+        return self.hub.clear_wecom_user(str(token or ""))
+
+    # ---- b41：全局事件文案 / Bark 自定义图标 / 指定设备通知 ----
     def settings(self) -> dict[str, Any]:
         if self.hub is None:
             return {"ok": False, "error": "notify_hub_unavailable"}
@@ -587,11 +702,14 @@ class PushConsole:
         return self.hub.set_admin_settings(payload)
 
     def send_custom(self, user_token: str, device_ids: Any,
-                    title: str, body: str) -> dict[str, Any]:
+                    title: str, body: str, channels: Any = None) -> dict[str, Any]:
         if self.hub is None:
             return {"ok": False, "error": "notify_hub_unavailable"}
         if not str(user_token or "").strip():
             return {"ok": False, "error": "user_required"}
         ids = [str(x) for x in device_ids] if isinstance(device_ids, list) else None
-        res = self.hub.send_admin_custom(str(user_token), ids, title, body)
+        picked = [str(x) for x in channels] if isinstance(channels, list) else None
+        if picked is not None and not picked:
+            return {"ok": False, "error": "channels_required"}
+        res = self.hub.send_admin_custom(str(user_token), ids, title, body, picked)
         return {"ok": bool(res.get("ok")), **res}

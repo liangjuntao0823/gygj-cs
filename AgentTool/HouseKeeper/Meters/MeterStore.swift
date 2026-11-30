@@ -745,6 +745,26 @@ struct NotifyHubDevice: Codable, Identifiable, Equatable {
     }
 }
 
+struct NotifyHubEventChannel: Codable, Identifiable, Equatable {
+    let key: String
+    let name: String?
+    let ok: Bool?
+    let status: String?
+    let error: String?
+    let sent: Int?
+    let total: Int?
+    var id: String { key }
+    var displayName: String {
+        if let name, !name.isEmpty { return name }
+        switch key {
+        case "bark": return "BARK"
+        case "wechat": return "微信公众号"
+        case "wecom": return "企业微信"
+        default: return key
+        }
+    }
+}
+
 struct NotifyHubEvent: Codable, Identifiable, Equatable {
     let id: String
     let at: String?
@@ -757,6 +777,43 @@ struct NotifyHubEvent: Codable, Identifiable, Equatable {
     let total: Int?
     let count: Int?
     let source: String?
+    /// b62：服务端按真实投递结果补的通道来源；旧记录没有该字段时为空。
+    let channels: [NotifyHubEventChannel]?
+}
+
+struct NotifyHubChannelHealth: Codable, Identifiable, Equatable {
+    let key: String
+    let name: String?
+    let state: String?
+    let configured: Bool?
+    let enabled: Bool?
+    let healthy: Bool?
+    let reason: String?
+    let detail: String?
+    let lastError: String?
+    let providerCount: Int?
+    var id: String { key }
+    var displayName: String {
+        if let name, !name.isEmpty { return name }
+        switch key {
+        case "bark": return "BARK"
+        case "wechat": return "微信公众号"
+        case "wecom": return "企业微信"
+        default: return key
+        }
+    }
+    var isGreen: Bool { state == "green" }
+    var isRed: Bool { state == "red" }
+    var isGray: Bool { state == "gray" || state == nil }
+}
+
+struct NotifyHubChannelsSnapshot: Codable, Equatable {
+    let ok: Bool?
+    let channels: [NotifyHubChannelHealth]?
+    let active: [String]?
+    let summary: String?
+    let warnings: [String]?
+    let serverTime: String?
 }
 
 struct NotifyHubPrefs: Codable, Equatable {
@@ -866,6 +923,11 @@ final class NotifyHub: ObservableObject {
     @Published var wechatLastError = ""
     @Published var wecom = NotifyHubWeCom()
     @Published var wecomLastError = ""
+    /// b62：后端聚合的 BARK/微信/企微状态，给「通道总览」和状态灯共用，避免布局各请求三套配置。
+    @Published var channels: [NotifyHubChannelHealth] = []
+    @Published var channelSummary = ""
+    @Published var channelWarnings: [String] = []
+    @Published var channelsError = ""
 
     private let defaults = UserDefaults.standard
     private init() {
@@ -893,6 +955,18 @@ final class NotifyHub: ObservableObject {
     var wecomGlobalEnabled: Bool { wecom.globalEnabled ?? false }
     var wecomReady: Bool { wecomGlobalEnabled && wecomEnabled && !wecomUserId.isEmpty }
     func wecomModuleEnabled(_ key: String) -> Bool { wecom.modules?[key] ?? true }
+
+    func channelHealth(_ key: String) -> NotifyHubChannelHealth? {
+        channels.first(where: { $0.key == key })
+    }
+    var channelSummaryText: String {
+        if !channelSummary.isEmpty { return channelSummary }
+        var names: [String] = []
+        if wechatReady { names.append("微信公众号") }
+        if wecomReady { names.append("企业微信") }
+        if channelEnabled && !devices.isEmpty { names.insert("BARK", at: 0) }
+        return names.isEmpty ? "当前没有可用通道" : "当前有效通道：" + names.joined(separator: " + ")
+    }
 
     /// 微信公众号总开关 + 至少一个启用渠道；用于判断“只开微信”的板块能否真正远程送达。
     var wechatReady: Bool {
@@ -1073,6 +1147,22 @@ final class NotifyHub: ObservableObject {
     }
 
     @MainActor
+    func fetchChannels() async {
+        guard isBound else { return }
+        do {
+            let obj = try await requestRaw("channels", method: "GET")
+            let data = try JSONSerialization.data(withJSONObject: obj)
+            let snap = try JSONDecoder().decode(NotifyHubChannelsSnapshot.self, from: data)
+            channels = snap.channels ?? []
+            channelSummary = snap.summary ?? ""
+            channelWarnings = snap.warnings ?? []
+            channelsError = ""
+        } catch {
+            channelsError = error.localizedDescription
+        }
+    }
+
+    @MainActor
     func fetchWeComSettings() async {
         guard isBound else { return }
         do {
@@ -1104,6 +1194,7 @@ final class NotifyHub: ObservableObject {
             }
             applyWeCom(obj)
             wecomLastError = ""
+            await fetchChannels()
             return nil
         } catch {
             wecomLastError = error.localizedDescription
@@ -1118,6 +1209,7 @@ final class NotifyHub: ObservableObject {
         do {
             let obj = try await requestRaw("wecom/test", method: "POST", body: [:])
             await fetchWeComSettings()
+            await fetchChannels()
             if obj["ok"] as? Bool == true {
                 return "已发送，请到微信「企业微信」会话查看"
             }
@@ -1207,6 +1299,7 @@ final class NotifyHub: ObservableObject {
             let obj = try await requestRaw("wechat", method: "POST", body: weChatBody(s))
             applyWeChat(obj)
             wechatLastError = ""
+            await fetchChannels()
             return nil
         } catch {
             wechatLastError = error.localizedDescription
@@ -1229,6 +1322,8 @@ final class NotifyHub: ObservableObject {
                     parts.append(k + "：" + (ok ? "成功" : "失败 " + err))
                 }
             }
+            // b62：测试成功后服务端会写 lastOkAt，立即回读聚合状态让状态灯变绿。
+            await fetchChannels()
             return parts.isEmpty ? "没有启用任何公众号渠道" : parts.joined(separator: "；")
         } catch {
             return error.localizedDescription
@@ -1282,6 +1377,8 @@ final class NotifyHub: ObservableObject {
             if let newToken = obj.token, !newToken.isEmpty, newToken != oldToken {
                 lastBindMeterSync = await syncMeterBindingAfterRegister()
             }
+            // b62：新增/更换设备后立刻刷新聚合状态，返回上级页时板块开关不会停留在旧可用性。
+            await fetchChannels()
             return nil
         } catch {
             statusText = error.localizedDescription
@@ -1501,6 +1598,7 @@ final class NotifyHub: ObservableObject {
             let obj = try await request("devices", method: "POST",
                                         body: ["action": "remove", "deviceId": device.deviceId])
             applyProfile(obj)
+            await fetchChannels()
         } catch {
             statusText = error.localizedDescription
         }

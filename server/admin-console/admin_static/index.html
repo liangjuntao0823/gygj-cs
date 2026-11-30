@@ -226,11 +226,52 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
     <!-- 推送中心 -->
     <section class="panel" id="panel-push">
       <div class="row" id="push-summary"></div>
+
       <div class="card">
-        <h2>业务板块</h2>
-        <p class="subtitle" style="margin-bottom:10px">接入通知中心的所有板块；用户/设备可分别控制接收范围。房源板块准入关闭后，即使这里开启也不推送。</p>
-        <div class="row" id="push-modules"></div>
+        <h2>三通道总览</h2>
+        <p class="subtitle" style="margin-bottom:10px">BARK、微信公众号、企业微信各自独立接入、独立测试、独立移除；下面每个通道都有自己的用户表。</p>
+        <div class="row" id="push-channel-overview"></div>
+        <div class="row" id="push-modules" style="margin-top:10px"></div>
       </div>
+
+      <div class="card" id="bark-card">
+        <div class="row" style="justify-content:space-between">
+          <div>
+            <h2 style="margin:0">BARK 推送通道</h2>
+            <p class="subtitle" style="margin:4px 0 0">主通道。按用户绑定多台设备；只保留自定义通知图标，分组功能已移除。</p>
+          </div>
+          <button class="ghost" id="push-refresh">刷新</button>
+        </div>
+        <div id="bark-status" class="hint-box" style="margin-top:10px">加载中…</div>
+        <div class="row" style="margin-top:10px">
+          <label style="flex:1;min-width:260px">自定义通知图标 URL
+            <input id="push-icon" placeholder="https://.../icon.png" style="width:100%">
+          </label>
+          <button id="push-settings-save">保存图标</button>
+        </div>
+        <p class="subtitle" style="margin:6px 0 10px">图标只影响 Bark 通知左侧图标；留空用 Bark 默认图标。</p>
+        <div class="table-wrap">
+          <table id="bark-users"><thead><tr>
+            <th>App 用户</th><th>接收设备</th><th>设备状态</th><th>最近结果</th><th>操作</th>
+          </tr></thead><tbody></tbody></table>
+        </div>
+      </div>
+
+      <div class="card" id="wechat-card">
+        <div class="row" style="justify-content:space-between">
+          <div>
+            <h2 style="margin:0">微信公众号通道</h2>
+            <p class="subtitle" style="margin:4px 0 0">公众号渠道由每个用户在 App 内填写，后台只读展示接入状态，不保存也不回显密钥。</p>
+          </div>
+        </div>
+        <div id="wechat-status" class="hint-box" style="margin-top:10px">加载中…</div>
+        <div class="table-wrap" style="margin-top:10px">
+          <table id="wechat-users"><thead><tr>
+            <th>App 用户</th><th>通道开关</th><th>已启用渠道</th><th>最近结果</th><th>操作</th>
+          </tr></thead><tbody></tbody></table>
+        </div>
+      </div>
+
       <div class="card" id="wecom-card">
         <div class="row" style="justify-content:space-between">
           <div>
@@ -290,57 +331,38 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
           </tr></thead><tbody></tbody></table>
         </div>
       </div>
+
       <div class="card">
-        <div class="row" style="justify-content:space-between">
-          <h2 style="margin:0">接入用户与接收设备</h2>
-          <button class="ghost" id="push-refresh">刷新</button>
-        </div>
-        <div class="table-wrap" style="margin-top:10px">
-          <table id="push-users"><thead><tr>
-            <th>App 用户</th><th>接收设备</th><th>设备状态</th><th>实际接收板块</th><th>房源权限</th><th>操作</th>
-          </tr></thead><tbody></tbody></table>
-        </div>
-      </div>
-      <div class="card">
-        <div class="row" style="justify-content:space-between">
-          <h2 style="margin:0">Bark 分组与图标</h2>
-          <button class="ghost" id="push-settings-refresh">刷新</button>
-        </div>
-        <p class="subtitle" style="margin:8px 0 10px">只保留分组和图标设置；事件文案已移到各业务板块里编辑，微信公众号不使用分组。</p>
-        <div class="row" style="margin-bottom:10px">
-          <label>分组模式 <select id="push-group-mode">
-            <option value="module">按板块（默认）</option>
-            <option value="event">按事件类型</option>
-            <option value="custom">按事件自定义分组</option>
-          </select></label>
-          <label>全局默认图标 <input id="push-icon" placeholder="https://.../icon.png" style="width:260px"></label>
-          <button id="push-settings-save">保存分组设置</button>
-        </div>
-        <div class="row">
-          <label>分组图标 <input id="push-group-icon-name" placeholder="分组名，如 公寓管家-房源" style="width:220px"></label>
-          <label>图标 URL <input id="push-group-icon-url" placeholder="https://..." style="width:240px"></label>
-          <button class="ghost" id="push-group-icon-add">写入分组图标</button>
-        </div>
-        <div class="muted" id="push-group-icons" style="margin-top:8px"></div>
-      </div>
-      <div class="card">
-        <h2>给指定设备发通知</h2>
-        <p class="subtitle" style="margin:8px 0 10px">只投给选中的设备；不选设备则投给该用户全部启用设备。</p>
+        <h2>定向推送（手动给指定设备）</h2>
+        <p class="subtitle" style="margin:8px 0 10px">先选通道，再选用户/设备；不选设备则投给该用户全部启用设备。通道可多选。</p>
         <div class="row">
           <label>App 用户 <select id="push-send-user" style="min-width:220px"></select></label>
           <label>设备 <select id="push-send-device" style="min-width:220px"></select></label>
           <label>标题 <input id="push-send-title" value="管理员通知" style="width:200px"></label>
         </div>
         <div class="row" style="margin-top:8px">
+          <span class="muted">推送通道：</span>
+          <label class="chk"><input type="checkbox" id="push-send-ch-bark" checked>BARK</label>
+          <label class="chk"><input type="checkbox" id="push-send-ch-wechat">微信公众号</label>
+          <label class="chk"><input type="checkbox" id="push-send-ch-wecom">企业微信</label>
+        </div>
+        <div class="row" style="margin-top:8px">
           <input id="push-send-body" placeholder="通知正文" style="flex:1;min-width:280px">
           <button id="push-send">发送通知</button>
         </div>
       </div>
+
       <div class="card">
         <h2>批量手动推送</h2>
-        <p class="subtitle" style="margin:8px 0 10px">勾选接收用户后发送；不勾设备则发给该用户全部启用设备。可一次发给多个用户。</p>
+        <p class="subtitle" style="margin:8px 0 10px">勾选接收用户后发送；通道可多选，不勾设备则发给该用户全部启用设备。</p>
         <div class="row" style="margin-bottom:8px">
           <span class="muted">接收用户：</span><span id="target-custom-users"></span>
+        </div>
+        <div class="row" style="margin-bottom:8px">
+          <span class="muted">推送通道：</span>
+          <label class="chk"><input type="checkbox" id="target-custom-ch-bark" checked>BARK</label>
+          <label class="chk"><input type="checkbox" id="target-custom-ch-wechat">微信公众号</label>
+          <label class="chk"><input type="checkbox" id="target-custom-ch-wecom">企业微信</label>
         </div>
         <div class="row" style="margin-bottom:8px">
           <label style="flex:1;min-width:220px">标题 <input id="target-custom-title" value="管理员通知" style="width:100%"></label>
@@ -726,37 +748,99 @@ async function loadPush(){
   const d=await api('/admin/api/push/overview');
   if(!d.ok){return}
   STATE.push=d;
-  const s=d.summary;
+  const s=d.summary, ch=d.channels||{};
   $('push-summary').innerHTML=`
     <div class="stat"><div class="n">${s.users}</div><div class="l">推送用户</div></div>
     <div class="stat"><div class="n">${s.devices}</div><div class="l">接收设备</div></div>
-    <div class="stat"><div class="n">${s.enabledUsers}</div><div class="l">用户总开关开启</div></div>
-    <div class="stat"><div class="n">${s.houseUsers}</div><div class="l">有房源权限</div></div>
+    <div class="stat"><div class="n">${s.barkUsers||0}</div><div class="l">BARK 已接入</div></div>
+    <div class="stat"><div class="n">${s.wechatUsers||0}</div><div class="l">微信公众号已配置</div></div>
     <div class="stat"><div class="n">${s.wecomUsers||0}</div><div class="l">企业微信已接入</div></div>`;
-  $('push-modules').innerHTML=d.modules.map(m=>`<div class="stat"><div class="n">${s.moduleDevices[m.key]||0}</div><div class="l">${m.name} · 实际接收设备</div></div>`).join('');
-  const rows=d.users.flatMap((u,ui)=>{
-    const userCell=`<td rowspan="${Math.max(1,u.devices.length)}">
-      <strong>${u.username||'未命名'}</strong><div class="subtitle">${u.tokenMasked}</div>
+  $('push-modules').innerHTML=(d.modules||[]).map(m=>`<div class="stat"><div class="n">${s.moduleDevices[m.key]||0}</div><div class="l">${m.name} · BARK 实际接收设备</div></div>`).join('');
+  const cdef=[['bark','BARK','bell.badge.fill'],['wechat','微信公众号','message.badge.filled.fill'],['wecom','企业微信','building.2.crop.circle.fill']];
+  $('push-channel-overview').innerHTML=cdef.map(([key,name])=>{
+    const x=ch[key]||{};const healthy=Number(x.healthy||0),bad=Number(x.unhealthy||0),none=Number(x.unconfigured||0);
+    const dot=healthy?'g':(bad?'r':'gray');
+    return `<div class="stat"><div class="l"><span class="tag ${dot}">●</span> ${name}</div>
+      <div class="n" style="font-size:18px">${x.users||0} 个接入用户</div>
+      <div class="subtitle">通畅 ${healthy} · 不通 ${bad} · 未配置/关闭 ${none}</div></div>`;
+  }).join('');
+  const bark=ch.bark||{},wx=ch.wechat||{},wc=ch.wecom||{};
+  const mixed=(x)=>Number(x.healthy||0)>0&&Number(x.unhealthy||0)>0;
+  $('bark-status').innerHTML=`<div class="row" style="gap:8px">
+    <span class="tag ${bark.unhealthy?'r':(bark.healthy?'g':'gray')}">● ${mixed(bark)?'部分不通':(bark.healthy?'通畅':(bark.unhealthy?'不通':'未配置/关闭'))}</span>
+    <span class="muted">接入 ${bark.users||0} 人；通畅 ${bark.healthy||0}，不通 ${bark.unhealthy||0}，未配置/关闭 ${bark.unconfigured||0}</span></div>`;
+  $('wechat-status').innerHTML=`<div class="row" style="gap:8px">
+    <span class="tag ${wx.unhealthy?'r':(wx.healthy?'g':'gray')}">● ${mixed(wx)?'部分不通':(wx.healthy?'通畅':(wx.unhealthy?'不通':'未配置/关闭'))}</span>
+    <span class="muted">配置 ${wx.users||0} 人；通畅 ${wx.healthy||0}，不通 ${wx.unhealthy||0}，未配置/关闭 ${wx.unconfigured||0}</span></div>`;
+  renderBarkUsers(d.users||[]);
+  renderWechatUsers(d.users||[]);
+}
+function renderBarkUsers(users){
+  const rows=users.flatMap((u)=>{
+    const token=esc(u.userToken||'');
+    const devs=u.devices||[];
+    const userCell=`<td rowspan="${Math.max(1,devs.length)}">
+      <strong>${esc(u.username||'未命名')}</strong><div class="subtitle">${esc(u.tokenMasked||'')}</div>
       <div style="margin-top:6px"><span class="tag ${u.enabled?'g':'r'}">${u.enabled?'总开关开':'总开关关'}</span>
-      <span class="tag ${u.houseAccess?'g':'r'}" style="margin-left:4px">房源${u.houseAccess?'已接入':'未接入'}</span>
       <span class="tag a" style="margin-left:4px">${roleName(u.role)}</span></div></td>`;
-    if(!u.devices.length){
-      return [`<tr>${userCell}<td colspan="3" class="muted">暂无接收设备</td>
-        <td><span class="tag ${u.houseAccess?'g':'r'}">${u.houseAccess?'开启':'关闭'}</span></td>
-        <td><button class="ghost" onclick="pushUserSettings(${ui})">用户设置</button></td></tr>`];
+    if(!devs.length){
+      return [`<tr>${userCell}<td colspan="3" class="muted">未绑定 Bark 设备</td>
+        <td><button class="ghost" onclick="testBarkUser('${token}')">测试</button></td></tr>`];
     }
-    return u.devices.map((dv,di)=>{
-      const tags=modCatalog().map(m=>`<span class="tag ${dv.effectiveModules[m.key]?'g':'gray'}">${m.name}${dv.effectiveModules[m.key]?'✓':'✕'}</span>`).join(' ');
+    return devs.map((dv,di)=>{
+      const last=dv.lastOkAt?new Date(dv.lastOkAt*1000).toLocaleString():'—';
+      const err=dv.lastError?`<div class="subtitle" style="color:var(--red)">${esc(dv.lastError)}</div>`:'';
       return `<tr>${di===0?userCell:''}
-        <td><div class="device-name">${dv.name||'未命名设备'}</div><div class="subtitle">${dv.platform||'—'} · ${dv.deviceId}</div></td>
-        <td><span class="tag ${dv.enabled?'g':'r'}">${dv.enabled?'设备开':'设备关'}</span></td>
-        <td>${tags}</td>
-        <td><span class="tag ${u.houseAccess?'g':'r'}">${u.houseAccess?'开启':'关闭'}</span></td>
-        <td>${di===0?`<button class="ghost" onclick="pushUserSettings(${ui})">用户设置</button> `:''}
-          <button class="ghost" onclick="pushDeviceSettings(${ui},${di})">设备设置</button></td></tr>`;
+        <td><div class="device-name">${esc(dv.name||'未命名设备')}</div><div class="subtitle">${esc(dv.platform||'—')} · ${esc(dv.deviceId||'')}</div></td>
+        <td><span class="tag ${dv.enabled?'g':'r'}">${dv.enabled?'设备开':'设备关'}</span>${esc(dv.keyMasked||'')?`<div class="subtitle">${esc(dv.keyMasked)}</div>`:''}</td>
+        <td>${esc(last)}${err}</td>
+        <td><button class="ghost" onclick="testBarkUser('${token}')">测试</button>
+          <button class="ghost" style="color:var(--red)" onclick="removeBarkDevice('${token}','${esc(dv.deviceId||'')}')">移除设备</button>
+          ${di===0?`<button class="ghost" style="color:var(--red)" onclick="removeBarkUser('${token}')">移除全部</button>`:''}</td></tr>`;
     });
   }).join('');
-  $('push-users').querySelector('tbody').innerHTML=rows||'<tr><td colspan="6" class="muted">暂无接入用户</td></tr>';
+  $('bark-users').querySelector('tbody').innerHTML=rows||'<tr><td colspan="5" class="muted">暂无 Bark 接入用户</td></tr>';
+}
+function renderWechatUsers(users){
+  const rows=users.filter(u=>u.wechat&&(u.wechat.configured||u.wechat.enabled)).map(u=>{
+    const w=u.wechat||{},token=esc(u.userToken||'');
+    const providers=(w.providers||[]).filter(p=>p.enabled).map(p=>p.name).join('、')||'—';
+    const st=w.lastError?`<span class="tag r">失败</span><div class="subtitle" style="color:var(--red)">${esc(w.lastError)}</div>`:
+      (w.lastOkAt?`<span class="tag g">已测试</span><div class="subtitle">${esc(w.lastOkAt)}</div>`:
+        (w.configured?'<span class="tag a">待测试</span>':'<span class="tag gray">未配置</span>'));
+    return `<tr><td><strong>${esc(u.username||'未命名')}</strong><div class="subtitle">${esc(u.tokenMasked||'')}</div></td>
+      <td><span class="tag ${w.enabled?'g':'gray'}">${w.enabled?'开':'关'}</span></td>
+      <td>${esc(providers)}</td><td>${st}</td>
+      <td><button class="ghost" onclick="testWechatUser('${token}')" ${w.configured?'':'disabled'}>测试</button>
+        <button class="ghost" style="color:var(--red)" onclick="removeWechatUser('${token}')">移除接入</button></td></tr>`;
+  }).join('');
+  $('wechat-users').querySelector('tbody').innerHTML=rows||'<tr><td colspan="5" class="muted">暂无微信公众号接入用户（用户在 App 配置后显示）</td></tr>';
+}
+function readChannelChecks(prefix){
+  return ['bark','wechat','wecom'].filter(k=>{const el=$(prefix+'-'+k);return el&&el.checked});
+}
+async function testBarkUser(token){
+  const d=await api('/admin/api/push/bark/test',{method:'POST',body:JSON.stringify({userToken:token})});
+  toast(d.ok?`BARK 测试已发送（${d.sent||0}/${d.total||0} 台设备）`:(d.error||d.reason||'发送失败'));loadPush();
+}
+async function removeBarkDevice(token,deviceId){
+  if(!confirm('移除这台 Bark 设备？'))return;
+  const d=await api('/admin/api/push/bark/devices/remove',{method:'POST',body:JSON.stringify({userToken:token,deviceId})});
+  if(d.ok){toast('已移除设备');loadPush()}else toast(d.error||'移除失败');
+}
+async function removeBarkUser(token){
+  if(!confirm('移除该用户的全部 Bark 设备？微信/企微不受影响。'))return;
+  const d=await api('/admin/api/push/bark/users/remove',{method:'POST',body:JSON.stringify({userToken:token})});
+  if(d.ok){toast('已移除全部 Bark 设备');loadPush()}else toast(d.error||'移除失败');
+}
+async function testWechatUser(token){
+  const d=await api('/admin/api/push/wechat/test',{method:'POST',body:JSON.stringify({userToken:token})});
+  toast(d.ok?'微信公众号测试已发送':('失败：'+(d.message||d.error||'未知错误')));loadPush();
+}
+async function removeWechatUser(token){
+  if(!confirm('移除该用户的微信公众号接入？Bark/企微不受影响。'))return;
+  const d=await api('/admin/api/push/wechat/users/'+encodeURIComponent(token)+'/remove',{method:'POST'});
+  if(d.ok){toast('已移除微信公众号接入');loadPush()}else toast(d.error||'移除失败');
 }
 $('push-refresh').onclick=loadPush;
 $('wecom-refresh').onclick=loadWeCom;
@@ -765,9 +849,7 @@ $('wecom-test').onclick=testWeCom;
 $('wecom-qr-upload').onclick=uploadWeComQR;
 $('wecom-qr-clear').onclick=clearWeComQR;
 $('users-refresh').onclick=()=>loadUsers();
-$('push-settings-refresh').onclick=loadPushSettings;
 $('push-settings-save').onclick=savePushSettings;
-$('push-group-icon-add').onclick=addGroupIcon;
 $('push-send').onclick=sendAdminNotice;
 $('push-send-user').onchange=fillSendDevices;
 
@@ -829,7 +911,8 @@ function renderWeComUsers(users){
       <td>${mods}</td>
       <td>${st}</td>
       <td><button class="ghost" onclick="wecomUserSettings(${i})">设置</button>
-        <button class="ghost" onclick="testWeComUser('${esc(u.userToken)}')" ${u.userId?'':'disabled'}>测试</button></td></tr>`;
+        <button class="ghost" onclick="testWeComUser('${esc(u.userToken)}')" ${u.userId?'':'disabled'}>测试</button>
+        <button class="ghost" style="color:var(--red)" onclick="removeWeComUser('${esc(u.userToken)}')">移除</button></td></tr>`;
   }).join('')||'<tr><td colspan="6" class="muted">暂无接入用户</td></tr>';
 }
 function wecomUserSettings(i){
@@ -864,6 +947,11 @@ async function testWeCom(){
 async function testWeComUser(token){
   const r=await api('/admin/api/push/wecom/test',{method:'POST',body:JSON.stringify({userToken:token})});
   alert(r.ok?'已发送，请在微信查看':('失败：'+(r.message||r.error||'未知错误')));loadWeCom();
+}
+async function removeWeComUser(token){
+  if(!confirm('移除该用户的企业微信接入？Bark/微信不受影响。'))return;
+  const r=await api('/admin/api/push/wecom/users/'+encodeURIComponent(token)+'/remove',{method:'POST'});
+  if(r.ok){toast('已移除企业微信接入');loadWeCom();loadPush()}else toast(r.error||'移除失败');
 }
 function readImageAsDataURL(file,maxSide,cb){
   const img=new Image(),reader=new FileReader();
@@ -1118,10 +1206,7 @@ const TPL_TITLES={system:'系统通知',meter:'电表通知',house:'房源通知
 async function loadPushSettings(){
   const d=await api('/admin/api/push/settings');
   STATE.pushSettings=d;
-  $('push-group-mode').value=d.settings.groupMode||'module';
-  $('push-icon').value=d.settings.icon||'';
-  const icons=d.settings.groupIcons||{};
-  $('push-group-icons').innerHTML=Object.keys(icons).length?Object.entries(icons).map(([k,v])=>`<code>${esc(k)}</code> → ${esc(v)}`).join('<br>'):'暂无分组图标';
+  const icon=$('push-icon');if(icon)icon.value=(d.settings&&d.settings.icon)||'';
   renderAllTemplates();
   fillSendUsers();
 }
@@ -1131,7 +1216,6 @@ function renderModuleTemplates(module){
   const mod=(STATE.pushSettings&&STATE.pushSettings.modules||[]).find(m=>m.module===module);
   if(!mod||!mod.events.length){host.innerHTML='<p class="muted">这个板块还没有可编辑的事件</p>';return}
   const ch=host.dataset.ch||'bark';
-  const custom=(STATE.pushSettings.settings.groupMode==='custom');
   const rows=mod.events.map(e=>{
     const t=(e.channels||{})[ch]||{};
     const docMap={};
@@ -1140,14 +1224,10 @@ function renderModuleTemplates(module){
       const desc=docMap[x]||'';
       return `<div class="ph-item"><code>${esc(x)}</code>${desc?`<span>${esc(desc)}</span>`:''}</div>`;
     }).join('');
-    const groupCell=(ch==='bark'&&custom)
-      ?`<div><div class="lbl">自定义分组</div><input class="tpl-group" placeholder="留空=默认分组" value="${esc(t.group||'')}"></div>`
-      :'';
-    return `<div class="tpl-row ${groupCell?'':'no-group'}" data-key="${esc(e.key)}">
+    return `<div class="tpl-row no-group" data-key="${esc(e.key)}">
       <div><div class="ev-name">${esc(e.name)}</div><div class="ph"><div class="ph-h">可用占位符</div>${ph}</div></div>
       <div><div class="lbl">标题</div><input class="tpl-title" placeholder="{title}" value="${esc(t.title||'')}"></div>
       <div><div class="lbl">正文</div><textarea class="tpl-body" placeholder="{body}">${esc(t.body||'')}</textarea></div>
-      ${groupCell}
     </div>`;
   }).join('');
   host.innerHTML=`<div class="tpl-box">
@@ -1159,7 +1239,7 @@ function renderModuleTemplates(module){
         <button data-ch="wecom" class="${ch==='wecom'?'on':''}">企业微信</button>
       </div>
     </div>
-    <p class="tpl-tip">${ch==='bark'?'Bark 通知文案；分组只在「按事件自定义分组」模式下生效。':(ch==='wechat'?'微信公众号副本文案，不支持分组。':'企业微信文本消息文案，不支持分组；标题和正文都留空＝恢复默认。')}</p>
+    <p class="tpl-tip">${ch==='bark'?'Bark 通知文案；分组已移除，只保留 Bark 通道的自定义图标。':(ch==='wechat'?'微信公众号副本文案。':'企业微信文本消息文案；标题和正文都留空＝恢复默认。')}</p>
     ${rows}
     <div class="tpl-actions"><button class="save-tpl">保存本板块文案</button><span class="tpl-tip">保存后立即生效</span></div>
   </div>`;
@@ -1172,11 +1252,9 @@ async function saveModuleTemplates(module){
   const ch=host.dataset.ch||'bark';
   const templates={};
   host.querySelectorAll('.tpl-row[data-key]').forEach(row=>{
-    const g=row.querySelector('.tpl-group');
     templates[row.dataset.key]={
       title:row.querySelector('.tpl-title').value.trim(),
       body:row.querySelector('.tpl-body').value.trim(),
-      group:g?g.value.trim():'',
     };
   });
   const d=await api('/admin/api/push/settings',{method:'POST',body:JSON.stringify({channels:{[ch]:templates}})});
@@ -1194,18 +1272,8 @@ function fillSendDevices(){
 }
 async function savePushSettings(){
   const d=await api('/admin/api/push/settings',{method:'POST',body:JSON.stringify({
-    groupMode:$('push-group-mode').value,
-    icon:$('push-icon').value.trim(),
-    groupIcons:(STATE.pushSettings&&STATE.pushSettings.settings.groupIcons)||{}})});
-  if(d.ok){toast('分组设置已保存');loadPushSettings()}else toast(d.error||'保存失败');
-}
-async function addGroupIcon(){
-  const name=$('push-group-icon-name').value.trim(),url=$('push-group-icon-url').value.trim();
-  if(!name||!url){toast('分组名和图标 URL 都要填');return}
-  const icons={...(STATE.pushSettings?.settings?.groupIcons||{}),[name]:url};
-  const d=await api('/admin/api/push/settings',{method:'POST',body:JSON.stringify({
-    groupIcons:icons,groupMode:$('push-group-mode').value,icon:$('push-icon').value.trim()})});
-  if(d.ok){toast('分组图标已写入');loadPushSettings()}else toast(d.error||'写入失败');
+    icon:$('push-icon').value.trim()})});
+  if(d.ok){toast('Bark 自定义图标已保存');loadPushSettings()}else toast(d.error||'保存失败');
 }
 // ---------- b45 经营 / 待办 板块 ----------
 const BOARD_STATUS={pending:'未到点',due:'待发送',sent:'已发送',failed:'发送失败'};
@@ -1233,8 +1301,10 @@ $('business-refresh').onclick=()=>loadBoard('business');
 $('todo-refresh').onclick=()=>loadBoard('todo');
 async function sendAdminNotice(){
   const token=$('push-send-user').value,dev=$('push-send-device').value;
-  const d=await api('/admin/api/push/send',{method:'POST',body:JSON.stringify({userToken:token,deviceIds:dev?[dev]:[],title:$('push-send-title').value,body:$('push-send-body').value})});
-  if(d.ok){toast(`已发送 ${d.sent||0}/${d.total||0} 台设备`)}else toast(d.error||d.reason||'发送失败');
+  const channels=readChannelChecks('push-send-ch');
+  if(!channels.length){toast('至少勾选一个推送通道');return}
+  const d=await api('/admin/api/push/send',{method:'POST',body:JSON.stringify({userToken:token,deviceIds:dev?[dev]:[],channels,title:$('push-send-title').value,body:$('push-send-body').value})});
+  if(d.ok){toast(`已发送：Bark ${d.sent||0}/${d.total||0} 台设备${d.wechatOk?'，微信已发':''}${d.wecom&&d.wecom.ok?'，企微已发':''}`)}else toast(d.error||d.reason||'发送失败');
 }
 
 // ---------- 手动推送 / 数据备份通知 ----------
@@ -1309,11 +1379,13 @@ async function testBackupNotify(){
 async function sendTargetCustom(){
   const tokens=[];(STATE.push.users||[]).forEach((u,i)=>{const el=$('custom-user-'+i);if(el&&el.checked)tokens.push(u.userToken)});
   if(!tokens.length){toast('先勾选接收用户');return}
+  const channels=readChannelChecks('target-custom-ch');
+  if(!channels.length){toast('至少勾选一个推送通道');return}
   const title=$('target-custom-title').value.trim(),body=$('target-custom-body').value.trim();
   if(!title&&!body){toast('标题和正文至少填一项');return}
   let ok=0,devices=0,fail=0;
   for(const token of tokens){
-    const d=await api('/admin/api/push/send',{method:'POST',body:JSON.stringify({userToken:token,deviceIds:[],title,body})});
+    const d=await api('/admin/api/push/send',{method:'POST',body:JSON.stringify({userToken:token,deviceIds:[],channels,title,body})});
     if(d.ok){ok++;devices+=Number(d.sent||0)}else fail++;
   }
   const txt=`成功 ${ok}/${tokens.length} 人，送达 ${devices} 台设备${fail?`，失败 ${fail} 人`:''}`;
