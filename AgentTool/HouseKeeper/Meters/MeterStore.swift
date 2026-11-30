@@ -632,7 +632,7 @@ final class MeterCloudSync {
                 let total = ack?.total ?? 0
                 if total == 0 {
                     let via: String
-                    switch ack?.via {
+                    switch ack?.via ?? "" {
                     case "wecom": via = "企业微信"
                     case "wechat": via = "微信公众号"
                     default: via = "副本通道"
