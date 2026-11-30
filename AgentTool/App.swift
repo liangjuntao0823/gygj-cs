@@ -590,14 +590,14 @@ struct MainTabView: View {
             UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "cloudDetectLastForegroundAt")
             detectCloudLedgerChange()
             LocalNotificationManager.shared.deliverMissedNotifications()
-            LocalNotificationManager.shared.rebuildAll(modelContext: modelContext)
+            LocalNotificationManager.shared.rebuildAll(modelContext: modelContext, forceBusinessRemoteSync: true)
             WidgetDataSync.sync(modelContext: modelContext)
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
             UNUserNotificationCenter.current().setBadgeCount(0)
             LocalNotificationManager.shared.configure()
             LocalNotificationManager.shared.deliverMissedNotifications()
-            LocalNotificationManager.shared.rebuildAll(modelContext: modelContext)
+            LocalNotificationManager.shared.rebuildAll(modelContext: modelContext, forceBusinessRemoteSync: true)
             checkAutoBackup()
             // v1.12：回前台重试未上传的云端备份
             Task { await CloudBackupService.retryPendingUploads() }

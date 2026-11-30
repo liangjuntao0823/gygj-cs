@@ -412,7 +412,7 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
       </div>
       <div class="card">
         <div class="row">
-          <input id="h-q" placeholder="搜索房号/房东/户型/备注">
+          <input id="h-q" type="search" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="搜索房号/房东/户型/备注">
           <select id="h-tower"><option value="">全部座别</option><option value="1">1座</option><option value="2">2座</option></select>
           <select id="h-status"><option value="">全部状态</option><option value="available">待租</option><option value="rented">已租</option></select>
           <button class="ghost" id="h-search">查询</button>
@@ -621,9 +621,17 @@ $('btn-pw').onclick=()=>openModal(`<h3>修改密码</h3>
 
 function enterApp(){
   show('view-app');$('me-name').textContent=STATE.meta.username||'admin';
+  cleanHouseQuery();
   loadSys();loadMeter();loadPush();loadHouseUsers();loadHouses();loadUsers();loadTarget();
   loadPushSettings();loadBoard('business');loadBoard('todo');loadWeCom();
 }
+
+// 浏览器自动填充/后退缓存有时会把网址塞进房源搜索框；只清掉 http(s) 值，不影响正常房号查询。
+function cleanHouseQuery(){
+  const el=$('h-q');
+  if(el && /^https?:\/\//i.test((el.value||'').trim())) el.value='';
+}
+document.addEventListener('focusin',e=>{if(e.target&&e.target.id==='h-q')cleanHouseQuery()});
 
 // ---------- tabs ----------
 document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{

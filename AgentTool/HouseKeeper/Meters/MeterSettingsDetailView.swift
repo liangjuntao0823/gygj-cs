@@ -1178,16 +1178,16 @@ struct CloudPushSettingsView: View {
         if !hub.channelWarnings.isEmpty {
             text += "\n当前失败原因已在上方「当前状态」逐条列出。"
         }
-        return text + "\nBARK 是主通道；微信公众号和企业微信都是独立副本通道：各自开关打开就接收，不依赖 Bark 是否开启；关掉就停止。"
+        return text + "\nBARK 和企业微信都是主通道，任一配置通畅即可接收；微信公众号是独立副本通道。三者各自开关打开就接收，不依赖其他通道是否开启；关掉就停止。"
     }
 
     private var moduleFooter: String {
         if !hub.isBound {
             return "请先绑定 BARK 推送通道；微信公众号和企微也都使用同一个服务器账号。"
         }
-        var text = "每行下方三个开关互相独立：BARK 决定本板块是否发主通道；微信公众号和企业微信都是独立副本，开关打开就接收，不受 BARK 总开关影响；关掉就停止。"
+        var text = "每行下方三个开关互相独立：BARK 和企业微信都是主通道，任一通畅即可；微信公众号是独立副本。各自开关打开就接收，不依赖其他通道是否开启；关掉就停止。"
         if !hub.channelEnabled {
-            text += "\nBark 总开关已关闭，BARK 列暂不可操作；微信公众号和企业微信仍按各自的总开关独立工作。"
+            text += "\nBark 总开关已关闭，BARK 列暂不可操作；企业微信主通道和微信公众号副本仍按各自开关独立工作。"
         }
         if !hub.wechatSettings.enabled {
             text += "\n微信公众号总开关当前未开启，微信列即使打开也不会实际发送，先点「微信公众号推送设置」启用并选择渠道。"

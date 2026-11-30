@@ -299,6 +299,7 @@ private struct MeterAckResponse: Codable {
     let meters: Int?
     let enabled: Bool?
     let error: String?
+    let via: String?
 }
 
 enum MeterCloudError: LocalizedError {
@@ -628,9 +629,19 @@ final class MeterCloudSync {
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             let ack = try? JSONDecoder().decode(MeterAckResponse.self, from: data)
             if code == 200, ack?.ok == true {
-                return "测试推送已发送（\(ack?.sent ?? 0)/\(ack?.total ?? 0) 台设备），请查看手机通知"
+                let total = ack?.total ?? 0
+                if total == 0 {
+                    let via: String
+                    switch ack?.via {
+                    case "wecom": via = "企业微信"
+                    case "wechat": via = "微信公众号"
+                    default: via = "副本通道"
+                    }
+                    return "测试推送已发送（\(via)），请查看手机通知"
+                }
+                return "测试推送已发送（\(ack?.sent ?? 0)/\(total) 台设备），请查看手机通知"
             }
-            if (ack?.total ?? 0) == 0 { return "服务器暂未绑定 Bark 设备，请先在服务器配置 Bark Key" }
+            if (ack?.total ?? 0) == 0 { return "服务器暂未绑定 Bark 设备，且企微/微信通道未发送成功，请先检查推送通道" }
             return "测试推送失败（服务器 \(code)）"
         } catch {
             return "测试推送失败：\(error.localizedDescription)"
@@ -740,7 +751,10 @@ struct NotifyHubDevice: Codable, Identifiable, Equatable {
     let addedAt: String?
     let lastOkAt: Double?
     let lastError: String?
+    /// 后台可单台关闭；缺省 true，兼容旧服务器档案没有该字段。
+    let enabled: Bool?
     var id: String { deviceId }
+    var isEnabled: Bool { enabled ?? true }
     var displayName: String {
         let n = (name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         return n.isEmpty ? "我的设备" : n
@@ -942,6 +956,10 @@ final class NotifyHub: ObservableObject {
     /// 只有后台角色为管理员才展示远程配置 / 后台密码；角色未知一律按普通用户处理。
     var isAdmin: Bool { role == "admin" }
     var channelEnabled: Bool { prefs.enabled ?? true }
+    /// BARK 主通道可用：总开关开，且至少一台设备没有被后台单独关闭。
+    var hasEnabledBarkDevice: Bool {
+        channelEnabled && devices.contains(where: { $0.isEnabled })
+    }
     var meterModuleEnabled: Bool { prefs.modules?["meter"] ?? true }
     var houseModuleEnabled: Bool { prefs.modules?["house"] ?? true }
     var todoModuleEnabled: Bool { prefs.modules?["todo"] ?? true }
@@ -966,7 +984,7 @@ final class NotifyHub: ObservableObject {
         var names: [String] = []
         if wechatReady { names.append("微信公众号") }
         if wecomReady { names.append("企业微信") }
-        if channelEnabled && !devices.isEmpty { names.insert("BARK", at: 0) }
+        if channelEnabled && devices.contains(where: { $0.isEnabled }) { names.insert("BARK", at: 0) }
         return names.isEmpty ? "当前没有可用通道" : "当前有效通道：" + names.joined(separator: " + ")
     }
 

@@ -400,10 +400,22 @@ class CloudHandler(BaseHTTPRequestHandler):
                     user_token, "meter", "test",
                     "公寓管家云端值守测试", "收到此条说明统一推送通道（电表告警）链路正常。")
                 total = int(res.get("total") or 0)
+                # b65：Bark/企微/微信任一主通道成功即算测试成功；不能只看 Bark 设备数。
+                if res.get("ok"):
+                    via = "bark" if int(res.get("sent") or 0) > 0 else (
+                        "wecom" if (res.get("wecom") or {}).get("ok") else "wechat")
+                    self._send({"ok": True,
+                                "sent": int(res.get("sent") or 0),
+                                "total": total,
+                                "via": via,
+                                "wecom": res.get("wecom") or {},
+                                "wechat": res.get("wechat") or {}})
+                    return
                 if total > 0:
-                    self._send({"ok": int(res.get("sent") or 0) > 0,
-                                "sent": int(res.get("sent") or 0), "total": total,
-                                "via": "notify-hub"})
+                    self._send({"ok": False, "sent": int(res.get("sent") or 0),
+                                "total": total,
+                                "error": "delivery_failed",
+                                "reason": res.get("reason")})
                     return
                 self._send({"ok": False, "sent": 0, "total": 0,
                             "error": "notify_disabled" if res.get("reason") in
