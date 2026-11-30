@@ -235,7 +235,7 @@ struct ServerConfigView: View {
     /// 地址和授权码必须一起提交，避免“只填地址点连接”这种无效操作。
     private func connectAndAuthorize() {
         guard !busy else { return }
-        let endpoint = endpointInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let endpoint = EndpointSanitizer.clean(endpointInput)
         let code = authCode.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !endpoint.isEmpty else {
             serverTip = "地址不能为空"
@@ -247,6 +247,7 @@ struct ServerConfigView: View {
             authPositive = false
             return
         }
+        endpointInput = endpoint
         MeterStore.shared.settings.cloudEndpoint = endpoint
         MeterStore.shared.saveSettings()
         tokenVersion += 1   // 触发连接状态/绑定行重算（saveSettings 已写入 configured 标记）

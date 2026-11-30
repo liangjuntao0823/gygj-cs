@@ -299,12 +299,23 @@ final class UpdateCenter: ObservableObject {
         // 也能真实判断有没有新版本；公开块失败才回退到需要授权的完整配置接口。
         var ok = await RemoteConfig.refreshPublicUpdate()
         if !ok { ok = await RemoteConfig.refresh() }
-        failureDetail = ok ? nil : (RemoteConfig.lastRefreshError ?? "网络请求超时")
+        if !ok {
+            // 刷新失败时不能继续展示上一次缓存的新版本（例如 b55 包已被移走，仍弹 b55）。
+            // 清掉旧结果，明确显示“检查失败”，让用户去检查服务器地址。
+            available = nil
+            launchPopupVersion = nil
+            failureDetail = RemoteConfig.lastRefreshError ?? "网络请求超时"
+            checkState = .failed
+            lastCheckedAt = Date()
+            UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.lastCheckKey)
+            return
+        }
+        failureDetail = nil
         evaluate()
         if available != nil {
             checkState = .idle
         } else {
-            checkState = ok ? .upToDate : .failed
+            checkState = .upToDate
         }
         lastCheckedAt = Date()
         UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.lastCheckKey)

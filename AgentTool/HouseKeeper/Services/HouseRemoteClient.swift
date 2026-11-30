@@ -321,7 +321,7 @@ final class HouseRemoteClient {
     /// 最近一次房源清单响应的 ETag（仅内存，按账号会话有效）；第一页回传做 304 协商。
     private(set) var lastListETag: String?
 
-    private var endpoint: String { NotifyHub.shared.endpoint }
+    private var endpoint: String { EndpointSanitizer.clean(NotifyHub.shared.endpoint) }
     private var token: String? { MeterCloudSync.shared.token }
     private var operatorName: String { CloudUser.signedUsername }
 
@@ -1016,7 +1016,9 @@ final class HouseRemoteClient {
 
     /// b29：公开在线更新块（无需房屋库授权，检查更新专用）
     func fetchPublicUpdate() async throws -> [String: Any] {
-        let (data, http) = try await makeRequest("/api/public/app-update", method: "GET")
+        // 附带时间戳绕开代理/系统 URL 缓存；服务器按路径匹配，不看该查询参数。
+        let stamp = Int(Date().timeIntervalSince1970)
+        let (data, http) = try await makeRequest("/api/public/app-update?t=\(stamp)", method: "GET")
         guard http.statusCode == 200 else {
             throw HouseAPIError(message: "读取在线更新失败（服务器 \(http.statusCode)）")
         }

@@ -433,7 +433,7 @@ final class MeterCloudSync {
     // MARK: 地址规范化（宽容用户漏写 http://）
 
     private func normalizedEndpoint(_ raw: String) -> String? {
-        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var s = EndpointSanitizer.clean(raw)
         if s.isEmpty { s = MeterCloudConfig.defaultEndpoint }
         if !s.hasPrefix("http://"), !s.hasPrefix("https://") { s = "http://" + s }
         while s.hasSuffix("/") { s.removeLast() }
@@ -871,10 +871,9 @@ final class NotifyHub: ObservableObject {
     /// BARK 专用地址优先；为空时跟随「账号与服务器」的云端地址。
     /// 默认留空，不再把某一台服务器写死在 BARK 页显示。
     var endpoint: String {
-        let bark = (MeterStore.shared.settings.barkEndpointRaw ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let bark = EndpointSanitizer.clean(MeterStore.shared.settings.barkEndpointRaw)
         var s = bark.isEmpty
-            ? MeterStore.shared.settings.cloudEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+            ? EndpointSanitizer.clean(MeterStore.shared.settings.cloudEndpoint)
             : bark
         if s.isEmpty { s = MeterCloudConfig.defaultEndpoint }
         if !s.hasPrefix("http://"), !s.hasPrefix("https://") { s = "http://" + s }
@@ -884,7 +883,7 @@ final class NotifyHub: ObservableObject {
 
     /// 保存 BARK 专用地址；空字符串表示恢复跟随全局地址。
     func updateBarkEndpoint(_ raw: String) {
-        let v = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let v = EndpointSanitizer.clean(raw)
         var st = MeterStore.shared.settings
         st.barkEndpointRaw = v.isEmpty ? nil : v
         MeterStore.shared.settings = st

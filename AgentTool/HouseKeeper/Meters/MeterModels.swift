@@ -97,6 +97,20 @@ protocol MeterQuerying {
     func payRecords(store: MeterStore, uid: String) async throws -> [MeterPayRecord]
 }
 
+/// 服务器地址清洗：用户常从聊天/命令里复制地址，末尾可能混入反引号、引号或 %60。
+/// 这些字符会让 URL 变成 `/api/...%60`，最终 404，但界面上仍显示旧缓存版本。
+enum EndpointSanitizer {
+    static func clean(_ raw: String?) -> String {
+        var s = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let junk = CharacterSet(charactersIn: "`'\"“”‘’")
+        s = s.trimmingCharacters(in: junk)
+        if s.hasSuffix("%60") { s.removeLast(3) }
+        s = s.trimmingCharacters(in: junk)
+        s = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        return s
+    }
+}
+
 /// 电表板块设置（本地持久化 + 随备份迁移）
 struct MeterSettings: Codable {
     var queryLink: String = ""      // 电表查询链接（用户可自定义更换，解析出 openId）
@@ -123,10 +137,10 @@ struct MeterSettings: Codable {
     /// 实际生效的云端地址（去首尾空白，空值回退默认服务器）
     var cloudEndpoint: String {
         get {
-            let v = (cloudEndpointRaw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let v = EndpointSanitizer.clean(cloudEndpointRaw)
             return v.isEmpty ? MeterCloudConfig.defaultEndpoint : v
         }
-        set { cloudEndpointRaw = newValue }
+        set { cloudEndpointRaw = EndpointSanitizer.clean(newValue) }
     }
 
     /// 云端值守服务器轮询间隔（分钟）：旧数据 nil 回退 60，统一夹到 60～720 分钟（1～12 小时）
@@ -149,8 +163,7 @@ enum MeterCloudConfig {
     static let endpointConfiguredKey = "meter.cloud.endpointConfigured"
 
     nonisolated static func persistedEndpoint() -> String {
-        var s = (SharedBridge.defaults.string(forKey: endpointCacheKey) ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        var s = EndpointSanitizer.clean(SharedBridge.defaults.string(forKey: endpointCacheKey))
         if s.isEmpty { s = defaultEndpoint }
         if !s.hasPrefix("http://"), !s.hasPrefix("https://") { s = "http://" + s }
         while s.hasSuffix("/") { s.removeLast() }
