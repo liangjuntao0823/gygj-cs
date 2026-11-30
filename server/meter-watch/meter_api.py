@@ -69,7 +69,7 @@ except ImportError:
 
 log = logging.getLogger("meter-watch.api")
 
-BODY_LIMIT = 65536
+BODY_LIMIT = 4 * 1024 * 1024  # b59：待办/经营提醒一次可上报数千条，64KB 会把 500 条就顶成 400 bad_json
 ENROLL_WINDOW_SEC = 600
 ENROLL_MAX_FAILS = 10
 
