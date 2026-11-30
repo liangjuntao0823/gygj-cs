@@ -233,6 +233,8 @@ class CloudHandler(BaseHTTPRequestHandler):
                 "settings": tenant.get("settings", {}),
                 "meters": tenant.get("meters", []),
                 "notifyUserBound": bool(tenant.get("notify_user_token")),
+                "username": str(tenant.get("username") or tenant.get("name") or ""),
+                "role": str(tenant.get("role") or "normal"),
                 "barkKeysCount": len(keys),
                 "barkKeysMasked": masked,
                 # 兼容下划线命名
@@ -318,7 +320,9 @@ class CloudHandler(BaseHTTPRequestHandler):
             code = str(body.get("code") or "")
             device = str(body.get("device") or "")
             user_token = str(body.get("userToken") or body.get("user_token") or "")
-            token = self.ctx.store.enroll(code, device, user_token=user_token)
+            username = str(body.get("username") or body.get("name") or "")
+            token = self.ctx.store.enroll(code, device, user_token=user_token,
+                                          username=username)
             if not token:
                 self._enroll_add_fail(ip)
                 self._send({"ok": False, "error": "invalid_code"}, 403)

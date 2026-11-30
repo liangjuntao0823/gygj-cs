@@ -187,7 +187,10 @@ final class HouseSyncEngine: ObservableObject {
               onHouseProgress: ((_ done: Int, _ total: Int, _ roomKey: String) -> Void)? = nil) async throws -> HousePullResult {
         // b41：服务器有墓碑后，日常只拉 revision > 上次追平版本的变化 + 墓碑；
         // 首次升级/长按深度刷新仍走全量，兼顾历史删除对账和逐套详情校验。
-        let needFull = deep || !defaults.bool(forKey: incrementalReadyKey)
+        // b56：本机一条房源都没有时强制全量。否则本地库被误清后，增量 since 还停在高位，
+        // 自动/手动同步都只拿到“无变化”，App 会一直空着，媒体文件却还在磁盘里。
+        let localHasAny = ((try? context.fetch(FetchDescriptor<House>()))?.isEmpty == false)
+        let needFull = deep || !defaults.bool(forKey: incrementalReadyKey) || !localHasAny
         let since = needFull ? nil : topRevision
         let etag = needFull ? nil : HouseRemoteClient.shared.lastListETag
         let list = try await HouseRemoteClient.shared.listHouses(since: since, ifNoneMatch: etag)
@@ -633,6 +636,16 @@ final class HouseSyncEngine: ObservableObject {
     /// b54：全量对账时清理服务器已硬删的本地孤儿。逐套同步时最后统一跑一次。
     private func pruneLocalOrphans(remoteKeys: Set<String>, context: ModelContext) throws -> Int {
         let allHouses = try context.fetch(FetchDescriptor<House>())
+        // b56：服务器返回空清单/明显不完整清单时，绝不能按“孤儿”清空本机。
+        // 这是本次“App 房源全没了、媒体还在”的直接原因：一次空全量被当成服务器全删。
+        if !allHouses.isEmpty {
+            if remoteKeys.isEmpty {
+                throw HouseAPIError(message: "服务器返回空房源清单，已保护本机房源，请稍后重试")
+            }
+            if allHouses.count >= 5 && remoteKeys.count * 2 < allHouses.count {
+                throw HouseAPIError(message: "服务器清单仅 \(remoteKeys.count)/\(allHouses.count) 套，疑似不完整，已停止清理本机")
+            }
+        }
         var changed = 0
         let pendingKeys = HousePendingRegistry.keys()
         // 服务器已经不存在这套房（被其他设备双端删除）时，清掉本地“隐藏”墓碑；

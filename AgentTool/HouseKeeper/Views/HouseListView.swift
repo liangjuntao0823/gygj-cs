@@ -524,10 +524,11 @@ struct HouseListView: View {
         }
         .onAppear {
             reloadHouses()
-            if let raw = UserDefaults.standard.string(forKey: HouseAutoSyncNotice.bannerTaskKey),
-               let id = UUID(uuidString: raw) {
-                autoSyncBannerTaskID = id
-                autoSyncBannerDetail = UserDefaults.standard.string(forKey: HouseAutoSyncNotice.bannerDetailKey) ?? ""
+            let savedDetail = UserDefaults.standard.string(forKey: HouseAutoSyncNotice.bannerDetailKey) ?? ""
+            let savedTask = UserDefaults.standard.string(forKey: HouseAutoSyncNotice.bannerTaskKey) ?? ""
+            if !savedDetail.isEmpty || !savedTask.isEmpty {
+                autoSyncBannerTaskID = UUID(uuidString: savedTask)
+                autoSyncBannerDetail = savedDetail
                 autoSyncBannerVisible = true
                 cloudUpdateBannerVisible = false
             }
@@ -588,7 +589,7 @@ struct HouseListView: View {
             HStack(spacing: 8) {
                 Image(systemName: "checkmark.icloud.fill").font(.footnote)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("已自动同步最新房源，请到任务中心查看")
+                    Text("已自动同步最新房源")
                         .font(.footnote.weight(.semibold))
                     if !autoSyncBannerDetail.isEmpty {
                         Text(autoSyncBannerDetail.components(separatedBy: "\n").first ?? "")
@@ -615,9 +616,9 @@ struct HouseListView: View {
             .foregroundColor(.green)
             .contentShape(Rectangle())
             .onTapGesture {
+                // b56：自动检查不再写任务中心，点横幅只收起提示；明细已写本机操作日志。
                 clearAutoSyncBannerNotice()
-                autoSyncBannerVisible = false
-                showTaskCenter = true
+                withAnimation(.easeInOut(duration: 0.18)) { autoSyncBannerVisible = false }
             }
             .transition(.move(edge: .top).combined(with: .opacity))
         }

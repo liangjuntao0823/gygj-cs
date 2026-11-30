@@ -3468,6 +3468,8 @@ struct AdminOpsSettingsPage: View {
         .navigationBarTitleDisplayMode(.inline)
         .task {
             if hub.isBound { await hub.refreshMe() }
+            // b56：纯 App 用户没有通知中心档案，从租户档案补管理员角色。
+            await MeterCloudSync.shared.refreshTenantProfile()
         }
     }
 }

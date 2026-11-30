@@ -399,7 +399,8 @@ class Store:
             return None, None
         return token, tenant
 
-    def enroll(self, code: str, device: str = "", user_token: str = "") -> str | None:
+    def enroll(self, code: str, device: str = "", user_token: str = "",
+               username: str = "") -> str | None:
         expected = str(self.svc.get("enroll_code") or "")
         if not expected or not code or not hmac.compare_digest(str(code).strip(), expected):
             return None
@@ -411,6 +412,10 @@ class Store:
             for existing_token, existing in tenants.items():
                 if (str(existing.get("notify_user_token") or "") == user_token
                         and str(existing.get("device") or "") == str(device or "")):
+                    if username:
+                        existing["username"] = str(username).strip()[:40]
+                        existing["updated_at"] = iso_now()
+                        self.save_tenants(tenants)
                     log.info("重复接入复用既有租户 device=%s token=%s",
                              str(device or "")[:40], mask_secret(existing_token, 6, 4))
                     return existing_token
@@ -421,6 +426,7 @@ class Store:
             "created_at": iso_now(),
             "updated_at": iso_now(),
             "device": str(device or "")[:120],
+            "username": str(username or "").strip()[:40],
             "settings": {
                 "queryLink": "",
                 "openId": "",
@@ -447,6 +453,8 @@ class Store:
             tenant["house_access"] = bool(payload["house_access"])
         if "device" in payload:
             tenant["device"] = str(payload.get("device") or "")[:120]
+        if "username" in payload:
+            tenant["username"] = str(payload.get("username") or "").strip()[:40]
         tenant["updated_at"] = iso_now()
 
         incoming_s = payload.get("settings")

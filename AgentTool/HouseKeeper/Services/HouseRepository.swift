@@ -188,12 +188,12 @@ final class HouseRepository {
         }
     }
 
-    /// b42：自动增量对账。先查变化，只有真变化才建任务中心任务；
-    /// 无变化直接返回，避免每 60 秒轮询把任务历史刷满。
-    /// b55：传入 resumeTaskID 表示用户点了「继续」，从任务保存的断点接着跑，不重新预览、不从头开始。
+    /// b42：自动增量对账。先查变化，只有真变化才拉取；
+    /// b56：60 秒自动检查不再写任务中心「最近完成」，只有手动点同步才建任务记录。
+    /// b55：传入 resumeTaskID 表示用户点了「继续」，只用于兼容旧版暂停的自动任务。
     func autoPull(resumeTaskID: UUID? = nil) async throws -> HousePullResult {
-        let taskID: UUID
-        let previewData: HouseChangePreview?
+        var taskID: UUID?
+        var previewData: HouseChangePreview?
         var resumeKeys: Set<String> = []
         if let resumeTaskID {
             guard let task = SyncTaskCenter.shared.task(id: resumeTaskID) else {
@@ -203,11 +203,11 @@ final class HouseRepository {
             taskID = resumeTaskID
             previewData = nil
             resumeKeys = Set(task.checkpoint?.completedKeys ?? [])
-            SyncTaskCenter.shared.advance(id: taskID, done: resumeKeys.count,
+            SyncTaskCenter.shared.advance(id: resumeTaskID, done: resumeKeys.count,
                                           total: max(task.total, resumeKeys.count),
                                           note: "继续同步，跳过已完成的 \(resumeKeys.count) 套")
         } else {
-            // 已有暂停的自动同步任务时，定时轮询不得擅自重新开一条任务；必须等用户点「继续」。
+            // 有暂停中的同步任务时，60 秒轮询不得绕开用户直接开跑。
             if SyncTaskCenter.shared.hasPausedAutoSync() {
                 return HousePullResult(changed: 0, mediaTotal: 0, mediaDownloaded: 0,
                                        mediaFailed: 0, mediaTaskID: nil)
@@ -218,20 +218,16 @@ final class HouseRepository {
                                        mediaFailed: 0, mediaTaskID: nil)
             }
             previewData = p
-            taskID = SyncTaskCenter.shared.begin(kind: .cloudPull,
-                                                 title: "自动同步服务器房源",
-                                                 total: max(1, p.newKeys.count + p.updatedKeys.count),
-                                                 note: "检测到服务器变化，准备拉取",
-                                                 detail: "新增 \(p.newKeys.count) 套、更新 \(p.updatedKeys.count) 套、删除 \(p.deletedKeys.count) 套、隐藏 \(p.hiddenCount) 套",
-                                                 source: "自动对账")
+            // 关键：这里不 begin 任务，自动检查只做静默拉取 + 横幅 + 本机日志。
         }
         do {
             let result = try await pull(taskID: taskID, resumeKeys: resumeKeys) { done, total, roomKey in
+                guard let taskID else { return }
                 SyncTaskCenter.shared.advance(id: taskID, done: done, total: total,
                                               note: self.resultPausedLabel(done: done, total: total, roomKey: roomKey),
                                               detail: "已同步 \(done)/\(total) 套（账本+媒体）")
             }
-            if result.paused {
+            if result.paused, let taskID {
                 SyncTaskCenter.shared.markPaused(id: taskID,
                                                   completedKeys: result.completedKeys,
                                                   done: result.done, total: result.total)
@@ -240,36 +236,46 @@ final class HouseRepository {
             let detailText = autoSyncDetailText(result)
             let summary = previewData?.resultText
                 ?? (result.changed > 0 ? "已同步 \(result.changed) 套房源" : "已核对服务器")
-            if result.mediaFailed > 0 {
-                SyncTaskCenter.shared.finish(
-                    id: taskID, success: false,
-                    failure: "有 \(result.mediaFailed) 个媒体没下载成功，任务未完成，点重试",
-                    note: "房源元数据已同步，媒体还差 \(result.mediaFailed) 个",
-                    detail: detailText)
-            } else {
-                SyncTaskCenter.shared.finish(id: taskID, success: true,
-                                             note: summary,
-                                             result: result.changed > 0
-                                                ? "已拉取 \(result.changed) 套；媒体 \(result.mediaDownloaded)/\(result.mediaTotal)"
-                                                : "服务器无变化",
-                                             detail: detailText)
-                // b55：自动同步成功后，本机操作日志也要有记录，不能只靠任务中心/红框。
+            // 只有旧版暂停任务续跑才结算任务；普通自动同步不碰任务中心。
+            if let taskID {
+                if result.mediaFailed > 0 {
+                    SyncTaskCenter.shared.finish(
+                        id: taskID, success: false,
+                        failure: "有 \(result.mediaFailed) 个媒体没下载成功，任务未完成，点重试",
+                        note: "房源元数据已同步，媒体还差 \(result.mediaFailed) 个",
+                        detail: detailText)
+                } else {
+                    SyncTaskCenter.shared.finish(id: taskID, success: true,
+                                                 note: summary,
+                                                 result: result.changed > 0
+                                                    ? "已拉取 \(result.changed) 套；媒体 \(result.mediaDownloaded)/\(result.mediaTotal)"
+                                                    : "服务器无变化",
+                                                 detail: detailText)
+                }
+            }
+            // b55/b56：自动同步成功后写本机日志；横幅不依赖任务中心。
+            if result.mediaFailed == 0 {
                 BackupLogStore.log(category: "房源", action: "自动同步服务器房源",
                                    result: "成功",
                                    detail: summary + (detailText.isEmpty ? "" : "；\(detailText)"),
                                    cloud: false)
                 if result.changed > 0 || !result.details.isEmpty {
-                    UserDefaults.standard.set(taskID.uuidString, forKey: HouseAutoSyncNotice.bannerTaskKey)
+                    UserDefaults.standard.set(taskID?.uuidString ?? "",
+                                              forKey: HouseAutoSyncNotice.bannerTaskKey)
                     UserDefaults.standard.set(detailText, forKey: HouseAutoSyncNotice.bannerDetailKey)
+                    var info: [String: Any] = ["detail": detailText]
+                    if let taskID { info["taskID"] = taskID }
                     NotificationCenter.default.post(name: .houseAutoSyncSucceeded,
                                                     object: nil,
-                                                    userInfo: ["taskID": taskID, "detail": detailText])
+                                                    userInfo: info)
                 }
             }
             return result
         } catch {
-            SyncTaskCenter.shared.finish(id: taskID, success: false,
-                                         failure: "自动同步失败：\(error.localizedDescription)")
+            if let taskID {
+                SyncTaskCenter.shared.finish(id: taskID, success: false,
+                                             failure: "自动同步失败：\(error.localizedDescription)")
+            }
             throw error
         }
     }

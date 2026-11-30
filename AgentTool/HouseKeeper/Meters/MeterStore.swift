@@ -462,6 +462,7 @@ final class MeterCloudSync {
         var payload: [String: Any] = [
             "enabled": enabled,
             "device": "iPhone",
+            "username": CloudUser.username,
             "settings": settingsDict,
             "meters": metersArray
         ]
@@ -533,6 +534,9 @@ final class MeterCloudSync {
         req.timeoutInterval = 12
         req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
         var enrollPayload: [String: Any] = ["code": trimmedCode, "device": "iPhone"]
+        // b56：把 App 里设置的用户名一起登记到租户，后台不再显示“未命名用户”。
+        let name = CloudUser.username.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty { enrollPayload["username"] = name }
         // 已在通知中心建档则带上 userToken，服务端据此对同用户同设备做 enroll 幂等
         if let ut = KeychainStore.load(NotifyHubConfig.tokenKey), !ut.isEmpty {
             enrollPayload["userToken"] = ut
@@ -556,6 +560,40 @@ final class MeterCloudSync {
         cachedToken = t
         lastPayloadData = nil
         return t
+    }
+
+    /// b56：连接后改了用户名，立即推给服务器租户档案；后台用户管理随即显示新名字。
+    func pushUsername(_ raw: String) async {
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let endpoint = MeterCloudConfig.persistedEndpoint()
+        guard !name.isEmpty,
+              let token, !token.isEmpty,
+              let url = URL(string: endpoint + "/api/meter/config") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "PUT"
+        req.timeoutInterval = 12
+        req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["username": name])
+        _ = try? await URLSession.shared.data(for: req)
+    }
+
+    /// b56：从服务器租户档案补角色/用户名。纯 App 用户没有通知中心档案，/api/notify/me 拉不到，
+    /// 之前后台把自己设成管理员，App 仍按 normal 隐藏「远程配置 / 后台密码」。
+    func refreshTenantProfile() async {
+        let endpoint = MeterCloudConfig.persistedEndpoint()
+        guard let token, !token.isEmpty,
+              let url = URL(string: endpoint + "/api/meter/config") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 12
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
+        let role = (obj["role"] as? String) ?? "normal"
+        let name = (obj["username"] as? String) ?? ""
+        NotifyHub.shared.applyTenantProfile(role: role, username: name)
     }
 
     func clearToken() {
@@ -1132,6 +1170,19 @@ final class NotifyHub: ObservableObject {
         _ = try? await request("register", method: "POST", body: body)
         // 公众号配置只用于「远程推送」页展示/测试；它不参与本地通知与 Bark 的判定。
         await fetchWeChatSettings()
+    }
+
+    /// b56：纯 App 用户（没绑通知中心）的角色/用户名由租户档案补。
+    /// 后台「用户管理」把自己设成管理员后，App 必须能拿到 role=admin 才显示两个入口。
+    func applyTenantProfile(role: String, username: String) {
+        let name = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty && self.username.isEmpty {
+            self.username = name
+            defaults.set(name, forKey: NotifyHubConfig.usernameCacheKey)
+        }
+        // 已绑通知中心的用户以 /api/notify/me 为准，避免两套角色互相覆盖。
+        guard !isBound else { return }
+        self.role = (role == "admin") ? "admin" : "normal"
     }
 
     func refreshMe() async {

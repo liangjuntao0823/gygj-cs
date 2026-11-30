@@ -301,6 +301,10 @@ struct ServerConfigView: View {
         let trimmed = username.trimmingCharacters(in: .whitespacesAndNewlines)
         username = trimmed
         CloudUser.username = trimmed
+        if !trimmed.isEmpty {
+            // b56：连接服务器后改用户名，立刻同步到服务器租户，后台用户管理不再显示“未命名用户”。
+            Task { await sync.pushUsername(trimmed) }
+        }
         savedTip = trimmed.isEmpty
             ? "用户名不能为空，请输入后保存"
             : "用户名已保存：\(trimmed)\n操作日志 / 分享 / 统计都会带上它"
