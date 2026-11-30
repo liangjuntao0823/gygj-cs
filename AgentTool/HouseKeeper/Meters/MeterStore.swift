@@ -1185,9 +1185,11 @@ final class NotifyHub: ObservableObject {
             self.username = name
             defaults.set(name, forKey: NotifyHubConfig.usernameCacheKey)
         }
-        // 已绑通知中心的用户以 /api/notify/me 为准，避免两套角色互相覆盖。
-        guard !isBound else { return }
-        self.role = (role == "admin") ? "admin" : "normal"
+        // 已绑通知中心的用户以 /api/notify/me 为准；但租户档案明确说 admin 时也要升权，
+        // 否则后台只改了租户角色、通知档案还是 normal，入口仍然不出来。
+        if !isBound || role == "admin" {
+            self.role = (role == "admin") ? "admin" : "normal"
+        }
     }
 
     func refreshMe() async {
