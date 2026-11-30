@@ -313,14 +313,21 @@ enum TodoReminderPlanner {
 
     static func occurrences(todos: [TodoItem], now: Date = Date(),
                             maxCount: Int = 5000) -> [TodoReminderOccurrence] {
-        let all = todos
-            .filter { !$0.isDeleted && !$0.isCompleted && $0.reminderDate != nil }
-            .flatMap { todo in
-                dates(for: todo, now: now).map {
-                    TodoReminderOccurrence(todo: todo, fireDate: $0)
-                }
+        let active = todos.filter {
+            !$0.isDeleted && !$0.isCompleted && $0.reminderDate != nil
+        }
+        var all: [TodoReminderOccurrence] = []
+        for todo in active {
+            for date in dates(for: todo, now: now) {
+                all.append(TodoReminderOccurrence(todo: todo, fireDate: date))
             }
-            .sorted { $0.fireDate == $1.fireDate ? $0.todo.id.uuidString < $1.todo.id.uuidString : $0.fireDate < $1.fireDate }
+        }
+        all.sort { lhs, rhs in
+            if lhs.fireDate == rhs.fireDate {
+                return lhs.todo.id.uuidString < rhs.todo.id.uuidString
+            }
+            return lhs.fireDate < rhs.fireDate
+        }
         return Array(all.prefix(max(1, maxCount)))
     }
 
