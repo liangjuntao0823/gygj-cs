@@ -490,6 +490,47 @@ def serve(store: mw.Store, engine: mw.Engine) -> int:
     hub = nh.HubRuntime(str(store.home / "notify.json"), config=svc)
     engine.hub = hub
 
+    # b55：Bark 首绑自动使用 App 已绑定服务器的租户持久令牌。
+    # 令牌本身就是账号级凭据；服务端只把它当作“这个租户已在本服务器接入”的证明，
+    # 不把租户令牌存进通知档案，也不在日志里明文打印。
+    _tenant_link_lock = threading.Lock()
+
+    def _tenant_token_ok(raw: str) -> bool:
+        token = str(raw or "").strip()
+        if not token:
+            return False
+        tenant = store.load_tenants().get(token)
+        return isinstance(tenant, dict)
+
+    def _tenant_notify_token(raw: str) -> str | None:
+        token = str(raw or "").strip()
+        if not token:
+            return None
+        tenant = store.load_tenants().get(token)
+        if not isinstance(tenant, dict):
+            return None
+        mapped = str(tenant.get("notify_user_token") or "").strip()
+        return mapped or None
+
+    def _link_tenant_notify(tenant_token: str, notify_token: str) -> None:
+        if not tenant_token or not notify_token:
+            return
+        with _tenant_link_lock:
+            tenants = store.load_tenants()
+            tenant = tenants.get(tenant_token)
+            if not isinstance(tenant, dict):
+                return
+            tenant["notify_user_token"] = str(notify_token).strip()[:128]
+            tenant["updated_at"] = mw.iso_now()
+            store.save_tenants(tenants)
+            mw.log.info("通知用户已回写租户 tenant=%s notify=%s",
+                        mw.mask_secret(tenant_token, 6, 4),
+                        mw.mask_secret(notify_token, 6, 4))
+
+    hub.tenant_token_checker = _tenant_token_ok
+    hub.tenant_notify_token = _tenant_notify_token
+    hub.tenant_linker = _link_tenant_notify
+
     # 房源板块：SQLite 权威库。全新架构用独立空库 house_v2.db + media_v2/，
     # 不承接旧 house.db 存量（历史数据由用户后续自行导入迁移）；可用 HOUSE_DB 覆盖。
     import os

@@ -312,7 +312,6 @@ struct NotifyHubSettingsView: View {
     @ObservedObject private var hub = NotifyHub.shared
     @Environment(\.modelContext) private var modelContext
 
-    @State private var codeInput = ""
     @State private var usernameInput = ""
     @State private var barkInput = ""
     @State private var deviceNameInput = "我的 iPhone"
@@ -325,9 +324,12 @@ struct NotifyHubSettingsView: View {
     @State private var renameDevice: NotifyHubDevice?
     @State private var renameText = ""
 
+    private var hasServerToken: Bool {
+        !(MeterCloudSync.persistedToken() ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     private var canBind: Bool {
-        !barkInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        && !codeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !barkInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && hasServerToken
     }
 
     var body: some View {
@@ -344,7 +346,6 @@ struct NotifyHubSettingsView: View {
         .navigationTitle("BARK 推送设置")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
-            codeInput = hub.cachedEnrollCode()
             if usernameInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let cosName = CloudUser.username.trimmingCharacters(in: .whitespacesAndNewlines)
                 usernameInput = cosName.isEmpty ? hub.username : cosName
@@ -393,10 +394,6 @@ struct NotifyHubSettingsView: View {
                 .padding(8)
                 .background(Color.themeBorder.opacity(0.3))
                 .clipShape(RoundedRectangle(cornerRadius: 9))
-            TextField("服务器授权码（测试期 123456）", text: $codeInput)
-                .textInputAutocapitalization(.never)
-                .keyboardType(.numberPad)
-                .font(.system(size: 14))
             TextField("本机名称（如：涛的 iPhone）", text: $deviceNameInput)
                 .font(.system(size: 14))
             Button {
@@ -420,13 +417,15 @@ struct NotifyHubSettingsView: View {
         } header: {
             Text("首次绑定")
         } footer: {
-            Text("先在 iPhone 的 Bark App 首页复制推送链接（形如 http://服务器地址/一串字符），整段粘贴到上面，App 会自动识别 Key。因 iOS 沙盒限制，公寓管家无法直接读取 Bark 的 Key，只需粘贴这一次。用户名用于在服务器建立独立推送档案，电表等业务事件只投到该账号名下设备；授权码与「账号与服务器」的服务器授权码一致，测试期固定 123456，正式版可改为动态码。")
+            Text(hasServerToken
+                 ? "先在 iPhone 的 Bark App 首页复制推送链接（形如 http://服务器地址/一串字符），整段粘贴到上面，App 会自动识别 Key。因 iOS 沙盒限制，公寓管家无法直接读取 Bark 的 Key，只需粘贴这一次。用户名用于在服务器建立独立推送档案；绑定会自动使用「账号与服务器」里已保存的持久令牌，不用再填授权码。"
+                 : "请先到「设置 → 服务器配置」连接服务器；连上后这里会自动使用账号持久令牌绑定 Bark 设备，不用再填授权码。")
         }
     }
 
     @MainActor
     private func bind() async {
-        let err = await hub.register(code: codeInput, username: usernameInput,
+        let err = await hub.register(username: usernameInput,
                                      barkText: barkInput, deviceName: deviceNameInput)
         if err == nil {
             barkInput = ""

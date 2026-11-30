@@ -881,7 +881,7 @@ final class NotifyHub: ObservableObject {
 
     @discardableResult
     private func request(_ sub: String, method: String, body: [String: Any]?,
-                         auth: Bool = true) async throws -> NotifyHubResponse {
+                         auth: Bool = true, bearer: String? = nil) async throws -> NotifyHubResponse {
         guard let url = buildURL(sub) else {
             throw NSError(domain: "NotifyHub", code: -1,
                           userInfo: [NSLocalizedDescriptionKey: "服务器地址无效，可到「设置 → 云端配置」检查服务器地址"])
@@ -890,8 +890,13 @@ final class NotifyHub: ObservableObject {
         req.httpMethod = method
         req.timeoutInterval = 12
         req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
-        if auth, let t = token, !t.isEmpty {
-            req.setValue("Bearer \(t)", forHTTPHeaderField: "Authorization")
+        if auth {
+            // b55：首次绑定时通知中心还没有自己的 nt_ 令牌，改用 App 已绑服务器的账号持久令牌；
+            // 服务端据此认出同一个租户，自动建档或续用已有通知用户，用户不再手填授权码。
+            let effective = bearer ?? token
+            if let t = effective, !t.isEmpty {
+                req.setValue("Bearer \(t)", forHTTPHeaderField: "Authorization")
+            }
         }
         if let body {
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
@@ -940,8 +945,13 @@ final class NotifyHub: ObservableObject {
         req.httpMethod = method
         req.timeoutInterval = 15
         req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
-        if auth, let t = token, !t.isEmpty {
-            req.setValue("Bearer \(t)", forHTTPHeaderField: "Authorization")
+        if auth {
+            // b55：首次绑定时通知中心还没有自己的 nt_ 令牌，改用 App 已绑服务器的账号持久令牌；
+            // 服务端据此认出同一个租户，自动建档或续用已有通知用户，用户不再手填授权码。
+            let effective = bearer ?? token
+            if let t = effective, !t.isEmpty {
+                req.setValue("Bearer \(t)", forHTTPHeaderField: "Authorization")
+            }
         }
         if let body { req.httpBody = try JSONSerialization.data(withJSONObject: body) }
         let (data, resp) = try await URLSession.shared.data(for: req)
@@ -1053,15 +1063,20 @@ final class NotifyHub: ObservableObject {
 
     // MARK: 动作
 
-    /// 首次建档注册，或已登录时添加/更新本机设备（同一 register 端点，有 token 自动走更新）
-    func register(code: String, username inputName: String, barkText: String, deviceName: String) async -> String? {
+    /// 首次建档注册，或已登录时添加/更新本机设备（同一 register 端点，有 token 自动走更新）。
+    /// b55：未绑定通知中心时，自动使用 App 绑定服务器保存的持久令牌，不再要求用户输入授权码/令牌。
+    func register(code: String = "", username inputName: String, barkText: String, deviceName: String) async -> String? {
         busy = true
         statusText = nil
         lastBindMeterSync = nil
         defer { busy = false }
         let oldToken = token ?? ""
+        let tenantToken = (oldToken.isEmpty ? (MeterCloudSync.persistedToken() ?? "") : "")
+        let fallbackCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
         let body: [String: Any] = [
-            "code": code.trimmingCharacters(in: .whitespacesAndNewlines),
+            "code": fallbackCode.isEmpty && tenantToken.isEmpty
+                ? cachedEnrollCode().trimmingCharacters(in: .whitespacesAndNewlines)
+                : fallbackCode,
             "username": inputName.trimmingCharacters(in: .whitespacesAndNewlines),
             "barkKey": barkText.trimmingCharacters(in: .whitespacesAndNewlines),
             "deviceName": deviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -1071,9 +1086,10 @@ final class NotifyHub: ObservableObject {
             "sourceDeviceId": HouseRemoteClient.shared.originDeviceId
         ]
         do {
-            let obj = try await request("register", method: "POST", body: body)
+            let obj = try await request("register", method: "POST", body: body,
+                                        bearer: tenantToken.isEmpty ? nil : tenantToken)
             applyProfile(obj)
-            rememberEnrollCode(code.trimmingCharacters(in: .whitespacesAndNewlines))
+            if !fallbackCode.isEmpty { rememberEnrollCode(fallbackCode) }
             // 仅首次拿到新的通道账号令牌（注册/换机登录）才补同步；已登录添加设备时 token 不变，不重复推电表配置
             if let newToken = obj.token, !newToken.isEmpty, newToken != oldToken {
                 lastBindMeterSync = await syncMeterBindingAfterRegister()

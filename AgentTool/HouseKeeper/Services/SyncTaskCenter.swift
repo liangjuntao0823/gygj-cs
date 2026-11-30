@@ -63,10 +63,15 @@ enum UploadSpeedText {
     }
 }
 
+/// b55：可恢复断点。只记已经完整处理完的房号/文件，继续时跳过，避免重复写服务器或重下媒体。
+struct SyncTaskCheckpoint: Codable, Equatable {
+    var completedKeys: [String] = []
+}
+
 /// 一条任务（值类型 + Codable，直接持久化到 UserDefaults）
 struct TaskRecord: Identifiable, Codable, Equatable {
     enum State: String, Codable {
-        case running, failed, finished, cancelled
+        case running, paused, failed, finished, cancelled
     }
 
     var id: UUID = UUID()
@@ -96,6 +101,18 @@ struct TaskRecord: Identifiable, Codable, Equatable {
     var result: String? = nil
     /// b44：来源，例如「本机编辑」「批量导入」「自动对账」
     var source: String? = nil
+    /// b55：暂停断点；旧数据没有该键时为 nil，按从头处理。
+    var checkpoint: SyncTaskCheckpoint? = nil
+    /// b55：已点暂停、等当前这套收尾；真正的 .paused 由执行器确认后落盘。
+    var pauseRequested: Bool? = nil
+
+    /// b55：只有上下行同步类任务提供暂停/继续；普通保存/删除任务执行很快，不给假按钮。
+    var isPausable: Bool {
+        switch kind {
+        case .cloudPull, .pushUp, .media, .mediaDownload, .retry: return true
+        default: return false
+        }
+    }
 
     var fraction: Double {
         guard total > 0 else { return 0 }
@@ -286,7 +303,7 @@ func begin(id: UUID,
     }
 
     func finish(id: UUID, success: Bool, failure: String = "", note: String = "",
-                result: String = "") {
+                result: String = "", detail: String? = nil) {
         guard let idx = running.firstIndex(where: { $0.id == id }) else {
             // 兜底：进程切换后 running 已被转成 failed，也允许按结果归位
             if let fidx = failed.firstIndex(where: { $0.id == id }) {
@@ -299,6 +316,7 @@ func begin(id: UUID,
                     item.bytesPerSecond = nil
                     if !note.isEmpty { item.note = note }
                     if !result.isEmpty { item.result = result }
+                    if let detail { item.detail = detail.isEmpty ? nil : detail }
                     pushDone(item)
                 } else {
                     if !failure.isEmpty { failed[fidx].failure = failure }
@@ -320,6 +338,7 @@ func begin(id: UUID,
             item.failure = ""
             if !note.isEmpty { item.note = note }
             if !result.isEmpty { item.result = result }
+            if let detail { item.detail = detail.isEmpty ? nil : detail }
             item.done = item.total
             pushDone(item)
         } else {
@@ -342,6 +361,78 @@ func begin(id: UUID,
         if let idx = running.firstIndex(where: { $0.id == id }) {
             running.remove(at: idx)
             persist()
+        }
+    }
+
+    // MARK: - b55 暂停 / 继续
+
+    func task(id: UUID) -> TaskRecord? {
+        running.first { $0.id == id } ?? failed.first { $0.id == id } ?? done.first { $0.id == id }
+    }
+
+    func isPauseRequested(_ id: UUID) -> Bool {
+        running.first(where: { $0.id == id })?.pauseRequested == true
+    }
+
+    func hasPausedAutoSync() -> Bool {
+        running.contains { $0.kind == .cloudPull && $0.state == .paused
+            && ($0.source == "自动对账" || $0.title.contains("自动同步")) }
+    }
+
+    /// 点暂停：先只打请求标记，不立刻伪装成已暂停；执行器在下一套房/下一个文件边界收尾后落 .paused。
+    func requestPause(id: UUID) {
+        guard let idx = running.firstIndex(where: { $0.id == id }), running[idx].state == .running else { return }
+        guard running[idx].isPausable else { return }
+        running[idx].pauseRequested = true
+        running[idx].note = "正在暂停，当前这套处理完就停"
+        persist()
+    }
+
+    /// 执行器确认已停在安全边界：保存断点，任务留在「进行中」区，显示为已暂停。
+    func markPaused(id: UUID, completedKeys: [String], done: Int, total: Int,
+                    note: String = "已暂停，点继续接着上次进度") {
+        guard let idx = running.firstIndex(where: { $0.id == id }) else { return }
+        running[idx].state = .paused
+        running[idx].pauseRequested = false
+        running[idx].checkpoint = SyncTaskCheckpoint(completedKeys: Array(Set(completedKeys)).sorted())
+        running[idx].done = max(0, min(done, max(1, total)))
+        running[idx].total = max(1, total)
+        running[idx].note = note
+        running[idx].currentFileFraction = nil
+        running[idx].bytesPerSecond = nil
+        persist()
+    }
+
+    /// 点继续：任务状态先回到 running，再按任务类型从 checkpoint 续跑。
+    func resume(id: UUID) {
+        guard let idx = running.firstIndex(where: { $0.id == id }),
+              running[idx].state == .paused else { return }
+        running[idx].state = .running
+        running[idx].pauseRequested = false
+        running[idx].note = "继续同步，接着上次进度…"
+        let item = running[idx]
+        persist()
+        Task { @MainActor in
+            if item.kind == .cloudPull,
+               item.source == "自动对账" || item.title.contains("自动同步") {
+                do {
+                    _ = try await HouseRepository.shared.autoPull(resumeTaskID: item.id)
+                } catch {
+                    self.finish(id: item.id, success: false,
+                                failure: "继续同步失败：\(error.localizedDescription)")
+                }
+            } else {
+                await TaskRetryPerformer.shared.perform(item) { [weak self] result in
+                    guard let self else { return }
+                    UploadTaskRegistry.shared.unregister(item.id)
+                    switch result {
+                    case .success(let note):
+                        self.finish(id: item.id, success: true, note: note)
+                    case .failure(let message):
+                        self.finish(id: item.id, success: false, failure: message)
+                    }
+                }
+            }
         }
     }
 
@@ -618,6 +709,9 @@ func begin(id: UUID,
                     // 确认框已弹出（云端变化 / 云端媒体补齐）：任务保持进行中，
                     // 用户点「确认/开始补齐」或「取消」后由页面结算
                     self.advance(id: live.id, done: 0, note: "等你在房源页确认后继续")
+                case .paused:
+                    // runServerSync 已 markPaused，这里不能再 finish 或覆盖 note。
+                    break
                 case .failed(let message):
                     self.finish(id: live.id, success: false, failure: message)
                 }
@@ -693,13 +787,18 @@ func begin(id: UUID,
         guard !bootstrapped else { return }
         bootstrapped = true
         // 1) 上次进程被杀时，进行中的任务全部转待处理（不丢、不假装成功）
+        var keptPaused: [TaskRecord] = []
         for item in running {
+            if item.state == .paused {
+                keptPaused.append(item)
+                continue
+            }
             var failedItem = item
             failedItem.state = .failed
             failedItem.failure = "上次没跑完（App 被关掉或中断），请手动重试"
             failed.append(failedItem)
         }
-        running = []
+        running = keptPaused
         // 2) 旧的「账本未同步」标记迁移进来（旧键只读，由中心接管）
         for key in SyncFailStore.all() {
             guard !failed.contains(where: { $0.kind == .pushUp && $0.roomKeys == [key] }) else { continue }
@@ -836,6 +935,8 @@ enum CloudPullRunOutcome {
     case finished
     /// 已拉取云端变化并弹了确认框，等用户在房源页点「确认同步」
     case needsConfirmation
+    /// b55：用户中途暂停，任务已保存断点，等点「继续」
+    case paused
     /// 拉取/预览阶段失败（消息直接进任务中心）
     case failed(String)
 }
@@ -854,6 +955,16 @@ final class TaskRetryPerformer {
         self.houseContext = houseContext
     }
 
+    /// b55：执行器在每套房/每个文件边界检查暂停；确认后保存断点并直接返回，不调用 completion。
+    private func pauseIfNeeded(_ item: TaskRecord, completedKeys: Set<String>,
+                               done: Int, total: Int) -> Bool {
+        guard SyncTaskCenter.shared.isPauseRequested(item.id) else { return false }
+        SyncTaskCenter.shared.markPaused(id: item.id,
+                                        completedKeys: Array(completedKeys),
+                                        done: done, total: total)
+        return true
+    }
+
     func perform(_ item: TaskRecord, completion: @escaping (TaskRetryOutcome) -> Void) async {
         switch item.kind {
         case .cloudPull:
@@ -865,6 +976,8 @@ final class TaskRetryPerformer {
                 completion(.success(note: "同步完成"))
             case .needsConfirmation:
                 completion(.failure(message: "已拉取云端变化，等你在房源页确认后再执行"))
+            case .paused:
+                return
             case .failed(let message):
                 completion(.failure(message: message))
             }
@@ -959,15 +1072,19 @@ final class TaskRetryPerformer {
         var processed = 0
         var downloaded = 0
         var failed = 0
+        var completed = Set(item.checkpoint?.completedKeys ?? [])
         SyncTaskCenter.shared.advance(id: item.id, done: 0, total: total, note: "重新下载媒体…")
         for house in houses {
             let key = house.mediaRoomKey
             let records = house.mediaItems.map { ($0.fileName, $0.kind) }
             guard !records.isEmpty else { continue }
+            if completed.contains(key) { processed += records.count; continue }
+            if pauseIfNeeded(item, completedKeys: completed, done: processed, total: total) { return }
             let base = processed
             let result = await HouseRepository.shared.downloadMissingMedia(
                 roomKey: key,
                 records: records,
+                shouldPause: { SyncTaskCenter.shared.isPauseRequested(item.id) },
                 onProgress: { fileDone, _, name in
                     Task { @MainActor in
                         // 第二套开始不能再从 1 涨：processed 是前几套已处理的总数。
@@ -982,12 +1099,20 @@ final class TaskRetryPerformer {
                 media.house = house
                 ctx.insert(media)
             }
-            processed += records.count
+            processed += result.paused ? downloaded : records.count
             downloaded += result.files.count
             failed += result.failedFiles.count
+            if result.paused {
+                SyncTaskCenter.shared.markPaused(id: item.id,
+                                                  completedKeys: Array(completed),
+                                                  done: processed, total: total)
+                return
+            }
+            completed.insert(key)
             try? ctx.save()
             NotificationCenter.default.post(name: HouseListView.houseStoreChanged, object: nil)
         }
+        if pauseIfNeeded(item, completedKeys: completed, done: processed, total: total) { return }
         if failed == 0 {
             completion(.success(note: downloaded > 0 ? "已下载 \(downloaded) 个媒体" : "本地已齐全，无需下载"))
         } else {
@@ -1010,7 +1135,11 @@ final class TaskRetryPerformer {
         progress.begin(roomKey: roomKey, direction: .upload, progress: 0, label: "准备重试")
         defer { progress.end() }
         SyncTaskCenter.shared.advance(id: item.id, done: 0, total: files.count, note: "准备重试")
+        var completedFiles = Set(item.checkpoint?.completedKeys ?? [])
         for (index, fileName) in files.enumerated() {
+            let fileCheckpoint = "\(roomKey)|\(fileName)"
+            if completedFiles.contains(fileCheckpoint) { continue }
+            if pauseIfNeeded(item, completedKeys: completedFiles, done: index, total: files.count) { return }
             let ext = (fileName as NSString).pathExtension.lowercased()
             let kind = ["mov", "mp4", "m4v", "avi"].contains(ext) ? "video" : "image"
             let localURL = MediaStore.url(for: fileName, roomKey: roomKey)
@@ -1026,6 +1155,7 @@ final class TaskRetryPerformer {
                 _ = try await HouseRepository.shared.uploadMedia(
                     roomKey: roomKey, fileName: fileName, kind: kind, fileURL: localURL)
                 HouseMediaUploadQueue.remove(roomKey: roomKey, fileName: fileName)
+                completedFiles.insert(fileCheckpoint)
                 SyncTaskCenter.shared.advance(id: item.id, done: index + 1, total: files.count, note: "已上传 \(index + 1)/\(files.count)", currentFileFraction: 1)
                 progress.update(roomKey: roomKey, direction: .upload,
                                 progress: Double(index + 1) / Double(files.count), label: "已上传 \(index + 1)/\(files.count)")
@@ -1033,6 +1163,8 @@ final class TaskRetryPerformer {
                 failures.append(fileName)
             }
         }
+        if pauseIfNeeded(item, completedKeys: completedFiles, done: completedFiles.count,
+                         total: files.count) { return }
         if !missing.isEmpty {
             completion(.failure(message: "有 \(missing.count) 个文件本地已经找不到（\(missing.prefix(3).joined(separator: "、"))），已从待传队列移除；请到房源里重新拍/重新选"))
             return
@@ -1147,7 +1279,11 @@ final class TaskRetryPerformer {
         for h in local where !h.isTrashed { byKey[h.mediaRoomKey] = h }
         var failures: [String] = []
         var missing: [String] = []
-        for key in item.roomKeys {
+        var completed = Set(item.checkpoint?.completedKeys ?? [])
+        let total = max(1, item.roomKeys.count)
+        for (index, key) in item.roomKeys.enumerated() {
+            if completed.contains(key) { continue }
+            if pauseIfNeeded(item, completedKeys: completed, done: index, total: total) { return }
             guard let house = byKey[key] else {
                 // 本地已经没这套房：清标记，但必须报失败，不能报“已传到服务器 N 套”。
                 SyncFailStore.clear(key)
@@ -1160,15 +1296,17 @@ final class TaskRetryPerformer {
                 // b29：把原“待同步”日志就地收口成成功，并带上具体改动；
                 // 任务中心不再另写一条通用成功日志。
                 HouseRepository.shared.completePending(key, remoteKey: remote.roomKey)
+                completed.insert(key)
             } catch {
                 failures.append(key)
             }
         }
         try? ctx.save()
+        if pauseIfNeeded(item, completedKeys: completed, done: completed.count, total: total) { return }
         if !missing.isEmpty {
             completion(.failure(message: "这几套本地已经不存在（\(missing.joined(separator: "、"))），已清掉待传标记；请确认是否已被删"))
         } else if failures.isEmpty {
-            completion(.success(note: "已传到服务器 \(item.roomKeys.count) 套"))
+            completion(.success(note: "已传到服务器 \(completed.count) 套"))
         } else {
             completion(.failure(message: "这几套没传上：\(failures.joined(separator: "、"))"))
         }
@@ -1183,7 +1321,11 @@ final class TaskRetryPerformer {
         for h in local where !h.isTrashed { byKey[h.mediaRoomKey] = h }
         var failures: [String] = []
         var missingFiles: [String] = []
-        for key in item.roomKeys {
+        var completed = Set(item.checkpoint?.completedKeys ?? [])
+        let total = max(1, item.roomKeys.count)
+        for (index, key) in item.roomKeys.enumerated() {
+            if completed.contains(key) { continue }
+            if pauseIfNeeded(item, completedKeys: completed, done: index, total: total) { return }
             guard let house = byKey[key] else {
                 missingFiles.append("\(key)（本地房源不存在）")
                 continue
@@ -1192,6 +1334,9 @@ final class TaskRetryPerformer {
             guard !files.isEmpty else { continue }
             do {
                 for media in files {
+                    let fileCheckpoint = "\(key)|\(media.name)"
+                    if completed.contains(fileCheckpoint) { continue }
+                    if pauseIfNeeded(item, completedKeys: completed, done: index, total: total) { return }
                     let localURL = MediaStore.url(for: media.name, roomKey: key)
                     guard FileManager.default.fileExists(atPath: localURL.path) else {
                         // 本地文件已失：清队列条目，但最后必须如实报失败。
@@ -1203,11 +1348,13 @@ final class TaskRetryPerformer {
                         roomKey: key, fileName: media.name, kind: media.kind, fileURL: localURL)
                     // 只把这条任务里的文件从待上传登记簿摘掉，别一把清空（同房其他文件可能还没传）
                     HouseMediaUploadQueue.remove(roomKey: key, fileName: media.name)
+                    completed.insert(fileCheckpoint)
                 }
                 // 媒体传完后补推房源引用；账本补写失败不判整房失败，提示再点一次
                 do {
                     _ = try await HouseRepository.shared.push(house)
                     SyncFailStore.clear(key)
+                    completed.insert(key)
                 } catch {
                     failures.append("\(key)（媒体已传上，账本没写上）")
                 }
@@ -1215,6 +1362,7 @@ final class TaskRetryPerformer {
                 failures.append("\(key)：\(String(describing: error))")
             }
         }
+        if pauseIfNeeded(item, completedKeys: completed, done: completed.count, total: total) { return }
         if !missingFiles.isEmpty {
             completion(.failure(message: "有 \(missingFiles.count) 个文件本地已找不到（\(missingFiles.prefix(3).joined(separator: "、"))），已从待传队列移除"))
         } else if failures.isEmpty {
@@ -1241,9 +1389,16 @@ struct TaskStrip: View {
             } label: {
                 HStack(spacing: 8) {
                     if let first = center.running.first {
-                        ProgressView().controlSize(.small)
+                        if first.state == .paused {
+                            Image(systemName: "pause.circle.fill")
+                                .font(.footnote).foregroundColor(.orange)
+                        } else {
+                            ProgressView().controlSize(.small)
+                        }
                         Text(first.title).font(.footnote.weight(.semibold))
-                        if first.total > 1 {
+                        if first.state == .paused {
+                            Text("已暂停").font(.caption2).foregroundColor(.orange)
+                        } else if first.total > 1 {
                             Text(first.percentText).font(.caption2).foregroundColor(.secondary)
                         }
                     } else {
@@ -1331,18 +1486,50 @@ struct TaskCenterView: View {
                 }
 
                 if !center.running.isEmpty {
-                    Section("进行中（正在执行）") {
+                    Section("进行中 / 已暂停") {
                         ForEach(center.running) { record in
                             VStack(alignment: .leading, spacing: 6) {
                                 TaskRowView(record: record)
-                                // 撤回流程中的任务不再显示「取消上传」，避免重复操作
-                                if record.isHouseUpload == true
-                                    && record.note != "正在撤回…" {
-                                    Button(role: .destructive) {
-                                        center.requestCancel(id: record.id)
-                                    } label: {
-                                        Label("取消上传", systemImage: "xmark.circle")
-                                            .font(.footnote.weight(.medium))
+                                HStack(spacing: 10) {
+                                    if record.state == .paused {
+                                        Button {
+                                            center.resume(id: record.id)
+                                        } label: {
+                                            Label("继续", systemImage: "play.circle.fill")
+                                                .font(.footnote.weight(.semibold))
+                                                .frame(maxWidth: .infinity)
+                                                .padding(.vertical, 7)
+                                                .background(Color.themeAccent.opacity(0.12))
+                                                .foregroundColor(.themeAccent)
+                                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                                        }
+                                        .buttonStyle(.plain)
+                                    } else if record.state == .running && record.isPausable {
+                                        Button {
+                                            center.requestPause(id: record.id)
+                                        } label: {
+                                            Label(record.pauseRequested == true ? "正在暂停…" : "暂停",
+                                                  systemImage: record.pauseRequested == true
+                                                    ? "hourglass" : "pause.circle")
+                                                .font(.footnote.weight(.semibold))
+                                                .frame(maxWidth: .infinity)
+                                                .padding(.vertical, 7)
+                                                .background(Color.orange.opacity(0.12))
+                                                .foregroundColor(.orange)
+                                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(record.pauseRequested == true)
+                                    }
+                                    // 撤回流程中的任务不再显示「取消上传」，避免重复操作
+                                    if record.isHouseUpload == true
+                                        && record.note != "正在撤回…" {
+                                        Button(role: .destructive) {
+                                            center.requestCancel(id: record.id)
+                                        } label: {
+                                            Label("取消上传", systemImage: "xmark.circle")
+                                                .font(.footnote.weight(.medium))
+                                        }
                                     }
                                 }
                             }
@@ -1707,6 +1894,7 @@ struct TaskRowView: View {
                 Spacer()
                 switch record.state {
                 case .running: Text(record.percentWithSpeedText).font(.caption2).foregroundColor(.secondary)
+                case .paused: Text("已暂停").font(.caption2).foregroundColor(.orange)
                 case .failed: Text("待处理").font(.caption2).foregroundColor(.orange)
                 case .finished: Text("已完成").font(.caption2).foregroundColor(.green)
                 case .cancelled: Text("已取消").font(.caption2).foregroundColor(.secondary)
@@ -1723,6 +1911,13 @@ struct TaskRowView: View {
                 }
                 if let detail = record.detail, !detail.isEmpty {
                     Text("进度：\(detail)").font(.caption2).foregroundColor(.secondary)
+                }
+            } else if record.state == .paused {
+                if !record.note.isEmpty {
+                    Text(record.note).font(.caption2).foregroundColor(.orange)
+                }
+                if let detail = record.detail, !detail.isEmpty {
+                    Text("已保存进度：\(detail)").font(.caption2).foregroundColor(.secondary)
                 }
             } else if record.state == .failed {
                 Text(failureText).font(.caption2).foregroundColor(.secondary)

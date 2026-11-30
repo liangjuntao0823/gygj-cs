@@ -107,6 +107,10 @@ struct HouseListView: View {
     @State private var suppressNextRefreshTap = false
     /// v2.50：云端有更新 → 顶栏常驻横幅，只有手动点 ✕ 才收起（此前 toast 不到 1 秒就消失，容易错过）
     @State private var cloudUpdateBannerVisible = false
+    /// b55：自动同步成功后顶栏横幅；点一下直接进任务中心看「新增了哪套、哪个字段 800→900」。
+    @State private var autoSyncBannerVisible = false
+    @State private var autoSyncBannerTaskID: UUID?
+    @State private var autoSyncBannerDetail = ""
     @ObservedObject private var syncCenter = SyncTaskCenter.shared
     @State private var activeDialog: HouseListDialog?
 
@@ -247,6 +251,7 @@ struct HouseListView: View {
 
                 VStack(spacing: 0) {
                     TaskStrip()
+                    autoSyncBanner
                     cloudUpdateBanner
                     announcementBanner
                     collapsibleHeader
@@ -519,6 +524,13 @@ struct HouseListView: View {
         }
         .onAppear {
             reloadHouses()
+            if let raw = UserDefaults.standard.string(forKey: HouseAutoSyncNotice.bannerTaskKey),
+               let id = UUID(uuidString: raw) {
+                autoSyncBannerTaskID = id
+                autoSyncBannerDetail = UserDefaults.standard.string(forKey: HouseAutoSyncNotice.bannerDetailKey) ?? ""
+                autoSyncBannerVisible = true
+                cloudUpdateBannerVisible = false
+            }
             // b31：进入房源页不再自动补传/自动拉取。所有本机→服务器、服务器→本机的写入
             // 都必须由用户在任务中心或左上角刷新按钮手动触发，避免“新设备一接入就把本地房
             // 自动推到服务器、另一台设备未经确认就写回本机”。
@@ -557,6 +569,65 @@ struct HouseListView: View {
             UserDefaults.standard.set(false, forKey: "cloudLedgerPendingHint")
             if HouseServerMode.ready { showCloudChangeHint() }
         }
+        // b55：自动同步成功后挂横幅，明确告诉用户“已自动同步，去任务中心看具体改了什么”。
+        .onReceive(NotificationCenter.default.publisher(for: .houseAutoSyncSucceeded)) { note in
+            if let id = note.userInfo?["taskID"] as? UUID { autoSyncBannerTaskID = id }
+            autoSyncBannerDetail = (note.userInfo?["detail"] as? String)
+                ?? UserDefaults.standard.string(forKey: HouseAutoSyncNotice.bannerDetailKey) ?? ""
+            withAnimation(.easeInOut(duration: 0.18)) {
+                cloudUpdateBannerVisible = false
+                autoSyncBannerVisible = true
+            }
+        }
+    }
+
+    /// b55：自动同步成功横幅。点主体直接打开任务中心；点 ✕ 只收横幅，不删任务记录。
+    @ViewBuilder
+    private var autoSyncBanner: some View {
+        if autoSyncBannerVisible {
+            HStack(spacing: 8) {
+                Image(systemName: "checkmark.icloud.fill").font(.footnote)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("已自动同步最新房源，请到任务中心查看")
+                        .font(.footnote.weight(.semibold))
+                    if !autoSyncBannerDetail.isEmpty {
+                        Text(autoSyncBannerDetail.components(separatedBy: "\n").first ?? "")
+                            .font(.caption2).opacity(0.85).lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 0)
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) { autoSyncBannerVisible = false }
+                    clearAutoSyncBannerNotice()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.footnote)
+                        .padding(.vertical, 8)
+                        .padding(.leading, 8)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭自动同步提示")
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.green.opacity(0.14))
+            .foregroundColor(.green)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                clearAutoSyncBannerNotice()
+                autoSyncBannerVisible = false
+                showTaskCenter = true
+            }
+            .transition(.move(edge: .top).combined(with: .opacity))
+        }
+    }
+
+    private func clearAutoSyncBannerNotice() {
+        UserDefaults.standard.removeObject(forKey: HouseAutoSyncNotice.bannerTaskKey)
+        UserDefaults.standard.removeObject(forKey: HouseAutoSyncNotice.bannerDetailKey)
+        autoSyncBannerTaskID = nil
+        autoSyncBannerDetail = ""
     }
 
     /// b120（清单1）：统一「云端有更新」横幅提示入口——5 秒防抖，避免启动/回前台通知
@@ -1455,7 +1526,11 @@ struct HouseListView: View {
                                    note: "正在拉取服务器房源",
                                    detail: "准备应用服务器变化")
             }
-            let result = try await HouseRepository.shared.pull(reportMediaTask: true, deep: deep) { done, total, roomKey in
+            let resumeKeys = Set(syncCenter.task(id: taskID)?.checkpoint?.completedKeys ?? [])
+            let result = try await HouseRepository.shared.pull(
+                reportMediaTask: true, deep: deep, taskID: taskID,
+                resumeKeys: resumeKeys
+            ) { done, total, roomKey in
                 syncCenter.advance(id: taskID, done: done, total: total,
                                    note: "正在同步 \(roomKey)",
                                    detail: "已同步 \(done)/\(total) 套")
@@ -1474,6 +1549,13 @@ struct HouseListView: View {
             // b31：手动同步也写本机操作日志（此前只写云端/任务中心，用户在本机日志里查不到）。
             BackupLogStore.log(category: "房源", action: "刷新服务器房源",
                                result: "成功", detail: toast, cloud: false)
+            if result.paused {
+                syncCenter.markPaused(id: taskID,
+                                      completedKeys: result.completedKeys,
+                                      done: result.done, total: result.total)
+                showToast("已暂停，点任务中心的「继续」接着上次进度")
+                return .paused
+            }
             if result.mediaFailed > 0 {
                 let fail = "有 \(result.mediaFailed) 个媒体没下载成功，任务未完成，点重试"
                 showToast(fail, isError: true)
@@ -1482,7 +1564,9 @@ struct HouseListView: View {
                 return .failed(fail)
             }
             let note = changeText + (result.mediaTotal > 0 ? "，媒体已随每套房补齐" : "")
-            syncCenter.finish(id: taskID, success: true, note: note)
+            let briefDetails = result.details.prefix(40).joined(separator: "\n")
+            syncCenter.finish(id: taskID, success: true, note: note,
+                              detail: briefDetails.isEmpty ? nil : briefDetails)
             cloudUpdateBannerVisible = false
             return .finished
         } catch {

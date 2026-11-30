@@ -307,6 +307,13 @@ class HubRuntime:
         # 业务板块准入校验：由服务启动时注入（如房源板块 house_access=False 时禁止 house 通知）。
         # 签名 (notify_user_token, module) -> allowed；未注入时一律放行（兼容旧部署）。
         self.access_checker: Callable[[str, str], bool] | None = None
+        # b55：Bark 首绑不再让用户填授权码。meter_api 注入三个回调：
+        # 1) 判断 Bearer 是不是本服务器已绑定的租户持久令牌；
+        # 2) 该租户是否已经关联过通知用户；
+        # 3) 新通知用户建好后，把 nt_ 令牌写回租户，后续换机/加设备直接复用。
+        self.tenant_token_checker: Callable[[str], bool] | None = None
+        self.tenant_notify_token: Callable[[str], str | None] | None = None
+        self.tenant_linker: Callable[[str, str], None] | None = None
 
     # ---- b54：被管理员删除的用户令牌墓碑（委托 HubStore）----
     def is_token_revoked(self, token: str) -> bool:
@@ -468,8 +475,17 @@ class HubRuntime:
 
     def register(self, code: str = "", token: str = "", username: str = "",
                  bark_key: str = "", device_name: str = "", platform: str = "",
-                 server_base: str = "", source_device_id: str = "") -> tuple[dict[str, Any] | None, str | None]:
-        """返回 (脱敏用户档案, 错误码)。token 有效=已登录更新（加/换设备、改名）；否则凭接入码新建。"""
+                 server_base: str = "", source_device_id: str = "",
+                 tenant_token: str = "") -> tuple[dict[str, Any] | None, str | None]:
+        """返回 (脱敏用户档案, 错误码)。token 有效=已登录更新（加/换设备、改名）；
+        b55：tenant_token 有效=App 已绑定服务器，用持久令牌直接建档/复用通知用户，不再凭接入码。"""
+        tenant_token = str(tenant_token or "").strip()
+        if tenant_token:
+            mapped = ""
+            if self.tenant_notify_token:
+                mapped = str(self.tenant_notify_token(tenant_token) or "").strip()
+            # 已关联过通知用户就按该用户走更新；没有关联则按新用户建档。
+            token = mapped
         username = str(username or "").strip()[:40]
         key = parse_bark_key(bark_key)
         dname = str(device_name or "").strip()[:60] or "我的 iPhone"
@@ -480,6 +496,13 @@ class HubRuntime:
             doc = self.store.doc()
             users, idx = doc["users"], doc["username_index"]
             existing = users.get(token) if token else None
+            # 租户已绑定服务器、但历史通知档案没有回写 mapping 时，按用户名认领已有通知用户，
+            # 避免用户换机/重装后收到「用户名已被占用」而卡死在首绑。
+            if tenant_token and existing is None and username:
+                mapped_by_name = idx.get(username.lower())
+                if mapped_by_name in users:
+                    token = str(mapped_by_name)
+                    existing = users.get(token)
 
             if isinstance(existing, dict):
                 err = self._rename_locked(doc, existing, username)
@@ -501,8 +524,8 @@ class HubRuntime:
                 log.info("用户档案更新 token=%s devices=%d", mask_key(token), len(existing.get("devices", [])))
                 return self.public_view(existing), None
 
-            # 新用户注册必须接入码正确 + 本机 Bark key 可识别
-            if not self.code_ok(code):
+            # 新用户注册：有服务器持久令牌时直接放行；否则仍走接入码（兼容旧 App/旧部署）。
+            if not tenant_token and not self.code_ok(code):
                 return None, "invalid_code"
             if not key:
                 return None, "invalid_bark_key"
@@ -528,6 +551,11 @@ class HubRuntime:
             users[nt] = user
             idx[username.lower()] = nt
             self.store.save(doc)
+            if tenant_token and self.tenant_linker:
+                try:
+                    self.tenant_linker(tenant_token, nt)
+                except Exception:
+                    log.exception("通知用户回写租户失败 tenant=%s", mask_key(tenant_token))
             log.info("新推送用户登记 username=%s token=%s devices=%d",
                      username[:20], mask_key(nt), len(user["devices"]))
             return self.public_view(user), None
@@ -1925,7 +1953,15 @@ def route_request(handler: Any, method: str, path: str, hub: HubRuntime) -> bool
             body = handler._read_json()
             if body is None:
                 return send(400, {"ok": False, "error": "bad_json"})
-            if auth_user is None and _rate_limited(ip):
+            # b55：Bearer 可能是通知中心 nt_ 令牌，也可能是 App 已绑定服务器的租户持久令牌。
+            tenant_token = ""
+            if auth_user is None and token and hub.tenant_token_checker:
+                try:
+                    if hub.tenant_token_checker(token):
+                        tenant_token = token
+                except Exception:
+                    log.exception("租户令牌校验失败")
+            if auth_user is None and not tenant_token and _rate_limited(ip):
                 return send(429, {"ok": False, "error": "too_many_attempts"})
             token_arg = token if auth_user is not None else str(body.get("token") or "")
             view, err = hub.register(
@@ -1937,9 +1973,10 @@ def route_request(handler: Any, method: str, path: str, hub: HubRuntime) -> bool
                 platform=str(body.get("platform") or ""),
                 server_base=str(body.get("serverBase") or body.get("server_base") or ""),
                 source_device_id=str(body.get("sourceDeviceId") or body.get("source_device_id") or ""),
+                tenant_token=tenant_token,
             )
             if err:
-                if auth_user is None and err == "invalid_code":
+                if auth_user is None and not tenant_token and err == "invalid_code":
                     _add_fail(ip)
                 status = {"invalid_code": 403, "username_exists": 409,
                           "invalid_bark_key": 400, "device_limit": 400}.get(err, 400)

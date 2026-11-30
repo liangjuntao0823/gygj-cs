@@ -18,6 +18,13 @@ struct HousePullResult {
     let mediaDownloaded: Int
     let mediaFailed: Int
     let mediaTaskID: UUID?
+    /// b55：本次真正落库的变化明细，任务中心直接展示「哪套房、哪个字段从什么改成什么」。
+    var details: [String] = []
+    /// b55：用户中途暂停时返回 true；completedKeys 是已经完整处理完的房号，续跑时跳过。
+    var paused: Bool = false
+    var completedKeys: [String] = []
+    var done: Int = 0
+    var total: Int = 0
 
     var didChangeStore: Bool {
         changed > 0 || mediaDownloaded > 0
@@ -176,6 +183,7 @@ final class HouseSyncEngine: ObservableObject {
     ///   自动对账传 false，不占任务中心，但卡片进度仍然显示。
     @discardableResult
     func pull(context: ModelContext, reportMediaTask: Bool = false, deep: Bool = false,
+              taskID: UUID? = nil, resumeKeys: Set<String> = [],
               onHouseProgress: ((_ done: Int, _ total: Int, _ roomKey: String) -> Void)? = nil) async throws -> HousePullResult {
         // b41：服务器有墓碑后，日常只拉 revision > 上次追平版本的变化 + 墓碑；
         // 首次升级/长按深度刷新仍走全量，兼顾历史删除对账和逐套详情校验。
@@ -185,7 +193,9 @@ final class HouseSyncEngine: ObservableObject {
         let list = try await HouseRemoteClient.shared.listHouses(since: since, ifNoneMatch: etag)
         if list.notModified == true {
             return HousePullResult(changed: 0, mediaTotal: 0, mediaDownloaded: 0,
-                                   mediaFailed: 0, mediaTaskID: nil)
+                                   mediaFailed: 0, mediaTaskID: nil,
+                                   completedKeys: Array(resumeKeys), done: resumeKeys.count,
+                                   total: max(1, resumeKeys.count))
         }
         var remoteHouses = list.houses
         var tombstones = list.deleted ?? []
@@ -210,31 +220,69 @@ final class HouseSyncEngine: ObservableObject {
         // 所以任务 100% 一定等于本次清单里的房全部完成；房源卡片只显示当前这套房的媒体进度。
         hiddenCloudCount = 0
         let total = max(1, remoteHouses.count + tombstones.count)
-        var done = 0
+        var done = resumeKeys.count
+        var completedKeys = resumeKeys
+        var details: [String] = []
         var changed = 0
         var mediaTotal = 0
         var mediaDownloaded = 0
         var mediaFailed = 0
         var firstMediaTaskID: UUID?
+        func pauseRequested() -> Bool {
+            guard let taskID else { return false }
+            return SyncTaskCenter.shared.isPauseRequested(taskID)
+        }
+        func pausedResult() -> HousePullResult {
+            HousePullResult(changed: changed, mediaTotal: mediaTotal,
+                            mediaDownloaded: mediaDownloaded, mediaFailed: mediaFailed,
+                            mediaTaskID: firstMediaTaskID, details: details,
+                            paused: true, completedKeys: Array(completedKeys).sorted(),
+                            done: done, total: total)
+        }
         // 墓碑先逐条处理，每处理一条也算完成一套（没有卡片进度）。
         for t in tombstones {
+            if completedKeys.contains(t.roomKey) {
+                onHouseProgress?(done, total, t.roomKey)
+                continue
+            }
+            if pauseRequested() { return pausedResult() }
+            let beforeChanged = changed
             changed += try await applyRemote([], context: context, tombstones: [t],
                                              fullSnapshot: false)
+            if changed > beforeChanged { details.append("服务器删除 \(t.roomKey)") }
+            completedKeys.insert(t.roomKey)
             done += 1
             onHouseProgress?(done, total, t.roomKey)
             await Task.yield()
         }
         for r in remoteHouses {
+            if completedKeys.contains(r.roomKey) {
+                onHouseProgress?(done, total, r.roomKey)
+                continue
+            }
+            if pauseRequested() { return pausedResult() }
+            var appliedNew = false
+            var appliedLines: [String] = []
             changed += try await applyRemote([r], context: context, tombstones: [],
-                                             fullSnapshot: false)
+                                             fullSnapshot: false) { key, isNew, lines in
+                appliedNew = isNew
+                appliedLines = lines
+                if isNew {
+                    details.append(contentsOf: lines.map { $0 })
+                } else if !lines.isEmpty {
+                    details.append("\(key)：\(lines.joined(separator: "；"))")
+                }
+            }
             // 元数据先落盘，再补这套房的媒体；不要把全部元数据先跑完再统一补媒体。
             NotificationCenter.default.post(name: HouseListView.houseStoreChanged, object: nil)
             let media = await backfillMissingMedia(context: context, reportTask: false,
-                                                    roomKeys: [r.roomKey])
+                                                    roomKeys: [r.roomKey],
+                                                    shouldPause: pauseRequested)
             mediaTotal += media.total
             mediaDownloaded += media.downloaded
             mediaFailed += media.failed
             if firstMediaTaskID == nil { firstMediaTaskID = media.taskID }
+            if pauseRequested() || media.paused { return pausedResult() }
             if media.total == 0 {
                 // 这套没有缺媒体，也让卡片亮一下“这套房已同步”，不拿任务总进度去跑。
                 let token = HouseSyncProgress.shared.begin(
@@ -248,11 +296,13 @@ final class HouseSyncEngine: ObservableObject {
             // b54：这套房有媒体没下载成功就不算完成，任务进度不能走到 100%；
             // 所有房跑完后 autoPull/手动同步会按 mediaFailed 把任务标失败。
             if media.failed == 0 {
+                completedKeys.insert(r.roomKey)
                 done += 1
                 onHouseProgress?(done, total, r.roomKey)
             }
             await Task.yield()
         }
+        if pauseRequested() { return pausedResult() }
         if fullSnapshot {
             changed += try pruneLocalOrphans(remoteKeys: Set(remoteHouses.map { $0.roomKey }),
                                              context: context)
@@ -265,7 +315,9 @@ final class HouseSyncEngine: ObservableObject {
                                mediaTotal: mediaTotal,
                                mediaDownloaded: mediaDownloaded,
                                mediaFailed: mediaFailed,
-                               mediaTaskID: firstMediaTaskID)
+                               mediaTaskID: firstMediaTaskID, details: details,
+                               paused: false, completedKeys: Array(completedKeys).sorted(),
+                               done: done, total: total)
     }
 
     /// 手动总刷新前先算服务器变化，供确认框列出“新增/修改/删除”套数。
@@ -336,7 +388,8 @@ final class HouseSyncEngine: ObservableObject {
     ///   false 时只更新卡片进度，用于自动对账。
     private func backfillMissingMedia(context: ModelContext,
                                       reportTask: Bool,
-                                      roomKeys: Set<String>? = nil) async -> (total: Int, downloaded: Int, failed: Int, taskID: UUID?) {
+                                      roomKeys: Set<String>? = nil,
+                                      shouldPause: (() -> Bool)? = nil) async -> (total: Int, downloaded: Int, failed: Int, taskID: UUID?, paused: Bool) {
         let houses = (try? context.fetch(FetchDescriptor<House>())) ?? []
         var jobs: [(house: House, records: [(fileName: String, kind: String)])] = []
         for h in houses where !h.isTrashed {
@@ -350,7 +403,7 @@ final class HouseSyncEngine: ObservableObject {
             jobs.append((h, missing.map { ($0.fileName, $0.kind) }))
         }
         let total = jobs.reduce(0) { $0 + $1.records.count }
-        guard total > 0 else { return (0, 0, 0, nil) }
+        guard total > 0 else { return (0, 0, 0, nil, false) }
 
         var taskID: UUID?
         if reportTask {
@@ -368,7 +421,12 @@ final class HouseSyncEngine: ObservableObject {
         var downloaded = 0
         var failed = 0
         var jobOffset = 0
+        var paused = false
         for job in jobs {
+            if shouldPause?() == true {
+                paused = true
+                break
+            }
             let roomKey = job.house.mediaRoomKey
             let offset = jobOffset
             let progressToken = HouseSyncProgress.shared.begin(
@@ -378,6 +436,7 @@ final class HouseSyncEngine: ObservableObject {
             let result = await HouseRemoteClient.shared.downloadMissingMedia(
                 roomKey: roomKey,
                 records: job.records,
+                shouldPause: shouldPause,
                 onProgress: { fileDone, _, name in
                     Task { @MainActor in
                         // b54：卡片进度只表示这套房自己的媒体，例如 1/3、2/3，不再用全任务总数。
@@ -395,11 +454,16 @@ final class HouseSyncEngine: ObservableObject {
                 })
             downloaded += result.files.count
             failed += result.failedFiles.count
+            if result.paused {
+                paused = true
+                HouseSyncProgress.shared.end(token: progressToken)
+                break
+            }
             jobOffset += job.records.count
             HouseSyncProgress.shared.end(token: progressToken)
         }
 
-        if let taskID {
+        if let taskID, !paused {
             if failed == 0 {
                 SyncTaskCenter.shared.finish(id: taskID, success: true,
                                              note: "已下载 \(downloaded)/\(total) 个媒体",
@@ -409,7 +473,7 @@ final class HouseSyncEngine: ObservableObject {
                                              failure: "媒体下载失败 \(failed) 个，点重试")
             }
         }
-        return (total, downloaded, failed, taskID)
+        return (total, downloaded, failed, taskID, paused)
     }
 
     /// 单房刷新确认后应用一套服务器权威记录；只影响这一套，不跑全量孤儿对账。
@@ -423,7 +487,8 @@ final class HouseSyncEngine: ObservableObject {
                              tombstones: [RemoteTombstone] = [],
                              fullSnapshot: Bool = true,
                              onHouseProgress: ((_ done: Int, _ total: Int, _ roomKey: String) -> Void)? = nil,
-                             showCardProgress: Bool = false) async throws -> Int {
+                             showCardProgress: Bool = false,
+                             onApplied: ((_ roomKey: String, _ isNew: Bool, _ lines: [String]) -> Void)? = nil) async throws -> Int {
         let allHouses = try context.fetch(FetchDescriptor<House>())
         var byKey: [String: House] = [:]
         for h in allHouses {
@@ -535,10 +600,17 @@ final class HouseSyncEngine: ObservableObject {
                 target.lastUpdatedAt = ISO8601DateFormatter().date(from: updated) ?? Date()
             }
             reconcileMedia(target, remote: r, context: context)
-            if snapshot(target) != before { changed += 1 }
+            let after = snapshot(target)
+            let fieldLines = isNewForLocal
+                ? ["新增 \(r.roomKey)（\(target.layout.isEmpty ? "户型未填" : target.layout) · \(target.price)元 · \(target.landlord.isEmpty ? "房东未填" : target.landlord)）"]
+                : diffLines(before: before, after: after)
+            if after != before { changed += 1 }
+            if isNewForLocal || !fieldLines.isEmpty {
+                onApplied?(r.roomKey, isNewForLocal, fieldLines)
+            }
             // b31：手动同步后，新插入或被服务器改动的房源恢复红框未读提示。
             // 自动检测只挂横幅、不写本地，因此不会产生未读；进入详情页后照旧清除。
-            if !r.trashed && (isNewForLocal || snapshot(target) != before) {
+            if !r.trashed && (isNewForLocal || after != before) {
                 unreadKeys.append(r.roomKey)
             }
             setServerRevision(r.revision, forKey: r.roomKey)
@@ -883,6 +955,57 @@ final class HouseSyncEngine: ObservableObject {
          "remark": h.remark, "status": h.statusRaw, "deleted": String(h.isTrashed),
          "media": h.mediaItems.map { $0.fileName }.sorted().joined(separator: "|")]
     }
+
+    /// b55：把一套房的字段前后快照转成用户能看懂的具体改动，供任务中心和本机日志展示。
+    private func diffLines(before: [String: String], after: [String: String]) -> [String] {
+        func text(_ raw: String?) -> String {
+            let s = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return s.isEmpty ? "（空）" : s
+        }
+        func statusText(_ raw: String?) -> String {
+            HouseStatus(rawValue: raw ?? "")?.label ?? text(raw)
+        }
+        var lines: [String] = []
+        if before["roomNo"] != after["roomNo"] {
+            lines.append("房号 \(text(before["roomNo"]))→\(text(after["roomNo"]))")
+        }
+        if before["tower"] != after["tower"] {
+            lines.append("座号 \(text(before["tower"]))座→\(text(after["tower"]))座")
+        }
+        if before["landlord"] != after["landlord"] {
+            lines.append("房东 \(text(before["landlord"]))→\(text(after["landlord"]))")
+        }
+        if before["layout"] != after["layout"] {
+            lines.append("户型 \(text(before["layout"]))→\(text(after["layout"]))")
+        }
+        if before["price"] != after["price"] {
+            lines.append("租金 \(text(before["price"]))→\(text(after["price"]))")
+        }
+        if before["password"] != after["password"] {
+            lines.append("密码 \(text(before["password"]))→\(text(after["password"]))")
+        }
+        if before["remark"] != after["remark"] {
+            lines.append("备注 \(text(before["remark"]))→\(text(after["remark"]))")
+        }
+        if before["status"] != after["status"] {
+            lines.append("状态 \(statusText(before["status"]))→\(statusText(after["status"]))")
+        }
+        if before["deleted"] != after["deleted"] {
+            lines.append(after["deleted"] == "true" ? "移入回收站" : "从回收站恢复")
+        }
+        if before["media"] != after["media"] {
+            let old = Set((before["media"] ?? "").split(separator: "|").map(String.init))
+            let new = Set((after["media"] ?? "").split(separator: "|").map(String.init))
+            if old.isEmpty && !new.isEmpty {
+                lines.append("新增实拍媒体 \(new.count) 个")
+            } else if !old.isEmpty && new.isEmpty {
+                lines.append("删除全部实拍媒体（\(old.count) 个）")
+            } else {
+                lines.append("实拍媒体 \(old.count) 个→\(new.count) 个")
+            }
+        }
+        return lines
+    }
 }
 
 /// “仅删本地”墓碑：记录用户明确从本机删除、但服务器仍保留的房源。
@@ -1031,6 +1154,7 @@ final class HouseAutoSyncCoordinator: ObservableObject {
     func syncNowIfPossible() {
         guard !running else { pendingSSE = true; return }
         guard HouseServerMode.ready else { return }
+        guard !SyncTaskCenter.shared.hasPausedAutoSync() else { return }
         guard !HouseSyncEngine.shared.busy else { pendingSSE = true; return }
         running = true
         Task { @MainActor in

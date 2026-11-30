@@ -49,6 +49,8 @@ struct DownloadedMedia {
 struct MediaDownloadResult {
     let files: [DownloadedMedia]
     let failedFiles: [String]
+    /// b55：用户中途暂停，未列出的文件留到下次继续，不当作失败。
+    var paused: Bool = false
 }
 
 struct RemoteTombstone: Codable, Hashable {
@@ -938,6 +940,7 @@ final class HouseRemoteClient {
     /// 服务器模式回补本地缺失媒体：按本地记录名单逐个从服务器下载落盘，已存在的跳过；
     /// 单个缺失跳过不中断整批。返回本次新落盘的文件及失败名单，供任务中心结算。
     func downloadMissingMedia(roomKey: String, records: [(fileName: String, kind: String)],
+                              shouldPause: (() -> Bool)? = nil,
                               onProgress: ((Int, Int, String) -> Void)? = nil) async -> MediaDownloadResult {
         let existing = Set(MediaStore.existingFileNames(roomKey: roomKey).map { MediaNaming.canonicalKey($0) })
         var done: [DownloadedMedia] = []
@@ -948,6 +951,9 @@ final class HouseRemoteClient {
         try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmpDir) }
         for (idx, record) in records.enumerated() {
+            if shouldPause?() == true {
+                return MediaDownloadResult(files: done, failedFiles: failed, paused: true)
+            }
             defer { onProgress?(idx + 1, records.count, record.fileName) }
             let name = record.fileName
             let lower = name.lowercased()
