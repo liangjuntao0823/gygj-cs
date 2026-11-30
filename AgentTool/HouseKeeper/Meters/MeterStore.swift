@@ -1113,12 +1113,17 @@ final class NotifyHub: ObservableObject {
         lastBindMeterSync = nil
         defer { busy = false }
         let oldToken = token ?? ""
-        let tenantToken = (oldToken.isEmpty ? (MeterCloudSync.persistedToken() ?? "") : "")
+        // b58：已接入服务器的账号，优先用租户持久令牌；旧的 nt_ 通知令牌可能已被
+        // 服务器删档/换绑，继续优先发它会被当成“无有效登录”，再退回授权码就报
+        // invalid_code。这里先选租户令牌，老的 nt_ 仅在没有租户令牌时兜底。
+        let tenantToken = (MeterCloudSync.persistedToken() ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let bearer = !tenantToken.isEmpty ? tenantToken : oldToken
         let fallbackCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
         let body: [String: Any] = [
-            "code": fallbackCode.isEmpty && tenantToken.isEmpty
-                ? cachedEnrollCode().trimmingCharacters(in: .whitespacesAndNewlines)
-                : fallbackCode,
+            "code": bearer.isEmpty
+                ? (fallbackCode.isEmpty ? cachedEnrollCode() : fallbackCode)
+                : "",
             "username": inputName.trimmingCharacters(in: .whitespacesAndNewlines),
             "barkKey": barkText.trimmingCharacters(in: .whitespacesAndNewlines),
             "deviceName": deviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -1131,12 +1136,13 @@ final class NotifyHub: ObservableObject {
             var obj: NotifyHubResponse
             do {
                 obj = try await request("register", method: "POST", body: body,
-                                        bearer: tenantToken.isEmpty ? nil : tenantToken)
-            } catch let e as NSError where e.code == 401 && !oldToken.isEmpty {
-                // 本机还留着旧通知令牌、但服务器已删档/换绑：自动回退到账号持久令牌重新建档，
-                // 不能把「令牌码不对」直接甩给用户（此时页面上已经没有任何输入入口）。
-                guard let tenant = MeterCloudSync.persistedToken(), !tenant.isEmpty else { throw e }
-                obj = try await request("register", method: "POST", body: body, bearer: tenant)
+                                        bearer: bearer)
+            } catch let e as NSError where (e.code == 401 || e.code == 403)
+                && !tenantToken.isEmpty && bearer != tenantToken {
+                // 旧通知令牌失效时，强制回到租户持久令牌重新建档，不能把
+                // “授权码不正确”甩给已经登录的用户。
+                obj = try await request("register", method: "POST", body: body,
+                                        bearer: tenantToken)
             }
             applyProfile(obj)
             if !fallbackCode.isEmpty { rememberEnrollCode(fallbackCode) }

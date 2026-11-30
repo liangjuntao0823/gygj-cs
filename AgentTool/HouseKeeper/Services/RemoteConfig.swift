@@ -75,6 +75,31 @@ enum RemoteConfig {
         /// 第三方签名平台安装页（填了才出现「去安装页」按钮）
         var installPageURL: String?
         var sha256: String?
+
+        /// 服务端历史配置里 notes 可能是字符串，App 端模型是字符串数组；
+        /// 直接合成 Decodable 会抛“格式不正确”，导致整次检查更新失败。两种都接受。
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            latestVersion = try c.decodeIfPresent(String.self, forKey: .latestVersion)
+            latestBuild = try c.decodeIfPresent(Int.self, forKey: .latestBuild)
+            releasedAt = try c.decodeIfPresent(String.self, forKey: .releasedAt)
+            sizeBytes = try c.decodeIfPresent(Int.self, forKey: .sizeBytes)
+            objectKey = try c.decodeIfPresent(String.self, forKey: .objectKey)
+            downloadURL = try c.decodeIfPresent(String.self, forKey: .downloadURL)
+            installPageURL = try c.decodeIfPresent(String.self, forKey: .installPageURL)
+            sha256 = try c.decodeIfPresent(String.self, forKey: .sha256)
+            if let arr = try? c.decodeIfPresent([String].self, forKey: .notes) {
+                notes = arr
+            } else if let one = try? c.decodeIfPresent(String.self, forKey: .notes),
+                      let text = one?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !text.isEmpty {
+                notes = [text]
+            } else {
+                notes = nil
+            }
+        }
+
+        init() {}
     }
 
     private static var _current = Payload()
