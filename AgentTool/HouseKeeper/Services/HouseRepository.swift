@@ -228,7 +228,7 @@ final class HouseRepository {
         do {
             let result = try await pull(taskID: taskID, resumeKeys: resumeKeys) { done, total, roomKey in
                 SyncTaskCenter.shared.advance(id: taskID, done: done, total: total,
-                                              note: resultPausedLabel(done: done, total: total, roomKey: roomKey),
+                                              note: self.resultPausedLabel(done: done, total: total, roomKey: roomKey),
                                               detail: "已同步 \(done)/\(total) 套（账本+媒体）")
             }
             if result.paused {
