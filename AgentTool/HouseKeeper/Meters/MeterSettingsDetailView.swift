@@ -974,7 +974,7 @@ struct CloudPushSettingsView: View {
                         Text("·")
                             .font(.system(size: 9))
                             .foregroundStyle(.secondary)
-                        Text("\(event.at ?? "") · \(moduleLabel(event.module)) · \(deliverySummary(event))")
+                        Text("\(event.at ?? "") · \(moduleLabel(event.module))")
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -992,7 +992,7 @@ struct CloudPushSettingsView: View {
         } header: {
             Text("最近投递")
         } footer: {
-            Text("三条通道共用一个投递记录；胶囊标签就是来源通道。旧记录没有通道字段时按历史状态推断，显示“未知通道”。")
+            Text("三条通道共用一个投递记录；左侧胶囊是来源通道，右侧是整体送达状态。旧记录没有通道字段时按历史状态推断，显示“未知通道”。")
         }
     }
 
@@ -1013,20 +1013,6 @@ struct CloudPushSettingsView: View {
         }
         return [NotifyHubEventChannel(key: "unknown", name: "未知通道", ok: nil,
                                       status: event.status, error: nil, sent: nil, total: nil)]
-    }
-
-    private func deliverySummary(_ event: NotifyHubEvent) -> String {
-        var parts: [String] = []
-        for channel in deliveryChannels(event) {
-            if channel.key == "bark" {
-                parts.append("BARK \(channel.sent ?? event.sent ?? 0)/\(channel.total ?? event.total ?? 0)")
-            } else if channel.key == "unknown" {
-                parts.append("未知通道")
-            } else {
-                parts.append("\(channel.displayName)\(channel.ok == true ? "成功" : "失败")")
-            }
-        }
-        return parts.joined(separator: " · ")
     }
 
     private func deliveryStatusLabel(_ status: String?) -> String {
