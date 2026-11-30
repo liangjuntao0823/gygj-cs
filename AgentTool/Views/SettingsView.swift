@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import SwiftData
 import UniformTypeIdentifiers
 import PhotosUI
@@ -3474,6 +3475,296 @@ struct AdminOpsSettingsPage: View {
     }
 }
 
+
+// MARK: - 企业微信推送（自建中继）
+
+struct WeComPushSettingsView: View {
+    @ObservedObject private var hub = NotifyHub.shared
+    @State private var userId = ""
+    @State private var loaded = false
+    @State private var busy = false
+    @State private var message: String?
+    @State private var qr: NotifyHubWeComQR?
+    @State private var showQR = false
+
+    private let modules: [(key: String, name: String, icon: String)] = [
+        ("system", "系统通知", "gearshape.fill"),
+        ("meter", "电表告警", "bolt.fill"),
+        ("house", "房源动态", "building.2.fill"),
+        ("todo", "待办提醒", "checklist"),
+        ("business", "经营提醒", "calendar.badge.clock"),
+    ]
+
+    var body: some View {
+        Form {
+            Section {
+                HStack {
+                    Label("后台通道", systemImage: "server.rack")
+                    Spacer()
+                    Text(hub.wecomGlobalEnabled ? "已开启" : "未开启")
+                        .font(.caption)
+                        .foregroundStyle(hub.wecomGlobalEnabled ? Color.green : Color.red)
+                }
+                Toggle(isOn: Binding(
+                    get: { hub.wecomEnabled },
+                    set: { on in
+                        if on && hub.wecomUserId.isEmpty {
+                            message = "先在下方填写企业微信 UserID，再打开开关"
+                            return
+                        }
+                        Task { await save(enabled: on) }
+                    }
+                )) {
+                    Label("启用企业微信推送", systemImage: "building.2.crop.circle.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                }
+                .disabled(!hub.isBound || busy)
+
+                HStack(spacing: 10) {
+                    TextField("企业微信 UserID", text: $userId)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Button {
+                        Task { await connect() }
+                    } label: {
+                        if busy { ProgressView() } else { Text("接入") }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(busy || !hub.isBound)
+                }
+
+                if !hub.wecomUserId.isEmpty {
+                    HStack {
+                        Text("已接入")
+                        Spacer()
+                        Text(hub.wecomUserId)
+                            .font(.system(size: 13, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    Button {
+                        Task { await test() }
+                    } label: {
+                        HStack { Text("发送企业微信测试"); Spacer() }
+                    }
+                    .disabled(busy || !hub.wecomEnabled)
+                }
+
+                if let message, !message.isEmpty {
+                    Text(message)
+                        .font(.footnote)
+                        .foregroundStyle(message.contains("成功") ? Color.green : Color.red)
+                }
+                if !hub.wecomLastError.isEmpty {
+                    Text(hub.wecomLastError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            } header: {
+                Text("接入")
+            } footer: {
+                Text("App 只填企业微信通讯录里的成员 UserID；企业 ID、AgentId、Secret 都由管理员在后台维护。打开本开关就推送，关闭就停止，不受 BARK 总开关影响。")
+            }
+
+            Section {
+                ForEach(modules.indices, id: \.self) { index in
+                    let item = modules[index]
+                    Toggle(isOn: Binding(
+                        get: { hub.wecomModuleEnabled(item.key) },
+                        set: { on in
+                            Task { await saveModules([item.key: on]) }
+                        }
+                    )) {
+                        Label(item.name, systemImage: item.icon)
+                            .font(.system(size: 14))
+                    }
+                    .disabled(!hub.isBound || busy || hub.wecomUserId.isEmpty)
+                }
+            } header: {
+                Text("板块通知")
+            } footer: {
+                Text("只控制企业微信这一条通道。BARK 和微信公众号的板块开关仍在上一级页面；三者互不覆盖。")
+            }
+
+            Section {
+                Button {
+                    Task { await openQR(show: true) }
+                } label: {
+                    Label("查看最新微信关注码", systemImage: "qrcode")
+                }
+                .disabled(busy || !hub.isBound)
+                if let qr, qr.message != nil {
+                    Text(qr.message ?? "").font(.caption).foregroundStyle(.red)
+                }
+            } header: {
+                Text("关注码")
+            } footer: {
+                Text("企业微信不能通过接口自动生成邀请二维码；管理员在后台「微信插件 → 邀请关注」下载后上传，App 接入成功会自动弹出。二维码约 7 天有效，过期需管理员重新上传。")
+            }
+        }
+        .navigationTitle("企业微信推送")
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            guard !loaded else { return }
+            loaded = true
+            await hub.fetchWeComSettings()
+            if userId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                userId = hub.wecomUserId
+            }
+        }
+        .onChange(of: hub.wecom.userId) { _, newValue in
+            let v = (newValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if userId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !v.isEmpty {
+                userId = v
+            }
+        }
+        .sheet(isPresented: $showQR) {
+            WeComQRCodeSheet(qr: qr)
+        }
+    }
+
+    private func connect() async {
+        let id = userId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty else {
+            message = "请先填写企业微信 UserID"
+            return
+        }
+        busy = true
+        message = nil
+        let err = await hub.saveWeComSettings(enabled: true, userId: id)
+        busy = false
+        if let err {
+            message = "接入失败：\(err)"
+            return
+        }
+        message = hub.wecomGlobalEnabled ? "接入成功，正在打开关注码" : "已保存；后台还没开启企业微信通道"
+        await openQR(show: true)
+    }
+
+    private func save(enabled: Bool) async {
+        busy = true
+        message = nil
+        let err = await hub.saveWeComSettings(enabled: enabled)
+        busy = false
+        if let err {
+            message = "保存失败：\(err)"
+        } else {
+            message = enabled ? "已开启企业微信推送" : "已关闭企业微信推送"
+        }
+    }
+
+    private func saveModules(_ mods: [String: Bool]) async {
+        busy = true
+        let err = await hub.saveWeComSettings(modules: mods)
+        busy = false
+        if let err { message = "保存失败：\(err)" }
+    }
+
+    private func test() async {
+        busy = true
+        message = "发送中…"
+        let result = await hub.testWeCom()
+        busy = false
+        message = result ?? "已发送"
+    }
+
+    private func openQR(show: Bool) async {
+        busy = true
+        let result = await hub.fetchWeComQR()
+        busy = false
+        qr = result
+        if let msg = result.message, !msg.isEmpty {
+            message = msg
+            return
+        }
+        if show { showQR = true }
+    }
+}
+
+struct WeComQRCodeSheet: View {
+    let qr: NotifyHubWeComQR?
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 16) {
+                if let image = decodedImage {
+                    Image(uiImage: image)
+                        .interpolation(.none)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: 280, maxHeight: 280)
+                        .padding(8)
+                        .background(Color.white)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                } else if let urlString = qr?.url, let url = URL(string: urlString) {
+                    AsyncImage(url: url) { phase in
+                        switch phase {
+                        case .success(let image):
+                            image.resizable().scaledToFit().frame(maxWidth: 280, maxHeight: 280)
+                        case .failure:
+                            placeholder
+                        default:
+                            ProgressView()
+                        }
+                    }
+                } else {
+                    placeholder
+                }
+
+                Text("用微信扫一扫关注「企业微信」插件，才能收到公寓管家的企业微信消息。")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+
+                Text("二维码约 7 天有效；过期或扫不出来，请在后台「企业微信通道」重新上传。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+
+                if let updated = qr?.updatedAt, !updated.isEmpty {
+                    Text("更新于 \(updated)")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            .padding(.top, 24)
+            .navigationTitle("微信关注码")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private var decodedImage: UIImage? {
+        guard let dataURL = qr?.data, !dataURL.isEmpty else { return nil }
+        let base64: String
+        if let comma = dataURL.firstIndex(of: ",") {
+            base64 = String(dataURL[dataURL.index(after: comma)...])
+        } else {
+            base64 = dataURL
+        }
+        guard let data = Data(base64Encoded: base64) else { return nil }
+        return UIImage(data: data)
+    }
+
+    private var placeholder: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "qrcode")
+                .font(.system(size: 76))
+                .foregroundStyle(.secondary)
+            Text(qr?.message ?? "后台还没有上传关注码")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: 280, minHeight: 200)
+    }
+}
 
 // MARK: - b41 微信公众号推送（Server酱 / PushPlus / WxPusher / 喵提醒）
 

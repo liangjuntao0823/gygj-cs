@@ -10,6 +10,7 @@
 - 边界（用户既定口径）：
     * meter-watch（8082，本服务）：允许 start / restart / stop。
     * bark-server（8081，v2.4.0）：只读展示状态，不提供启停/重启。
+    * wecom-push（8090，企业微信中继）：允许 start / restart / stop。
     * jianli-majiang（8878）：后台完全不出现，不读取也不操作。
 - 所有控制动作写入审计记录（内存环形表），供后台「操作日志」查看。
 """
@@ -35,6 +36,11 @@ SERVICES: dict[str, dict[str, Any]] = {
         "display": "bark-server（自建推送 · 8081）",
         "can_control": False,
         "desc": "APNs 投递层，v2.4.0 锁定版本，仅展示状态",
+    },
+    "wecom-push.service": {
+        "display": "wecom-push（企业微信中继 · 8090）",
+        "can_control": True,
+        "desc": "企业微信应用消息中继；后台「推送通道」里的企微配置和测试都经过它",
     },
 }
 

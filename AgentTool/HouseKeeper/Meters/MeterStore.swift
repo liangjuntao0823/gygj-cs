@@ -766,6 +766,27 @@ struct NotifyHubPrefs: Codable, Equatable {
     var wechatModules: [String: Bool]?
 }
 
+/// 企业微信通道（自建中继）。App 只保存 UserID 和板块开关，不接触 corpid/secret。
+struct NotifyHubWeCom: Codable, Equatable {
+    var enabled: Bool? = nil
+    var userId: String? = nil
+    var modules: [String: Bool]? = nil
+    var verifiedAt: String? = nil
+    var lastOkAt: String? = nil
+    var lastError: String? = nil
+    var globalEnabled: Bool? = nil
+    var channelConfigured: Bool? = nil
+    var followQrAvailable: Bool? = nil
+    var followQrUpdatedAt: String? = nil
+}
+
+struct NotifyHubWeComQR: Codable, Equatable {
+    var data: String? = nil
+    var url: String? = nil
+    var updatedAt: String? = nil
+    var message: String? = nil
+}
+
 struct MeterTemplate: Codable, Equatable {
     var title: String
     var subtitle: String
@@ -794,6 +815,7 @@ private struct NotifyHubResponse: Codable {
     let sent: Int?
     let total: Int?
     let wechat: NotifyHubWechatResult?
+    let wecom: NotifyHubWeCom?
 }
 
 private struct NotifyHubWechatResult: Codable {
@@ -839,6 +861,8 @@ final class NotifyHub: ObservableObject {
     @Published var lastBindMeterSync: Bool?
     @Published var wechatSettings = WeChatPushSettings()
     @Published var wechatLastError = ""
+    @Published var wecom = NotifyHubWeCom()
+    @Published var wecomLastError = ""
 
     private let defaults = UserDefaults.standard
     private init() {
@@ -860,6 +884,12 @@ final class NotifyHub: ObservableObject {
     var houseWechatModuleEnabled: Bool { prefs.wechatModules?["house"] ?? true }
     var todoWechatModuleEnabled: Bool { prefs.wechatModules?["todo"] ?? true }
     var businessWechatModuleEnabled: Bool { prefs.wechatModules?["business"] ?? true }
+
+    var wecomEnabled: Bool { wecom.enabled ?? false }
+    var wecomUserId: String { (wecom.userId ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+    var wecomGlobalEnabled: Bool { wecom.globalEnabled ?? false }
+    var wecomReady: Bool { wecomGlobalEnabled && wecomEnabled && !wecomUserId.isEmpty }
+    func wecomModuleEnabled(_ key: String) -> Bool { wecom.modules?[key] ?? true }
 
     /// 微信公众号总开关 + 至少一个启用渠道；用于判断“只开微信”的板块能否真正远程送达。
     var wechatReady: Bool {
@@ -914,6 +944,11 @@ final class NotifyHub: ObservableObject {
         case "device_limit": return "该账号绑定设备数已达上限（10 台）"
         case "too_many_attempts": return "失败次数过多，请 10 分钟后再试"
         case "unauthorized": return "登录已失效，请重新绑定"
+        case "wecom_user_id_required": return "先填写企业微信 UserID"
+        case "bad_wecom_user_id": return "UserID 不能包含空格或竖线"
+        case "global_disabled": return "后台还没有开启企业微信通道，请联系管理员"
+        case "wecom_disabled": return "企业微信开关未打开"
+        case "qr_not_uploaded": return "后台还没有上传微信关注码"
         case "unsupported_action": return "不支持的设备操作"
         default:
             let r = raw.isEmpty ? "服务器错误" : raw
@@ -970,6 +1005,7 @@ final class NotifyHub: ObservableObject {
             role = newRole
         }
         if let p = obj.prefs { prefs = p }
+        if let w = obj.wecom { wecom = w }
         if let d = obj.devices { devices = d }
         if let e = obj.events { events = e }
         defaults.set(Date(), forKey: NotifyHubConfig.lastSyncKey)
@@ -1011,6 +1047,93 @@ final class NotifyHub: ObservableObject {
                           userInfo: [NSLocalizedDescriptionKey: String(describing: obj["error"] ?? obj["reason"] ?? "保存失败")])
         }
         return obj
+    }
+
+    // MARK: 企业微信推送（自建中继）
+    private func applyWeCom(_ obj: [String: Any]) {
+        var w = NotifyHubWeCom()
+        w.enabled = obj["enabled"] as? Bool
+        w.userId = obj["userId"] as? String
+        w.verifiedAt = obj["verifiedAt"] as? String
+        w.lastOkAt = obj["lastOkAt"] as? String
+        w.lastError = obj["lastError"] as? String
+        w.globalEnabled = obj["globalEnabled"] as? Bool
+        w.channelConfigured = obj["channelConfigured"] as? Bool
+        w.followQrAvailable = obj["followQrAvailable"] as? Bool
+        w.followQrUpdatedAt = obj["followQrUpdatedAt"] as? String
+        if let raw = obj["modules"] as? [String: Any] {
+            var mods: [String: Bool] = [:]
+            for (k, v) in raw { mods[k] = (v as? Bool) ?? true }
+            w.modules = mods
+        }
+        wecom = w
+    }
+
+    @MainActor
+    func fetchWeComSettings() async {
+        guard isBound else { return }
+        do {
+            let obj = try await requestRaw("wecom", method: "GET")
+            applyWeCom(obj)
+            wecomLastError = ""
+        } catch {
+            wecomLastError = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    func saveWeComSettings(enabled: Bool? = nil, userId: String? = nil,
+                           modules: [String: Bool]? = nil) async -> String? {
+        guard isBound else { return "请先在「远程推送」绑定账号" }
+        busy = true; defer { busy = false }
+        var body: [String: Any] = [:]
+        if let enabled { body["enabled"] = enabled }
+        if let userId { body["userId"] = userId.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if let modules, !modules.isEmpty { body["modules"] = modules }
+        guard !body.isEmpty else { return nil }
+        do {
+            let obj = try await requestRaw("wecom", method: "POST", body: body)
+            applyWeCom(obj)
+            wecomLastError = ""
+            return nil
+        } catch {
+            wecomLastError = error.localizedDescription
+            return error.localizedDescription
+        }
+    }
+
+    @MainActor
+    func testWeCom() async -> String? {
+        guard isBound else { return "请先在「远程推送」绑定账号" }
+        busy = true; defer { busy = false }
+        do {
+            let obj = try await requestRaw("wecom/test", method: "POST", body: [:])
+            await fetchWeComSettings()
+            if obj["ok"] as? Bool == true {
+                return "已发送，请到微信「企业微信」会话查看"
+            }
+            return (obj["message"] as? String) ?? (obj["error"] as? String) ?? "发送失败"
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    @MainActor
+    func fetchWeComQR() async -> NotifyHubWeComQR {
+        guard isBound else { return NotifyHubWeComQR(message: "请先绑定推送账号") }
+        do {
+            let obj = try await requestRaw("wecom/qr", method: "GET")
+            if obj["ok"] as? Bool == false {
+                return NotifyHubWeComQR(
+                    message: (obj["message"] as? String) ?? (obj["error"] as? String) ?? "关注码获取失败")
+            }
+            return NotifyHubWeComQR(data: obj["data"] as? String,
+                                    url: obj["url"] as? String,
+                                    updatedAt: obj["updatedAt"] as? String,
+                                    message: nil)
+        } catch {
+            return NotifyHubWeComQR(message: error.localizedDescription)
+        }
     }
 
     @MainActor
@@ -1222,9 +1345,14 @@ final class NotifyHub: ObservableObject {
             let total = obj.total ?? 0
             let sent = obj.sent ?? 0
             let wechatSent = (obj.wechat?.ok == true) ? (obj.wechat?.sent ?? 0) : 0
+            let wecomSent = (obj.wecom?.ok == true)
             if total == 0 {
+                if wecomSent {
+                    await refreshMe()
+                    return "企业微信已发送，请到微信「企业微信」会话查看"
+                }
                 switch obj.reason {
-                case "no_device": return "账号下还没有可用设备，请先绑定本机 Bark"
+                case "no_device": return "账号下还没有可用设备，也没有可用的企业微信通道"
                 case "user_disabled": return "通道总开关已关闭，请先打开开关"
                 case "module_disabled": return "电表模块通知开关已关闭"
                 case "unknown_user": return "服务器未找到该账号，请重新绑定"
@@ -1239,6 +1367,10 @@ final class NotifyHub: ObservableObject {
             if wechatSent > 0 {
                 await refreshMe()
                 return "Bark 未投出（0/\(total)），但微信公众号已投递 \(wechatSent) 个渠道"
+            }
+            if wecomSent {
+                await refreshMe()
+                return "Bark 未投出（0/\(total)），但企业微信已发送"
             }
             await refreshMe()
             return "投递失败（0/\(total)），请检查手机 Bark App 的服务器配置与通知权限"
@@ -1390,6 +1522,8 @@ final class NotifyHub: ObservableObject {
         devices = []
         events = []
         prefs = NotifyHubPrefs(enabled: true, modules: ["meter": true])
+        wecom = NotifyHubWeCom()
+        wecomLastError = ""
         statusText = nil
     }
 }

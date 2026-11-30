@@ -334,6 +334,30 @@ def route_request(handler: Any, method: str, path: str, admin: Any) -> bool:
         res = admin.push.save_settings(body)
         _send_json(handler, 200 if res.get("ok") else 400, res)
         return True
+    if path == PREFIX + "/api/push/wecom" and method == "GET":
+        _send_json(handler, 200, admin.push.wecom_info())
+        return True
+    if path == PREFIX + "/api/push/wecom" and method == "POST":
+        body = _read_body(handler)
+        res = admin.push.save_wecom(body)
+        _send_json(handler, 200 if res.get("ok") else 400, res)
+        return True
+    if path == PREFIX + "/api/push/wecom/qr" and method == "GET":
+        res = admin.push.wecom_qr()
+        _send_json(handler, 200 if res.get("ok") else 404, res)
+        return True
+    if path == PREFIX + "/api/push/wecom/test" and method == "POST":
+        body = _read_body(handler)
+        res = admin.push.wecom_test(body)
+        _send_json(handler, 200 if res.get("ok") else 400, res)
+        return True
+    if path.startswith(PREFIX + "/api/push/wecom/users/") and method == "POST":
+        token = urllib.parse.unquote(path[len(PREFIX + "/api/push/wecom/users/"):].strip("/"))
+        body = _read_body(handler)
+        res = admin.push.set_wecom_user(token, body)
+        _send_json(handler, 200 if res.get("ok") else 400, res)
+        return True
+
     if path == PREFIX + "/api/push/reminders" and method == "GET":
         q = urllib.parse.parse_qs(urllib.parse.urlparse(handler.path).query)
         module = str((q.get("module") or ["todo"])[0])[:20]

@@ -175,6 +175,8 @@ class PushConsole:
                 "modules": user_modules,
                 "houseAccess": bool(house_access),
                 "hasTenant": bool(tenant),
+                "wecom": (hub._wecom_user_cfg(user)
+                          if hub is not None and hasattr(hub, "_wecom_user_cfg") else {}),
                 "devices": devices,
                 "devicesCount": len(devices),
                 "updatedAt": str(user.get("updated_at") or ""),
@@ -211,6 +213,10 @@ class PushConsole:
                 "devices": total_devices,
                 "enabledUsers": sum(1 for x in items if x["enabled"]),
                 "houseUsers": sum(1 for x in items if x["houseAccess"]),
+                "wecomUsers": sum(1 for x in items
+                                  if isinstance(x.get("wecom"), dict)
+                                  and x["wecom"].get("enabled")
+                                  and x["wecom"].get("userId")),
                 "moduleDevices": module_counts,
             },
             "users": items,
@@ -475,6 +481,99 @@ class PushConsole:
             return {"ok": False, "error": "notify_hub_unavailable"}
         return self.hub.send_backup_notice(item, test=test)
 
+
+    # ---- 企业微信通道（后台集中管理）----
+    def wecom_info(self) -> dict[str, Any]:
+        if self.hub is None:
+            return {"ok": False, "error": "notify_hub_unavailable"}
+        doc = self.hub.store.doc()
+        raw = self.hub._admin_push(doc).get("wecom") or {}
+        relay = self.hub.wecom_relay_status()
+        users: list[dict[str, Any]] = []
+        for token, user in (doc.get("users") or {}).items():
+            if not isinstance(user, dict):
+                continue
+            cfg = self.hub._wecom_user_cfg(user)
+            users.append({
+                "userToken": str(token),
+                "tokenMasked": _mask(str(token)),
+                "username": str(user.get("username") or ""),
+                "role": _role(user),
+                **cfg,
+            })
+        users.sort(key=lambda x: (not x.get("enabled"), x.get("username") or ""))
+        return {
+            "ok": True,
+            "settings": {
+                "enabled": bool(raw.get("enabled")),
+                "relayUrl": str(raw.get("relayUrl") or ""),
+                "followQrUrl": str(raw.get("followQrUrl") or ""),
+                "followQrAvailable": bool(str(raw.get("followQrData") or "").strip()
+                                          or str(raw.get("followQrUrl") or "").strip()),
+                "followQrUpdatedAt": str(raw.get("followQrUpdatedAt") or ""),
+            },
+            "relay": relay,
+            "users": users,
+            "modules": [{"key": k, "name": v} for k, v in (
+                ("system", "系统通知"), ("meter", "电表告警"), ("house", "房源动态"),
+                ("todo", "待办提醒"), ("business", "经营提醒"))],
+        }
+
+    def save_wecom(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.hub is None:
+            return {"ok": False, "error": "notify_hub_unavailable"}
+        if not isinstance(payload, dict):
+            return {"ok": False, "error": "bad_request"}
+        global_in: dict[str, Any] = {}
+        for key in ("enabled", "relayUrl", "followQrUrl"):
+            if key in payload:
+                global_in[key] = payload[key]
+        if "followQrData" in payload:
+            qr_data = str(payload.get("followQrData") or "")
+            if qr_data and not qr_data.startswith("data:image/"):
+                return {"ok": False, "error": "bad_qr_image"}
+            if len(qr_data) > 3_000_000:
+                return {"ok": False, "error": "qr_image_too_large"}
+            global_in["followQrData"] = qr_data
+            global_in["followQrUpdatedAt"] = (time.strftime("%Y-%m-%d %H:%M:%S")
+                                              if qr_data else "")
+        if global_in:
+            res = self.hub.set_admin_settings({"wecom": global_in})
+            if not res.get("ok"):
+                return {"ok": False, "error": "save_failed", "detail": res}
+        relay_res: dict[str, Any] = {}
+        relay_in = payload.get("relay")
+        if isinstance(relay_in, dict) and any(str(v or "").strip() for v in relay_in.values()):
+            relay_payload = {}
+            for key in ("corpid", "agentid", "secret", "touser"):
+                if key in relay_in:
+                    relay_payload[key] = str(relay_in.get(key) or "").strip()
+            relay_res = self.hub.wecom_relay_config(relay_payload)
+            if not relay_res.get("ok"):
+                return {"ok": False, "error": "relay_config_failed",
+                        "message": relay_res.get("error") or relay_res.get("message") or "企微中继配置失败",
+                        "relay": relay_res}
+        return {"ok": True, "relay": relay_res or self.hub.wecom_relay_status(),
+                "info": self.wecom_info()}
+
+    def wecom_qr(self) -> dict[str, Any]:
+        if self.hub is None:
+            return {"ok": False, "error": "notify_hub_unavailable"}
+        return self.hub.wecom_qr()
+
+    def wecom_test(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.hub is None:
+            return {"ok": False, "error": "notify_hub_unavailable"}
+        user_token = str((payload or {}).get("userToken") or "").strip()
+        if user_token:
+            return self.hub.test_wecom(user_token)
+        touser = str((payload or {}).get("touser") or "").strip()
+        return self.hub.wecom_relay_test(touser=touser)
+
+    def set_wecom_user(self, token: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.hub is None:
+            return {"ok": False, "error": "notify_hub_unavailable"}
+        return self.hub.set_wecom(str(token or ""), payload)
 
     # ---- b41：全局事件文案 / Bark 分组图标 / 指定设备通知 ----
     def settings(self) -> dict[str, Any]:

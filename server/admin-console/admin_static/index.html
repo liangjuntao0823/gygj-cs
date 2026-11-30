@@ -71,6 +71,8 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
 .device-name{font-weight:600}
 .hint-box{background:#f8fafc;border:1px dashed #cbd5e1;border-radius:10px;padding:10px 12px;font-size:12px;line-height:1.8;color:var(--txt)}
 .hint-box code{background:#eef2f7;border-radius:5px;padding:1px 5px;margin:0 3px;font-family:ui-monospace,Menlo,Consolas,monospace}
+.qr-preview{margin-top:10px;display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.qr-preview img{width:150px;height:150px;object-fit:contain;border:1px solid var(--line);border-radius:10px;background:#fff;padding:6px}
 .tpl-box{border:1px solid var(--line);border-radius:10px;padding:12px;margin-top:10px;background:#fbfcfe}
 .tpl-head{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:6px}
 .tpl-head h3{font-size:14px;margin:0}
@@ -159,7 +161,7 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
     <div class="tabs">
       <button class="on" data-tab="sys">服务器</button>
       <button data-tab="meter">电表值守</button>
-      <button data-tab="push">推送中心</button>
+      <button data-tab="push">推送通道</button>
       <button data-tab="users">用户管理</button>
       <button data-tab="target">定向推送</button>
       <button data-tab="house">房源管理</button>
@@ -224,6 +226,53 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
         <h2>业务板块</h2>
         <p class="subtitle" style="margin-bottom:10px">接入通知中心的所有板块；用户/设备可分别控制接收范围。房源板块准入关闭后，即使这里开启也不推送。</p>
         <div class="row" id="push-modules"></div>
+      </div>
+      <div class="card" id="wecom-card">
+        <div class="row" style="justify-content:space-between">
+          <div>
+            <h2 style="margin:0">企业微信通道</h2>
+            <p class="subtitle" style="margin:4px 0 0">自建中继统一管理；App 只填 UserID 接入，不接触 Secret。</p>
+          </div>
+          <button class="ghost" id="wecom-refresh">刷新状态</button>
+        </div>
+        <div id="wecom-status" class="hint-box" style="margin-top:10px">加载中…</div>
+        <div class="row" style="margin-top:10px">
+          <label>通道总开关 <select id="wecom-enabled">
+            <option value="0">关闭</option><option value="1">开启</option>
+          </select></label>
+          <label>中继地址 <input id="wecom-relay-url" placeholder="http://127.0.0.1:8090" style="width:240px"></label>
+        </div>
+        <div class="row" style="margin-top:8px">
+          <label>企业 ID <input id="wecom-corpid" placeholder="已保存则留空" style="width:200px"></label>
+          <label>AgentId <input id="wecom-agentid" placeholder="应用 AgentId" style="width:150px"></label>
+          <label>Secret <input id="wecom-secret" type="password" placeholder="不填＝保留" style="width:220px"></label>
+          <label>默认接收人 <input id="wecom-touser" placeholder="可选，后台测试用" style="width:180px"></label>
+        </div>
+        <div class="row" style="margin-top:8px">
+          <button id="wecom-save">保存并验证</button>
+          <button class="ghost" id="wecom-test">发送测试</button>
+          <span id="wecom-test-result" class="subtitle"></span>
+        </div>
+        <div style="border-top:1px solid var(--line);margin:14px 0 10px"></div>
+        <h3 style="font-size:14px;margin-bottom:6px">微信关注码</h3>
+        <p class="subtitle" style="margin-bottom:8px">企业微信「微信插件 → 邀请关注」里下载二维码，上传到这里；App 接入成功后会弹出最新码。二维码约 7 天有效，过期请重新上传。</p>
+        <div class="row">
+          <input id="wecom-qr-file" type="file" accept="image/*">
+          <button id="wecom-qr-upload">上传关注码</button>
+          <button class="ghost" id="wecom-qr-clear">清除</button>
+          <span id="wecom-qr-info" class="subtitle"></span>
+        </div>
+        <div id="wecom-qr-preview" class="qr-preview"></div>
+        <div style="border-top:1px solid var(--line);margin:14px 0 10px"></div>
+        <div class="row" style="justify-content:space-between">
+          <h3 style="font-size:14px;margin:0">接入用户</h3>
+          <span class="subtitle">每个账号填自己的企业微信 UserID；房源动态按账号各收各的</span>
+        </div>
+        <div class="table-wrap" style="margin-top:8px">
+          <table id="wecom-users"><thead><tr>
+            <th>App 用户</th><th>企业微信 UserID</th><th>通道开关</th><th>板块</th><th>最近状态</th><th>操作</th>
+          </tr></thead><tbody></tbody></table>
+        </div>
       </div>
       <div class="card">
         <div class="row" style="justify-content:space-between">
@@ -474,7 +523,7 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
 
 <script>
 const $=id=>document.getElementById(id);
-let STATE={meta:null, meterTenants:[], houses:[], push:null, houseUsers:[], backup:null, pushSettings:null};
+let STATE={meta:null, meterTenants:[], houses:[], push:null, houseUsers:[], backup:null, pushSettings:null, wecom:null};
 let codeTimer=null;
 function fmtRemain(sec){
   sec=Math.max(0,Math.floor(sec));
@@ -534,7 +583,7 @@ $('btn-pw').onclick=()=>openModal(`<h3>修改密码</h3>
 function enterApp(){
   show('view-app');$('me-name').textContent=STATE.meta.username||'admin';
   loadSys();loadMeter();loadPush();loadHouseUsers();loadHouses();loadUsers();loadTarget();
-  loadPushSettings();loadBoard('business');loadBoard('todo');
+  loadPushSettings();loadBoard('business');loadBoard('todo');loadWeCom();
 }
 
 // ---------- tabs ----------
@@ -547,6 +596,7 @@ document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{
   if(b.dataset.tab==='target')loadTarget();
   if(b.dataset.tab==='config')loadConfig();
   if(b.dataset.tab==='insight')loadInsight();
+  if(b.dataset.tab==='push')loadWeCom();
   if(b.dataset.tab==='business')loadBoard('business');
   if(b.dataset.tab==='todo')loadBoard('todo');
 });
@@ -670,7 +720,8 @@ async function loadPush(){
     <div class="stat"><div class="n">${s.users}</div><div class="l">推送用户</div></div>
     <div class="stat"><div class="n">${s.devices}</div><div class="l">接收设备</div></div>
     <div class="stat"><div class="n">${s.enabledUsers}</div><div class="l">用户总开关开启</div></div>
-    <div class="stat"><div class="n">${s.houseUsers}</div><div class="l">有房源权限</div></div>`;
+    <div class="stat"><div class="n">${s.houseUsers}</div><div class="l">有房源权限</div></div>
+    <div class="stat"><div class="n">${s.wecomUsers||0}</div><div class="l">企业微信已接入</div></div>`;
   $('push-modules').innerHTML=d.modules.map(m=>`<div class="stat"><div class="n">${s.moduleDevices[m.key]||0}</div><div class="l">${m.name} · 实际接收设备</div></div>`).join('');
   const rows=d.users.flatMap((u,ui)=>{
     const userCell=`<td rowspan="${Math.max(1,u.devices.length)}">
@@ -697,12 +748,135 @@ async function loadPush(){
   $('push-users').querySelector('tbody').innerHTML=rows||'<tr><td colspan="6" class="muted">暂无接入用户</td></tr>';
 }
 $('push-refresh').onclick=loadPush;
+$('wecom-refresh').onclick=loadWeCom;
+$('wecom-save').onclick=saveWeCom;
+$('wecom-test').onclick=testWeCom;
+$('wecom-qr-upload').onclick=uploadWeComQR;
+$('wecom-qr-clear').onclick=clearWeComQR;
 $('users-refresh').onclick=()=>loadUsers();
 $('push-settings-refresh').onclick=loadPushSettings;
 $('push-settings-save').onclick=savePushSettings;
 $('push-group-icon-add').onclick=addGroupIcon;
 $('push-send').onclick=sendAdminNotice;
 $('push-send-user').onchange=fillSendDevices;
+
+// ---------- 企业微信通道 ----------
+const WECOM_MODULES=[['system','系统通知'],['meter','电表告警'],['house','房源动态'],['todo','待办提醒'],['business','经营提醒']];
+function wecomModuleName(k){const x=WECOM_MODULES.find(y=>y[0]===k);return x?x[1]:k}
+function wecomChkBoxes(prefix, values){
+  return WECOM_MODULES.map(([k,name])=>`<label class="chk"><input type="checkbox" id="${prefix}-${k}" ${values&&values[k]!==false?'checked':''}>${name}</label>`).join('');
+}
+function readWeComChecks(prefix){
+  const out={};WECOM_MODULES.forEach(([k])=>{const el=$(prefix+'-'+k);if(el)out[k]=el.checked});return out;
+}
+async function loadWeCom(){
+  let d;
+  try{d=await api('/admin/api/push/wecom')}catch(e){$('wecom-status').innerHTML='<span class="muted">读取失败：'+esc(e.message||e)+'</span>';return}
+  STATE.wecom=d;
+  if(!d.ok){$('wecom-status').innerHTML='<span class="muted">读取失败：'+esc(d.error||'未知错误')+'</span>';return}
+  const s=d.settings||{},r=d.relay||{};
+  $('wecom-enabled').value=s.enabled?'1':'0';
+  $('wecom-relay-url').value=s.relayUrl||'';
+  $('wecom-corpid').value='';
+  $('wecom-corpid').placeholder=r.corpid_set?('已保存：'+(r.corpid||'****')):'企业ID';
+  $('wecom-agentid').value=r.agentid||'';
+  $('wecom-touser').value=r.touser||'';
+  $('wecom-secret').value='';
+  const relayTag=r.ok
+    ? `<span class="tag ${r.configured?'g':'a'}">${r.configured?'中继已配置':'中继未配置'}</span>`
+    : `<span class="tag r">中继读取失败</span><span class="muted">${esc(r.message||r.error||'')}</span>`;
+  $('wecom-status').innerHTML=`
+    <div class="row" style="gap:8px">
+      <span class="tag ${s.enabled?'g':'r'}">通道${s.enabled?'开启':'关闭'}</span>
+      ${relayTag}
+      <span class="tag gray">AgentId ${esc(r.agentid||'—')}</span>
+      <span class="tag ${s.followQrAvailable?'g':'gray'}">关注码${s.followQrAvailable?'已上传':'未上传'}</span>
+      <span class="muted">默认接收人：${esc(r.touser||'未设置')}</span>
+    </div>
+    <div class="subtitle" style="margin-top:6px">中继地址：${esc(s.relayUrl||'—')}${r.public_url?' · 公网入口：'+esc(r.public_url):''}</div>`;
+  renderWeComUsers(d.users||[]);
+  loadWeComQR();
+}
+async function loadWeComQR(){
+  const host=$('wecom-qr-preview');
+  const q=await api('/admin/api/push/wecom/qr');
+  if(!q.ok){host.innerHTML='<span class="muted">还没有上传关注码；上传后 App 接入成功会自动弹出。</span>';$('wecom-qr-info').textContent='';return}
+  const src=q.data||q.url||'';
+  host.innerHTML=src?`<img src="${esc(src)}" alt="微信关注码"><span class="subtitle">${esc(q.updatedAt||'')}</span>`:'<span class="muted">关注码为空</span>';
+  $('wecom-qr-info').textContent=q.updatedAt?('更新于 '+q.updatedAt):'';
+}
+function renderWeComUsers(users){
+  $('wecom-users').querySelector('tbody').innerHTML=users.map((u,i)=>{
+    const mods=WECOM_MODULES.map(([k,name])=>`<span class="tag ${u.modules&&u.modules[k]!==false?'g':'gray'}">${name}${u.modules&&u.modules[k]!==false?'✓':'✕'}</span>`).join(' ');
+    const st=u.lastError?`<span class="tag r">失败</span><div class="subtitle">${esc(u.lastError)}</div>`:
+      (u.lastOkAt?`<span class="tag g">已联通</span><div class="subtitle">${esc(u.lastOkAt)}</div>`:
+        (u.userId?'<span class="tag a">待测试</span>':'<span class="tag gray">未接入</span>'));
+    return `<tr>
+      <td><strong>${esc(u.username||'未命名')}</strong><div class="subtitle">${esc(u.tokenMasked||'')}</div></td>
+      <td>${u.userId?`<code>${esc(u.userId)}</code>`:'<span class="muted">未填写</span>'}</td>
+      <td><span class="tag ${u.enabled?'g':'gray'}">${u.enabled?'开':'关'}</span></td>
+      <td>${mods}</td>
+      <td>${st}</td>
+      <td><button class="ghost" onclick="wecomUserSettings(${i})">设置</button>
+        <button class="ghost" onclick="testWeComUser('${esc(u.userToken)}')" ${u.userId?'':'disabled'}>测试</button></td></tr>`;
+  }).join('')||'<tr><td colspan="6" class="muted">暂无接入用户</td></tr>';
+}
+function wecomUserSettings(i){
+  const u=(STATE.wecom&&STATE.wecom.users||[])[i];if(!u)return;
+  openModal(`<h3>${esc(u.username||'未命名')} · 企业微信接入</h3>
+    <div class="field"><label>企业微信 UserID</label><input id="wu-userid" value="${esc(u.userId||'')}" placeholder="企业微信通讯录里的成员账号"></div>
+    <div class="field"><label>通道开关</label><select id="wu-enabled"><option value="1" ${u.enabled?'selected':''}>开启</option><option value="0" ${!u.enabled?'selected':''}>关闭</option></select></div>
+    <div class="field"><label>接收板块</label>${wecomChkBoxes('wu-mod',u.modules)}</div>
+    <p class="subtitle">保存后可在列表点「测试」验证；UserID 填错会显示企业微信返回的具体原因。</p>
+    <div class="row" style="margin-top:12px"><button id="m-ok">保存</button><button class="ghost" onclick="closeModal()">取消</button></div>`,
+    async()=>{
+      const r=await api('/admin/api/push/wecom/users/'+encodeURIComponent(u.userToken),
+        {method:'POST',body:JSON.stringify({userId:$('wu-userid').value.trim(),
+          enabled:$('wu-enabled').value==='1',modules:readWeComChecks('wu-mod')})});
+      closeModal();if(r.ok){loadWeCom();loadPush()}else{alert('失败：'+(r.message||r.error||'未知错误'))}
+    });
+}
+async function saveWeCom(){
+  const relay={corpid:$('wecom-corpid').value.trim(),agentid:$('wecom-agentid').value.trim(),
+               secret:$('wecom-secret').value.trim(),touser:$('wecom-touser').value.trim()};
+  const body={enabled:$('wecom-enabled').value==='1',relayUrl:$('wecom-relay-url').value.trim()};
+  if(Object.values(relay).some(v=>v))body.relay=relay;
+  const r=await api('/admin/api/push/wecom',{method:'POST',body:JSON.stringify(body)});
+  if(r.ok){toast('企业微信配置已保存');loadWeCom()}else{alert('保存失败：'+(r.message||r.error||'未知错误'))}
+}
+async function testWeCom(){
+  $('wecom-test-result').textContent='发送中…';
+  const r=await api('/admin/api/push/wecom/test',{method:'POST',body:JSON.stringify({})});
+  $('wecom-test-result').textContent=r.ok?'已发送，请在微信查看':('失败：'+(r.message||r.error||'未知错误'));
+  loadWeCom();
+}
+async function testWeComUser(token){
+  const r=await api('/admin/api/push/wecom/test',{method:'POST',body:JSON.stringify({userToken:token})});
+  alert(r.ok?'已发送，请在微信查看':('失败：'+(r.message||r.error||'未知错误')));loadWeCom();
+}
+function readImageAsDataURL(file,maxSide,cb){
+  const img=new Image(),reader=new FileReader();
+  reader.onload=()=>{img.onload=()=>{
+    let w=img.width,h=img.height;const scale=Math.min(1,maxSide/Math.max(w,h));w=Math.round(w*scale);h=Math.round(h*scale);
+    const c=document.createElement('canvas');c.width=w;c.height=h;c.getContext('2d').drawImage(img,0,0,w,h);
+    cb(c.toDataURL('image/png'));
+  };img.src=reader.result};
+  reader.readAsDataURL(file);
+}
+async function uploadWeComQR(){
+  const f=$('wecom-qr-file').files[0];
+  if(!f){toast('先选择二维码图片');return}
+  if(!f.type.startsWith('image/')){toast('请选择图片文件');return}
+  readImageAsDataURL(f,800,async data=>{
+    const r=await api('/admin/api/push/wecom',{method:'POST',body:JSON.stringify({followQrData:data})});
+    if(r.ok){toast('关注码已上传');loadWeCom()}else{alert('上传失败：'+(r.message||r.error||'未知错误'))}
+  });
+}
+async function clearWeComQR(){
+  if(!confirm('清除已上传的微信关注码？'))return;
+  const r=await api('/admin/api/push/wecom',{method:'POST',body:JSON.stringify({followQrData:''})});
+  if(r.ok){toast('已清除');loadWeCom()}else{alert('清除失败：'+(r.message||r.error||'未知错误'))}
+}
 
 function pushUserSettings(ui){
   const u=STATE.push.users[ui];
@@ -971,9 +1145,10 @@ function renderModuleTemplates(module){
       <div class="ch-switch">
         <button data-ch="bark" class="${ch==='bark'?'on':''}">BARK</button>
         <button data-ch="wechat" class="${ch==='wechat'?'on':''}">微信公众号</button>
+        <button data-ch="wecom" class="${ch==='wecom'?'on':''}">企业微信</button>
       </div>
     </div>
-    <p class="tpl-tip">${ch==='bark'?'Bark 通知文案；分组只在「按事件自定义分组」模式下生效。':'微信公众号副本文案，不支持分组。'}标题和正文都留空＝恢复默认。</p>
+    <p class="tpl-tip">${ch==='bark'?'Bark 通知文案；分组只在「按事件自定义分组」模式下生效。':(ch==='wechat'?'微信公众号副本文案，不支持分组。':'企业微信文本消息文案，不支持分组；标题和正文都留空＝恢复默认。')}</p>
     ${rows}
     <div class="tpl-actions"><button class="save-tpl">保存本板块文案</button><span class="tpl-tip">保存后立即生效</span></div>
   </div>`;

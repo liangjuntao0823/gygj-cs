@@ -761,10 +761,24 @@ struct CloudPushSettingsView: View {
                         Image(systemName: "message.badge.filled.fill")
                     }
                 }
+                NavigationLink {
+                    WeComPushSettingsView()
+                } label: {
+                    Label {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("企业微信推送设置")
+                            Text(wecomSummary)
+                                .font(.caption2)
+                                .foregroundStyle(hub.wecomReady ? Color.secondary : Color.secondary)
+                        }
+                    } icon: {
+                        Image(systemName: "building.2.crop.circle.fill")
+                    }
+                }
             } header: {
                 Text("推送通道")
             } footer: {
-                Text("BARK 是主通道：板块 BARK 开关决定这条通知发不发。微信公众号只是补充副本，只有 BARK 正常时才额外发一份，不会替代或兜底 BARK。")
+                Text("BARK 是主通道：板块 BARK 开关决定这条通知发不发。微信公众号只是补充副本，只有 BARK 正常时才额外发一份。企业微信是独立通道，有自己的总开关和板块开关，不受 BARK 总开关影响。")
             }
 
             Section {
@@ -837,6 +851,7 @@ struct CloudPushSettingsView: View {
             Task {
                 await hub.refreshMe()
                 await hub.fetchWeChatSettings()
+                await hub.fetchWeComSettings()
                 TodoReminderSync.shared.refresh(modelContext: modelContext)
                 BusinessReminderSync.shared.refresh(modelContext: modelContext)
             }
@@ -886,6 +901,14 @@ struct CloudPushSettingsView: View {
         return count == 0 ? "已开启 · 尚未选渠道" : "已开启 · \(count) 个渠道"
     }
 
+    private var wecomSummary: String {
+        guard hub.isBound else { return "未绑定服务器，绑定后可配置" }
+        if !hub.wecomGlobalEnabled { return "后台通道未开启" }
+        if !hub.wecomEnabled { return "未开启 · 点此接入" }
+        if hub.wecomUserId.isEmpty { return "已开启 · 还没填 UserID" }
+        return "已接入 · \(hub.wecomUserId)"
+    }
+
     private var moduleFooter: String {
         if !hub.isBound {
             return "请先绑定 BARK 推送通道；微信公众号也使用同一个服务器账号。"
@@ -897,6 +920,7 @@ struct CloudPushSettingsView: View {
         if !hub.wechatSettings.enabled {
             text += "\n微信公众号总开关当前未开启，微信列即使打开也不会实际发送，先点「微信公众号推送设置」启用并选择渠道。"
         }
+        text += "\n企业微信是独立通道，在「企业微信推送设置」里单独开关；这里的两列只管 BARK / 微信公众号。"
         text += "\n电表“服务器要不要轮询查询”仍在「电表监控设置 → 云端轮询」，与本页通知开关相互独立。"
         return text
     }

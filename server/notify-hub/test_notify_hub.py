@@ -8,6 +8,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -768,3 +769,125 @@ class TestDualChannelModules(unittest.TestCase):
         me = self.hub.public_view(self.hub.store.get_user(token))
         self.assertEqual(me["prefs"]["wechatModules"],
                          {"meter": True, "house": True, "todo": True, "business": True})
+
+
+class TestWeComChannel(unittest.TestCase):
+    def setUp(self):
+        self.tmp, self.hub, self.sender = make_hub()
+        self.u1, _ = self.hub.register(code="123456", username="涛", bark_key=KEY_A,
+                                       device_name="涛的手机")
+        self.u2, _ = self.hub.register(code="123456", username="康", bark_key=KEY_B,
+                                       device_name="康的手机")
+        self.t1, self.t2 = self.u1["token"], self.u2["token"]
+        self.hub.set_admin_settings({"wecom": {"enabled": True,
+                                               "relayUrl": "http://relay.local"}})
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _bind(self, token, user_id):
+        return self.hub.set_wecom(token, {"enabled": True, "userId": user_id})
+
+    def test_dispatch_without_bark_still_sends_wecom(self):
+        self._bind(self.t1, "tao")
+        dev = self.u1["devices"][0]["deviceId"]
+        self.hub.remove_device(self.t1, device_id=dev)
+        with mock.patch.object(self.hub, "_wecom_relay",
+                               return_value={"ok": True, "msgid": "m1"}) as relay:
+            r = self.hub.dispatch(self.t1, "meter", "low", "电表低电量", "只剩企微")
+        self.assertTrue(r["ok"])
+        self.assertEqual((r["sent"], r["total"]), (0, 0))
+        self.assertTrue(r["wecom"]["ok"])
+        self.assertEqual(self.sender.calls, [])
+        relay.assert_called_once()
+        self.assertEqual(relay.call_args.args[1], "/push")
+        ev = self.hub.public_view(self.hub.store.get_user(self.t1))["events"][0]
+        self.assertEqual(ev["status"], "wecom")
+        self.assertTrue(ev["wecom"]["ok"])
+
+    def test_broadcast_to_two_users_each_wecom(self):
+        self._bind(self.t1, "tao")
+        self._bind(self.t2, "kang")
+        for token, user in ((self.t1, self.u1), (self.t2, self.u2)):
+            self.hub.remove_device(token, device_id=user["devices"][0]["deviceId"])
+        with mock.patch.object(self.hub, "_wecom_relay",
+                               return_value={"ok": True}) as relay:
+            r = self.hub.broadcast("house", "编辑保存", "房源变更 · 1-2036", "改好了")
+        self.assertEqual(r["wecomUsers"], 2)
+        self.assertEqual(r["sent"], 0)
+        self.assertEqual(r["total"], 0)
+        self.assertEqual(relay.call_count, 2)
+        targets = sorted(call.args[2]["touser"] for call in relay.call_args_list)
+        self.assertEqual(targets, ["kang", "tao"])
+
+    def test_bark_off_house_still_sends_wecom(self):
+        self._bind(self.t1, "tao")
+        self.hub.set_prefs(self.t1, modules={"house": False})
+        with mock.patch.object(self.hub, "_wecom_relay",
+                               return_value={"ok": True}) as relay:
+            r = self.hub.broadcast("house", "编辑保存", "房源变更", "只开企微")
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["wecomUsers"], 1)
+        self.assertEqual(relay.call_count, 1)
+        self.assertNotIn(KEY_A, self.sender.keys())
+
+    def test_origin_user_skipped_for_wecom_in_broadcast(self):
+        self._bind(self.t1, "tao")
+        self._bind(self.t2, "kang")
+        src = "dev_origin_tao"
+        self.hub.register(token=self.t1, source_device_id=src)
+        with mock.patch.object(self.hub, "_wecom_relay",
+                               return_value={"ok": True}) as relay:
+            self.hub.broadcast("house", "编辑保存", "房源变更", "编辑方本机不重复",
+                               exclude_source_device_id=src)
+        self.assertEqual(relay.call_count, 1)
+        self.assertEqual(relay.call_args.args[2]["touser"], "kang")
+
+    def test_only_wecom_keeps_todo_reminders_until_channel_off(self):
+        self._bind(self.t1, "tao")
+        self.hub.set_prefs(self.t1, modules={"todo": False},
+                           wechat_modules={"todo": False})
+        res, err = self.hub.replace_reminders(self.t1, "dev1", [{
+            "id": "r1", "dueAt": 9999999999, "title": "待办", "body": "只走企微"}])
+        self.assertIsNone(err)
+        self.assertEqual(res["count"], 1)
+        self.hub.set_wecom(self.t1, {"enabled": False})
+        doc = self.hub.store.doc()
+        self.assertEqual(doc["users"][self.t1].get("reminders", {}), {})
+
+    def test_wecom_public_and_qr(self):
+        self._bind(self.t1, "tao")
+        me = self.hub.public_view(self.hub.store.get_user(self.t1))
+        self.assertTrue(me["wecom"]["enabled"])
+        self.assertEqual(me["wecom"]["userId"], "tao")
+        self.assertTrue(me["wecom"]["globalEnabled"])
+        self.assertTrue(me["wecom"]["modules"]["house"])
+        self.assertNotIn("secret", str(me["wecom"]).lower())
+        self.hub.set_admin_settings({"wecom": {
+            "followQrData": "data:image/png;base64,AAAA",
+            "followQrUpdatedAt": "2026-11-30 18:00:00"}})
+        qr = self.hub.wecom_qr()
+        self.assertTrue(qr["ok"])
+        self.assertEqual(qr["data"], "data:image/png;base64,AAAA")
+
+    def test_wecom_user_id_required_when_enabling(self):
+        r = self.hub.set_wecom(self.t1, {"enabled": True})
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["error"], "wecom_user_id_required")
+
+    def test_wecom_global_off_does_not_send_even_if_user_on(self):
+        self._bind(self.t1, "tao")
+        self.hub.set_admin_settings({"wecom": {"enabled": False}})
+        with mock.patch.object(self.hub, "_wecom_relay",
+                               return_value={"ok": True}) as relay:
+            r = self.hub.dispatch(self.t1, "meter", "low", "标题", "正文")
+        # Bark 仍正常，只是不发企微
+        self.assertTrue(r["ok"])
+        relay.assert_not_called()
+        self.hub.set_prefs(self.t1, modules={"meter": False})
+        with mock.patch.object(self.hub, "_wecom_relay",
+                               return_value={"ok": True}) as relay:
+            r2 = self.hub.dispatch(self.t1, "meter", "low", "标题2", "正文2")
+        self.assertFalse(r2["ok"])
+        self.assertEqual(r2["reason"], "module_disabled")
+        relay.assert_not_called()
