@@ -1065,39 +1065,44 @@ struct CloudPushSettingsView: View {
         }
     }
 
-    /// 每个板块一行，右侧并排三个独立开关：BARK、微信公众号、企业微信。
+    /// 每个板块两行：上行标题，下行三等分开关。标准开关尺寸，避免标题被挤掉、开关互相压住。
     private func moduleRow(_ title: String, icon: String,
                            bark: Binding<Bool>, wechat: Binding<Bool>, wecom: Binding<Bool>) -> some View {
-        HStack(spacing: 10) {
-            Label(title, systemImage: icon)
-                .font(.system(size: 13))
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .layoutPriority(1)
-            Spacer(minLength: 4)
-            channelToggle("BARK", isOn: bark, enabled: barkModuleAvailable)
-            channelToggle("微信", isOn: wechat, enabled: wechatModuleAvailable)
-            channelToggle("企微", isOn: wecom, enabled: wecomModuleAvailable)
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 7) {
+                Image(systemName: icon)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Color.themeAccent)
+                    .frame(width: 18)
+                Text(title)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+            }
+            HStack(spacing: 0) {
+                channelToggle("BARK", isOn: bark, enabled: barkModuleAvailable)
+                channelToggle("微信副本", isOn: wechat, enabled: wechatModuleAvailable)
+                channelToggle("企微", isOn: wecom, enabled: wecomModuleAvailable)
+            }
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 5)
     }
 
     private func channelToggle(_ label: String, isOn: Binding<Bool>, enabled: Bool) -> some View {
-        VStack(spacing: 0) {
+        VStack(spacing: 3) {
             Toggle("", isOn: isOn)
                 .labelsHidden()
                 .toggleStyle(.switch)
-                .controlSize(.mini)
-                .scaleEffect(0.88)
-                .frame(width: 36, height: 24)
                 .disabled(!enabled)
                 .accessibilityLabel("\(label)推送")
             Text(label)
-                .font(.system(size: 8.5, weight: .semibold))
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(enabled ? Color.secondary : Color.secondary.opacity(0.45))
                 .lineLimit(1)
-                .foregroundColor(enabled ? .secondary : .secondary.opacity(0.45))
+                .minimumScaleFactor(0.8)
         }
-        .frame(width: 38, alignment: .center)
+        .frame(maxWidth: .infinity)
     }
 
     private func channelDot(_ key: String) -> some View {
@@ -1160,7 +1165,7 @@ struct CloudPushSettingsView: View {
         if !hub.isBound {
             return "请先绑定 BARK 推送通道；微信公众号和企微也都使用同一个服务器账号。"
         }
-        var text = "每行右侧三个开关互相独立：BARK 决定本板块是否发主通道；微信只控制是否额外抄送公众号，不影响 BARK；企微只控制企业微信这一条通道，不受 BARK 总开关影响。"
+        var text = "每行下方三个开关互相独立：BARK 决定本板块是否发主通道；微信副本只控制是否额外抄送公众号，不影响 BARK；企微只控制企业微信这一条通道，不受 BARK 总开关影响。"
         if !hub.channelEnabled {
             text += "\nBark 总开关已关闭，BARK 列暂不可操作；微信公众号和企业微信仍按各自的总开关独立工作。"
         }

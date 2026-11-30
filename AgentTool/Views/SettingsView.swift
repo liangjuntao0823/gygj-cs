@@ -1260,6 +1260,9 @@ struct VersionHistoryView: View {
     @State private var cloudFailed = false
     @State private var didLoadCloud = false
     let versions: [(version: String, date: String, changes: [String])] = [
+        ("v1.0-b63", "2026-11-30", [
+            "修复：【远程推送板块行文字消失、开关重叠】——板块名称改为单独一行显示；BARK / 微信副本 / 企微三个开关改为等宽三列、标准开关尺寸，文字不再被挤没，开关不再互相压住",
+        ]),
         ("v1.0-b62", "2026-11-30", [
             "调整：【三个总开关真正独立】远程推送顶部同时放 BARK、微信公众号、企业微信总开关；Bark 关掉不再连坐另外两条通道",
             "新增：【三通道状态灯】通道总览每行都有绿/红/灰状态灯，红点行内直接显示失败原因；顶部自动汇总当前有效通道",
