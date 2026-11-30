@@ -91,8 +91,8 @@ enum RemoteConfig {
             if let arr = try? c.decodeIfPresent([String].self, forKey: .notes) {
                 notes = arr
             } else if let one = try? c.decodeIfPresent(String.self, forKey: .notes),
-                      let text = one?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !text.isEmpty {
+                      let text = one.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? nil : one.trimmingCharacters(in: .whitespacesAndNewlines) {
                 notes = [text]
             } else {
                 notes = nil
