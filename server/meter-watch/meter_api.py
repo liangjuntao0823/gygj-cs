@@ -401,9 +401,11 @@ class CloudHandler(BaseHTTPRequestHandler):
                     "公寓管家云端值守测试", "收到此条说明统一推送通道（电表告警）链路正常。")
                 total = int(res.get("total") or 0)
                 # b65：Bark/企微/微信任一主通道成功即算测试成功；不能只看 Bark 设备数。
-                if res.get("ok"):
+                wecom_ok = bool((res.get("wecom") or {}).get("ok"))
+                wechat_ok = bool((res.get("wechat") or {}).get("ok"))
+                if res.get("ok") or wecom_ok or wechat_ok:
                     via = "bark" if int(res.get("sent") or 0) > 0 else (
-                        "wecom" if (res.get("wecom") or {}).get("ok") else "wechat")
+                        "wecom" if wecom_ok else "wechat")
                     self._send({"ok": True,
                                 "sent": int(res.get("sent") or 0),
                                 "total": total,
