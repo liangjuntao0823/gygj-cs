@@ -17,6 +17,19 @@ struct MeterLedger: Codable, Identifiable, Equatable {
     var shijian: String      // 最新抄表时间（原始字符串，如 2026-10-28 14:39:22）
     var lastRefresh: Date?   // 本机最后成功刷新时间
     var history: [MeterHistoryPoint]?   // 用电趋势快照（每次成功刷新追加，旧数据无此字段兼容解码）
+
+    /// 按户号规则自动识别的房号（为空表示识别不了）。
+    var autoRoom: String { MeterRoomRule.format(uid: uid) }
+
+    /// 展示房号：手动备注优先，没备注就用自动识别；不会把户号当房号。
+    var displayRoom: String {
+        let manual = room.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !manual.isEmpty && manual != uid { return manual }
+        return autoRoom
+    }
+
+    /// 需要显示名称时的兜底：房号 → 户号。
+    var roomOrUID: String { displayRoom.isEmpty ? uid : displayRoom }
     /// v2.39：是否置顶（可选字段——旧 meters.json 没有此键，用可选类型保证兼容解码；nil/false 都算未置顶）
     var pinned: Bool?
 
@@ -111,6 +124,23 @@ enum EndpointSanitizer {
     }
 }
 
+/// 电表户号 → 房号的统一规则（与服务端 server/meter-watch/meter_room.py 保持一致）。
+/// 6 位数字：01=1座、02=2座，后四位为楼层+房号；仅 1 座尾号 64 映射为 43A。
+enum MeterRoomRule {
+    static func format(uid: String) -> String {
+        let u = uid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard u.count == 6, u.allSatisfy({ $0.isNumber }) else { return "" }
+        let prefix = String(u.prefix(2))
+        guard prefix == "01" || prefix == "02" else { return "" }
+        let tower = prefix == "01" ? "1座" : "2座"
+        var tail = String(u.suffix(4))
+        if prefix == "01" && u.hasSuffix("64") {
+            tail = String(u.dropFirst(2).prefix(2)) + "43A"
+        }
+        return tower + tail
+    }
+}
+
 /// 电表板块设置（本地持久化 + 随备份迁移）
 struct MeterSettings: Codable {
     var queryLink: String = ""      // 电表查询链接（用户可自定义更换，解析出 openId）
@@ -127,6 +157,8 @@ struct MeterSettings: Codable {
     var cloudEndpointRaw: String? // 云端同步地址（nil/空白=回退 MeterCloudConfig.defaultEndpoint）
     var barkEndpointRaw: String? // BARK 专用服务器地址（nil/空白=跟随 cloudEndpoint，默认留空）
     var cloudPollMinutesRaw: Int? // 云端值守服务器轮询间隔（分钟，nil=默认 60；读写统一用 cloudPollMinutes）
+    var cloudPollModeRaw: String? // 轮询模式：interval=按小时；fixed=每天固定时间（nil=interval）
+    var cloudFixedTimeRaw: String? // 固定轮询时间 HH:mm（nil=08:00）
 
     /// 云端值守开关（UI 与同步逻辑统一使用该便利属性）
     var cloudWatchEnabled: Bool {
@@ -147,6 +179,33 @@ struct MeterSettings: Codable {
     var cloudPollMinutes: Int {
         get { max(60, min(720, cloudPollMinutesRaw ?? 60)) }
         set { cloudPollMinutesRaw = max(60, min(720, newValue)) }
+    }
+
+    /// 云端轮询模式：interval（按小时间隔）/ fixed（每天固定 HH:mm），二选一。
+    var cloudPollMode: String {
+        get { cloudPollModeRaw == "fixed" ? "fixed" : "interval" }
+        set { cloudPollModeRaw = newValue == "fixed" ? "fixed" : "interval" }
+    }
+
+    /// 固定轮询时间，默认 08:00；非法值自动回退。
+    var cloudFixedTime: (hour: Int, minute: Int) {
+        let raw = cloudFixedTimeRaw ?? "08:00"
+        let parts = raw.split(separator: ":")
+        guard parts.count == 2,
+              let h = Int(parts[0]), let m = Int(parts[1]),
+              (0...23).contains(h), (0...59).contains(m) else { return (8, 0) }
+        return (h, m)
+    }
+
+    var cloudFixedTimeText: String {
+        let t = cloudFixedTime
+        return String(format: "%02d:%02d", t.hour, t.minute)
+    }
+
+    mutating func setCloudFixedTime(hour: Int, minute: Int) {
+        let h = max(0, min(23, hour))
+        let m = max(0, min(59, minute))
+        cloudFixedTimeRaw = String(format: "%02d:%02d", h, m)
     }
 
     static let `default` = MeterSettings()

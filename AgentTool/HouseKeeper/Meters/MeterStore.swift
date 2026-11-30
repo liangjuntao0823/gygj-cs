@@ -453,8 +453,10 @@ final class MeterCloudSync {
             "lowThreshold": s.lowThreshold,
             "lowAlertEnabled": s.lowAlertEnabled,
             "provider": s.provider.rawValue,
-            // 云端值守服务器轮询间隔（秒）：App 设置页 30/60/120 分钟或自定义，服务端按租户独立调度
-            "pollIntervalSeconds": s.cloudPollMinutes * 60
+            // 云端值守服务器轮询间隔（秒）：App 设置页 1–12 小时或每天固定时间，服务端按租户独立调度
+            "pollIntervalSeconds": s.cloudPollMinutes * 60,
+            "pollMode": s.cloudPollMode,
+            "fixedPollTime": s.cloudFixedTimeText
         ]
         let metersArray: [[String: Any]] = store.meters.map { m in
             ["uid": m.uid, "room": m.room, "pinned": m.isPinned]

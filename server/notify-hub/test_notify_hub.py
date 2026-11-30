@@ -456,7 +456,14 @@ class TestMeterTemplates(unittest.TestCase):
         self.assertEqual(
             nh.render_text("{label}\n{time}", {"label": "101", "time": ""}), "101")
 
-    def test_normalize_template_fallback_and_trim(self):
+    def test_render_room_alias(self):
+        """b64：电表模板支持 {room} 和旧模板的 {房号}，不再只能靠 {label} 显示房号。"""
+        self.assertEqual(
+            nh.render_text("{room} 剩 {remain} 度", {"room": "1座1043A", "remain": "12.5"}),
+            "1座1043A 剩 12.5 度")
+        self.assertEqual(
+            nh.render_text("{房号} 剩 {remain} 度", {"room": "1座1043A", "remain": "12.5"}),
+            "1座1043A 剩 12.5 度")
         dflt = nh.DEFAULT_TEMPLATES["meter"]["low"]
         tpl = nh.normalize_template({}, dflt)
         self.assertEqual(tpl["title"], dflt["title"])
@@ -699,18 +706,18 @@ class TestDualChannelModules(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_bark_off_wechat_on_does_not_send(self):
-        """b44：微信只作补充，Bark 关掉时不单独发微信。"""
+    def test_bark_off_wechat_on_sends_wechat_independently(self):
+        """b64：微信是独立副本，Bark 板块关掉/总开关关掉仍能单独发。"""
         self.hub.set_prefs(self.token, modules={"meter": False},
                            wechat_modules={"meter": True})
-        r = self.hub.dispatch(self.token, "meter", "low", "不发", "Bark 已关")
-        self.assertFalse(r["ok"])
-        self.assertEqual(r["reason"], "module_disabled")
+        r = self.hub.dispatch(self.token, "meter", "low", "只发微信", "Bark 已关")
+        self.assertTrue(r["ok"])
         self.assertEqual(r["sent"], 0)
-        self.assertEqual(self.sender.calls, [])
-        self.assertEqual(self.wx_calls, [])
+        self.assertEqual(len(self.sender.calls), 0)
+        self.assertEqual(len(self.wx_calls), 1)
         ev = self.hub.public_view(self.hub.store.get_user(self.token))["events"][0]
-        self.assertEqual(ev["status"], "module_disabled")
+        self.assertEqual(ev["status"], "wechat")
+        self.assertEqual([x["key"] for x in ev["channels"]], ["wechat"])
 
     def test_channels_status_and_explicit_wechat_after_bark_off(self):
         """b62：Bark 总开关关闭后，显式选微信仍可独立投递。"""
@@ -787,25 +794,27 @@ class TestDualChannelModules(unittest.TestCase):
         self.assertEqual(ev["status"], "sent")
         self.assertEqual(ev["wechat"]["ok"], True)
 
-    def test_no_bark_device_does_not_send_wechat(self):
-        """b44：没有 Bark 设备时不建事件、不单独发微信。"""
+    def test_no_bark_device_still_sends_wechat_copy(self):
+        """b64：没有 Bark 设备时，微信副本仍独立发送。"""
         dev = self.view["devices"][0]["deviceId"]
         self.hub.remove_device(self.token, device_id=dev)
         r = self.hub.dispatch(self.token, "meter", "low", "无设备", "微信兜底")
-        self.assertFalse(r["ok"])
-        self.assertEqual(r["reason"], "no_device")
+        self.assertTrue(r["ok"])
         self.assertEqual((r["sent"], r["total"]), (0, 0))
-        self.assertEqual(self.wx_calls, [])
+        self.assertEqual(len(self.wx_calls), 1)
         self.assertEqual(self.sender.calls, [])
+        ev = self.hub.public_view(self.hub.store.get_user(self.token))["events"][0]
+        self.assertEqual(ev["status"], "wechat")
 
-    def test_broadcast_house_bark_off_does_not_send_wechat(self):
+    def test_broadcast_house_bark_off_still_sends_wechat_copy(self):
+        """b64：房源广播的微信副本也不再依赖 Bark 开关。"""
         self.hub.set_prefs(self.token, modules={"house": False},
                            wechat_modules={"house": True})
-        r = self.hub.broadcast("house", "house_edit", "房源变更", "不发")
+        r = self.hub.broadcast("house", "house_edit", "房源变更", "只发微信副本")
         self.assertEqual(r["sent"], 0)
-        self.assertEqual(r["wechatUsers"], 0)
-        self.assertFalse(r["ok"])
-        self.assertEqual(self.wx_calls, [])
+        self.assertEqual(r["wechatUsers"], 1)
+        self.assertTrue(r["ok"])
+        self.assertEqual(len(self.wx_calls), 1)
         self.assertEqual(self.sender.calls, [])
 
     def test_broadcast_house_bark_on_sends_wechat_copy(self):
@@ -926,6 +935,16 @@ class TestWeComChannel(unittest.TestCase):
         qr = self.hub.wecom_qr()
         self.assertTrue(qr["ok"])
         self.assertEqual(qr["data"], "data:image/png;base64,AAAA")
+
+    def test_wecom_system_module_is_forced_on(self):
+        """b64：企微系统通知不再单独开关，老档案 system=False 也会被纠正为开启。"""
+        self._bind(self.t1, "tao")
+        self.hub.set_wecom(self.t1, {"enabled": True, "userId": "tao",
+                                     "modules": {"system": False, "meter": True}})
+        me = self.hub.public_view(self.hub.store.get_user(self.t1))
+        self.assertTrue(me["wecom"]["modules"]["system"])
+        user = self.hub.store.get_user(self.t1)
+        self.assertTrue(user["wecom"]["modules"]["system"])
 
     def test_wecom_user_id_required_when_enabling(self):
         r = self.hub.set_wecom(self.t1, {"enabled": True})

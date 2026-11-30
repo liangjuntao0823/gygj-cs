@@ -724,5 +724,54 @@ class TestPeriodDedupAndEnrollIdempotent(unittest.TestCase):
         self.assertNotEqual(t1, t4)
 
 
+class FixedPollScheduleTests(unittest.TestCase):
+    """b64：每天固定 HH:mm 轮询的到期判断（服务器本地时间）。"""
+
+    def _ts(self, y, mo, d, h, mi):
+        return time.mktime((y, mo, d, h, mi, 0, 0, 0, -1))
+
+    def _tenant(self, hm="08:00"):
+        return {"settings": {"pollMode": "fixed", "fixedPollTime": hm}}
+
+    def test_fixed_time_parse_and_default(self):
+        self.assertEqual(mw.parse_fixed_time("7:05"), (7, 5))
+        self.assertIsNone(mw.parse_fixed_time("24:00"))
+        self.assertIsNone(mw.parse_fixed_time("8点"))
+        self.assertEqual(mw.normalize_fixed_time("7:05"), "07:05")
+        self.assertEqual(mw.normalize_fixed_time("bad"), "08:00")
+        self.assertEqual(mw.normalize_poll_mode("FIXED"), "fixed")
+        self.assertEqual(mw.normalize_poll_mode(""), "interval")
+
+    def test_period_and_text(self):
+        t = self._tenant()
+        self.assertEqual(mw.Engine.tenant_poll_period({}, t), 86400)
+        self.assertEqual(mw.Engine.tenant_poll_text({}, t), "每天 08:00 轮询")
+        t2 = {"settings": {"pollMode": "interval", "pollIntervalSeconds": 7200}}
+        self.assertEqual(mw.Engine.tenant_poll_period({}, t2), 7200)
+        self.assertEqual(mw.Engine.tenant_poll_text({}, t2), "每 2 小时轮询")
+
+    def test_fixed_due_today_after_scheduled(self):
+        t = self._tenant("08:00")
+        now = self._ts(2026, 12, 1, 9, 0)
+        # 今天 08:00 已过，今天还没跑过 → 到期
+        self.assertTrue(mw.Engine.tenant_poll_due({}, t, self._ts(2026, 11, 30, 9, 0), now))
+        # 今天 08:30 跑过 → 不到期
+        self.assertFalse(mw.Engine.tenant_poll_due({}, t, self._ts(2026, 12, 1, 8, 30), now))
+
+    def test_fixed_due_today_before_scheduled(self):
+        t = self._tenant("08:00")
+        now = self._ts(2026, 12, 1, 7, 0)
+        # 今天还没到点；昨天 09:00 跑过 → 不到期，干等到今天 08:00
+        self.assertFalse(mw.Engine.tenant_poll_due({}, t, self._ts(2026, 11, 30, 9, 0), now))
+        # 昨天 07:00 跑过，昨天 08:00 那一轮漏了 → 补跑一次
+        self.assertTrue(mw.Engine.tenant_poll_due({}, t, self._ts(2026, 11, 30, 7, 0), now))
+
+    def test_interval_mode_unchanged(self):
+        t = {"settings": {"pollMode": "interval", "pollIntervalSeconds": 3600}}
+        now = self._ts(2026, 12, 1, 9, 0)
+        self.assertFalse(mw.Engine.tenant_poll_due({}, t, now - 1800, now))
+        self.assertTrue(mw.Engine.tenant_poll_due({}, t, now - 3600, now))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

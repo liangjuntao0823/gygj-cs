@@ -44,6 +44,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
+from meter_room import format_uid_room, normalize_room, room_fields
+
 # ---------------------------------------------------------------------------
 # 常量
 # ---------------------------------------------------------------------------
@@ -85,6 +87,37 @@ MAX_BARK_KEYS = 10
 DEFAULT_TENANT_POLL_SECONDS = 3600
 MIN_TENANT_POLL_SECONDS = 3600
 MAX_TENANT_POLL_SECONDS = 43200
+
+# b64：轮询两种模式二选一。interval=按小时间隔；fixed=每天固定 HH:mm。
+POLL_MODE_INTERVAL = "interval"
+POLL_MODE_FIXED = "fixed"
+
+
+def parse_fixed_time(raw: Any) -> tuple[int, int] | None:
+    """解析 HH:mm / H:mm；非法返回 None。"""
+    s = str(raw or "").strip()
+    if ":" not in s:
+        return None
+    hh, mm = s.split(":", 1)
+    try:
+        h, m = int(hh), int(mm)
+    except (TypeError, ValueError):
+        return None
+    if 0 <= h <= 23 and 0 <= m <= 59:
+        return h, m
+    return None
+
+
+def normalize_fixed_time(raw: Any) -> str:
+    """固定为 HH:mm；非法时默认 08:00，避免服务端无配置时整天空跑。"""
+    parsed = parse_fixed_time(raw)
+    if not parsed:
+        return "08:00"
+    return f"{parsed[0]:02d}:{parsed[1]:02d}"
+
+
+def normalize_poll_mode(raw: Any) -> str:
+    return POLL_MODE_FIXED if str(raw or "").strip().lower() == POLL_MODE_FIXED else POLL_MODE_INTERVAL
 
 logging.basicConfig(
     level=logging.INFO,
@@ -476,6 +509,10 @@ class Store:
             except (TypeError, ValueError):
                 poll_iv = DEFAULT_TENANT_POLL_SECONDS
             poll_iv = max(MIN_TENANT_POLL_SECONDS, min(MAX_TENANT_POLL_SECONDS, poll_iv))
+            cur_mode = normalize_poll_mode(cur.get("pollMode", POLL_MODE_INTERVAL))
+            poll_mode = normalize_poll_mode(incoming_s.get("pollMode", cur_mode))
+            fixed_time = normalize_fixed_time(incoming_s.get(
+                "fixedPollTime", cur.get("fixedPollTime", "08:00")))
             tenant["settings"] = {
                 "queryLink": str(incoming_s.get("queryLink", cur.get("queryLink", "")))[:2000],
                 "openId": str(incoming_s.get("openId", cur.get("openId", "")))[:200],
@@ -483,6 +520,8 @@ class Store:
                 "lowAlertEnabled": bool(incoming_s.get("lowAlertEnabled", cur.get("lowAlertEnabled", True))),
                 "provider": provider,
                 "pollIntervalSeconds": poll_iv,
+                "pollMode": poll_mode,
+                "fixedPollTime": fixed_time,
             }
             # 若 App 只给了链接没解析出 openId，服务端兜底解析一次
             if not tenant["settings"]["openId"] and tenant["settings"]["queryLink"]:
@@ -545,32 +584,22 @@ def parse_open_id(link: str) -> str:
         return ""
 
 
-def format_uid_room(uid: str) -> str:
-    """按用户给定户号规则推导房号（仅作显示兜底，不替代 App 台账权威房号备注）。
-
-    规则：6 位数字，前两位为座号（仅 01=1座、02=2座），后四位为楼层+房号（不再拆分）；
-    电表户号不分上层/下层（同一房号上层/下层共用一块电表）。无法识别时返回空串。
-    """
-    u = str(uid or "").strip()
-    if len(u) == 6 and u.isdigit() and u[:2] in ("01", "02"):
-        return ("1座" if u[:2] == "01" else "2座") + u[2:]
-    return ""
-
-
 def _meter_vars(uid: str, label: str, shengyu: float, threshold: float) -> dict[str, Any]:
-    """b45：给后台电表文案模板提供与 App 一致的占位符。"""
-    return {"label": label, "uid": uid, "remain": f"{shengyu:g}",
+    """给后台电表文案模板提供与 App 一致的占位符。
+
+    b64：新增 {room} 作为 {label} 的显式别名；{label} 仍保留兼容旧模板。
+    两个值都由统一规则生成，绝不再把户号当房号。
+    """
+    room = str(label or "").strip()
+    return {"label": room, "room": room, "uid": uid, "remain": f"{shengyu:g}",
             "threshold": f"{threshold:g}"}
 
 
 def meter_label(uid: str, room: str = "") -> str:
     """告警/汇总文案里的电表显示名：App 同步房号备注优先，缺失时按户号规则兜底，再不行用户号尾号。"""
-    room = str(room or "").strip()
-    if room:
-        return room
-    derived = format_uid_room(uid)
-    if derived:
-        return derived
+    display, _, _ = normalize_room(uid, room)
+    if display:
+        return display
     u = str(uid or "").strip()
     return f"电表{u[-4:]}" if len(u) > 4 else (u or "未知电表")
 
@@ -643,6 +672,51 @@ class Engine:
             iv = DEFAULT_TENANT_POLL_SECONDS
         return max(MIN_TENANT_POLL_SECONDS, min(MAX_TENANT_POLL_SECONDS, iv))
 
+    @staticmethod
+    def tenant_poll_mode(tenant: dict[str, Any]) -> str:
+        settings = tenant.get("settings") if isinstance(tenant.get("settings"), dict) else {}
+        return normalize_poll_mode(settings.get("pollMode"))
+
+    @staticmethod
+    def tenant_fixed_time(tenant: dict[str, Any]) -> tuple[int, int]:
+        settings = tenant.get("settings") if isinstance(tenant.get("settings"), dict) else {}
+        return parse_fixed_time(settings.get("fixedPollTime")) or (8, 0)
+
+    @classmethod
+    def tenant_poll_period(cls, svc: dict[str, Any], tenant: dict[str, Any]) -> int:
+        """告警重复抑制/摘要文案使用的周期：固定模式按一天。"""
+        if cls.tenant_poll_mode(tenant) == POLL_MODE_FIXED:
+            return 86400
+        return cls.tenant_poll_interval(svc, tenant)
+
+    @classmethod
+    def tenant_poll_text(cls, svc: dict[str, Any], tenant: dict[str, Any]) -> str:
+        if cls.tenant_poll_mode(tenant) == POLL_MODE_FIXED:
+            h, m = cls.tenant_fixed_time(tenant)
+            return f"每天 {h:02d}:{m:02d} 轮询"
+        period = cls.tenant_poll_interval(svc, tenant)
+        if period % 3600 == 0:
+            return f"每 {period // 3600:g} 小时轮询"
+        return f"每 {period // 60:g} 分钟轮询"
+
+    @classmethod
+    def tenant_poll_due(cls, svc: dict[str, Any], tenant: dict[str, Any],
+                        last_round: float, now: float | None = None) -> bool:
+        """固定模式按服务器本地时间每天一次；间隔模式沿用 last_round + interval。"""
+        now = float(now if now is not None else now_ts())
+        if cls.tenant_poll_mode(tenant) != POLL_MODE_FIXED:
+            interval = cls.tenant_poll_interval(svc, tenant)
+            return last_round <= 0 or now - last_round >= interval
+        h, m = cls.tenant_fixed_time(tenant)
+        lt = time.localtime(now)
+        scheduled_today = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, h, m, 0, 0, 0, -1))
+        if now >= scheduled_today:
+            # 今天固定点已过：今天还没跑过就到期。
+            return last_round < scheduled_today
+        # 今天固定点还没到：只有昨天那一轮也漏了才补跑一次，避免重启后干等到明天。
+        scheduled_yesterday = scheduled_today - 86400
+        return last_round < scheduled_yesterday
+
     def run_all(self, startup: bool = False, only_token: str | None = None,
                 only_due: bool = False) -> None:
         svc = self.store.svc
@@ -655,13 +729,13 @@ class Engine:
                     continue
                 ts = tstates.setdefault(token, _new_tenant_state())
                 if only_due:
-                    # 定时 tick（非 App 唤醒）：按该租户自己的间隔与上轮实际执行时间判断是否到期，
-                    # 多账号可各自 30/60/120 分钟而互不影响；未启用或未到期直接跳过，且不刷新 last_round_at。
+                    # 定时 tick（非 App 唤醒）：按该租户自己的模式判断是否到期；
+                    # interval=上轮 + 间隔，fixed=每天 HH:mm。未启用或未到期直接跳过，
+                    # 且不刷新 last_round_at。
                     if not tenant.get("enabled"):
                         continue
                     last_round = float(ts.get("last_round_at") or 0.0)
-                    interval = self.tenant_poll_interval(svc, tenant)
-                    if last_round > 0 and now_ts() - last_round < interval:
+                    if not self.tenant_poll_due(svc, tenant, last_round):
                         continue
                 try:
                     self.run_tenant(token, svc, tenant, ts, startup)
@@ -714,9 +788,11 @@ class Engine:
             mstates: dict[str, Any] = ts.setdefault("meters", {})
             ok_count = 0
             for idx, uid in enumerate(targets):
-                m = mstates.setdefault(uid, _new_meter_state(room_map.get(uid, "")))
-                if uid in room_map:
-                    m["room"] = room_map[uid]
+                room_display = normalize_room(uid, room_map.get(uid, ""))[0]
+                m = mstates.setdefault(uid, _new_meter_state(room_display))
+                if uid in room_map or room_display:
+                    # 房号统一写“显示值”（手填优先、否则自动识别），不要把户号原样写进 state。
+                    m["room"] = room_display
                 try:
                     data = self._query_one(client, token, open_id, uid)
                 except PlatformError as e:
@@ -731,7 +807,7 @@ class Engine:
                 m["last_ok_ts"] = now_ts()
                 ok_count += 1
                 self.evaluate_meter(svc, tenant, uid, m, threshold, now_ts(),
-                                    period_seconds=float(self.tenant_poll_interval(svc, tenant)))
+                                    period_seconds=float(self.tenant_poll_period(svc, tenant)))
                 if idx < len(targets) - 1:
                     time.sleep(float(svc.get("request_interval_seconds", 1.5)))
 
@@ -803,7 +879,7 @@ class Engine:
             return None
         try:
             return self.hub.render_meter(user_token, event_key, {
-                "label": label, "uid": uid,
+                "label": label, "room": label, "uid": uid,
                 "remain": f"{shengyu:g}", "threshold": f"{threshold:g}",
             })
         except Exception:
@@ -937,11 +1013,7 @@ class Engine:
         head = "，".join(f"{room} {s:g}度({st or '未知'})" for s, room, st in rows[:3]) or "暂无读数"
         total = len(rows)
         off_n = sum(1 for _, _, st in rows if st == "拉闸")
-        period = self.tenant_poll_interval(svc, tenant)
-        if period % 3600 == 0:
-            period_text = f"每 {period // 3600:g} 小时轮询"
-        else:
-            period_text = f"每 {period // 60:g} 分钟轮询"
+        period_text = self.tenant_poll_text(svc, tenant)
         body = f"云端值守已启动：共 {total} 块表，最低 {head}；拉闸 {off_n} 户。阈值 {threshold:g} 度，{period_text}。"
         self._push_tenant(svc, tenant, "公寓管家电表值守", body, event_type="summary")
 

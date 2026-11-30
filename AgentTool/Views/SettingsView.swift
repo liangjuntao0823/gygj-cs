@@ -1260,6 +1260,16 @@ struct VersionHistoryView: View {
     @State private var cloudFailed = false
     @State private var didLoadCloud = false
     let versions: [(version: String, date: String, changes: [String])] = [
+        ("v1.0-b64", "2026-12-01", [
+            "调整：【推送通道】BARK 为主通道，微信公众号和企业微信改为独立副本通道——各自开关打开就接收，不再依赖 Bark 是否开启；企微去掉单独的「系统通知」开关，默认随通道开启，电表/待办/经营/房源四个板块保留小开关",
+            "调整：【后台测试推送】管理后台所有测试推送只发给管理员，不再按普通用户或手填 UserID 发送",
+            "新增：【模板逐条测试】后台每个自定义推送模板行都有「测试这条」按钮，先保存当前文案再发管理员",
+            "新增：【电表固定时间轮询】App 电表设置增加「按小时间隔 / 每天固定时间」二选一；固定时间用时分轮盘，每天到点轮询一次，选固定时间后自动关闭按小时间隔",
+            "修复：【后台电表明细】弹窗在电脑端可正常滚动，点遮罩、按 Esc 或顶部关闭按钮都能关；新增最后抄表时间，房号自动识别并可手动修改",
+            "修复：【电表推送房号】自定义模板里的房号占位符不再显示成户号，新增 {room} 显式房号别名",
+            "新增：【房号特殊规则】1 座户号尾号 64 映射为 43A（如 011064 → 1座1043A），64 以下按原房号；2 座不适用",
+            "新增：【App 电表自动房号】电表管理、看板、记录统一展示按户号识别的房号，手动备注优先，识别结果可手动覆盖",
+        ]),
         ("v1.0-b63", "2026-11-30", [
             "修复：【远程推送板块行文字消失、开关重叠】——板块名称改为单独一行显示；BARK / 微信副本 / 企微三个开关改为等宽三列、标准开关尺寸，文字不再被挤没，开关不再互相压住",
             "修复：【最近投递通道标识重复】——去掉日期后面的 BARK / 微信公众号 / 企业微信文字，只保留左侧蓝色通道胶囊和右侧送达状态",
@@ -3576,24 +3586,6 @@ struct WeComPushSettingsView: View {
                 Text("接入")
             } footer: {
                 Text("App 只填企业微信通讯录里的成员 UserID；企业 ID、AgentId、Secret 都由管理员在后台维护。打开本开关就推送，关闭就停止，不受 BARK 总开关影响。")
-            }
-
-            Section {
-                Text("板块开关已经统一到「远程推送」首页，和其他通道放在同一张表里。")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                Toggle(isOn: Binding(
-                    get: { hub.wecomModuleEnabled("system") },
-                    set: { on in Task { await saveModules(["system": on]) } }
-                )) {
-                    Label("系统通知（仅企微）", systemImage: "gearshape.fill")
-                        .font(.system(size: 14))
-                }
-                .disabled(!hub.isBound || busy || hub.wecomUserId.isEmpty)
-            } header: {
-                Text("板块通知")
-            } footer: {
-                Text("系统通知只在企业微信里单独保留；电表、待办、经营、房源四个板块统一回上一级切换三条通道。")
             }
 
             Section {

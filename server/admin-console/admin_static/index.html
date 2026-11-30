@@ -44,9 +44,11 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
 .field label{display:block;margin-bottom:6px;color:var(--sub)}
 .field input{width:100%}
 /* 弹窗 */
-.modal{position:fixed;inset:0;background:rgba(15,23,42,.45);display:none;align-items:center;justify-content:center;z-index:50}
+.modal{position:fixed;inset:0;background:rgba(15,23,42,.45);display:none;align-items:flex-start;justify-content:center;z-index:50;overflow-y:auto;padding:24px 0;overscroll-behavior:contain}
 .modal.on{display:flex}
-.modal .box{background:#fff;border-radius:14px;padding:20px;width:min(480px,92vw)}
+.modal .box{background:#fff;border-radius:14px;padding:20px;width:min(480px,92vw);max-height:90vh;overflow-y:auto;-webkit-overflow-scrolling:touch;margin:0 auto;overscroll-behavior:contain}
+.modal .box.wide{width:min(980px,94vw)}
+.modal .box .modal-close{position:sticky;top:-20px;z-index:3;display:flex;justify-content:flex-end;padding:0 0 7px;background:#fff}
 .modal h3{margin-bottom:12px}
 .notify-opt{display:flex;gap:14px;margin:12px 0}
 .notify-opt label{display:flex;align-items:center;gap:6px}
@@ -86,7 +88,7 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
 .ch-switch button.on{background:#fff;color:var(--txt);box-shadow:0 1px 2px rgba(15,23,42,.12)}
 .tpl-row{display:grid;grid-template-columns:220px minmax(120px,1fr) minmax(160px,1.4fr) 130px;gap:8px;
   align-items:start;padding:10px 0;border-top:1px dashed var(--line)}
-.tpl-row.no-group{grid-template-columns:220px minmax(120px,1fr) minmax(160px,1.4fr)}
+.tpl-row.no-group{grid-template-columns:220px minmax(120px,1fr) minmax(160px,1.4fr) 96px}
 .tpl-row .ev-name{font-weight:600}
 .tpl-row .ph{font-size:11px;color:var(--sub);line-height:1.8;margin-top:3px}
 .tpl-row .ph-h{font-size:10px;color:#94a3b8;margin:5px 0 2px;letter-spacing:.04em}
@@ -240,7 +242,10 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
             <h2 style="margin:0">BARK 推送通道</h2>
             <p class="subtitle" style="margin:4px 0 0">主通道。按用户绑定多台设备；只保留自定义通知图标，分组功能已移除。</p>
           </div>
-          <button class="ghost" id="push-refresh">刷新</button>
+          <div class="row" style="gap:8px">
+            <button class="ghost" onclick="testBarkAdmin()">测试（仅管理员）</button>
+            <button class="ghost" id="push-refresh">刷新</button>
+          </div>
         </div>
         <div id="bark-status" class="hint-box" style="margin-top:10px">加载中…</div>
         <div class="row" style="margin-top:10px">
@@ -263,6 +268,7 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
             <h2 style="margin:0">微信公众号通道</h2>
             <p class="subtitle" style="margin:4px 0 0">公众号渠道由每个用户在 App 内填写，后台只读展示接入状态，不保存也不回显密钥。</p>
           </div>
+          <button class="ghost" onclick="testWechatAdmin()">测试（仅管理员）</button>
         </div>
         <div id="wechat-status" class="hint-box" style="margin-top:10px">加载中…</div>
         <div class="table-wrap" style="margin-top:10px">
@@ -303,11 +309,11 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
           <label>企业 ID <input id="wecom-corpid" placeholder="已保存则留空" style="width:200px"></label>
           <label>AgentId <input id="wecom-agentid" placeholder="应用 AgentId" style="width:150px"></label>
           <label>Secret <input id="wecom-secret" type="password" placeholder="不填＝保留" style="width:220px"></label>
-          <label>默认接收人 <input id="wecom-touser" placeholder="可选，后台测试用" style="width:180px"></label>
+          <label>默认接收人 <input id="wecom-touser" placeholder="可选，仅中继兜底" style="width:180px"></label>
         </div>
         <div class="row" style="margin-top:8px">
           <button id="wecom-save">保存并验证</button>
-          <button class="ghost" id="wecom-test">发送测试</button>
+          <button class="ghost" id="wecom-test">测试（仅管理员）</button>
           <span id="wecom-test-result" class="subtitle"></span>
         </div>
         <div style="border-top:1px solid var(--line);margin:14px 0 10px"></div>
@@ -510,7 +516,7 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
         </div>
         <div class="row" style="margin-top:10px">
           <button id="backup-notify-save">保存接收人与文案</button>
-          <button class="ghost" id="backup-notify-test">发送测试通知</button>
+          <button class="ghost" id="backup-notify-test">测试（仅管理员）</button>
           <span class="muted" id="backup-notify-status"></span>
         </div>
       </div>
@@ -635,9 +641,16 @@ document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{
 });
 
 // ---------- 弹窗 / 通知范围 ----------
-function openModal(html, onOk){$('modal-box').innerHTML=html;$('modal').classList.add('on');
-  if(onOk){const ok=$('modal-box').querySelector('#m-ok');if(ok)ok.onclick=onOk}}
-function closeModal(){$('modal').classList.remove('on')}
+function openModal(html, onOk, wide){
+  const box=$('modal-box');
+  box.classList.toggle('wide', !!wide);
+  box.innerHTML=html;
+  $('modal').classList.add('on');
+  if(onOk){const ok=box.querySelector('#m-ok');if(ok)ok.onclick=onOk}}
+function closeModal(){const box=$('modal-box');box.classList.remove('wide');$('modal').classList.remove('on')}
+// 电脑端兜底：点遮罩或按 Esc 都能关闭，避免弹窗内容过长时关不掉。
+$('modal').addEventListener('click',e=>{if(e.target && e.target.id==='modal')closeModal()});
+document.addEventListener('keydown',e=>{if(e.key==='Escape')closeModal()});
 function toast(m){alert(m)}
 function notifyPicker(defaultScope='all'){
   return `<div class="notify-opt">
@@ -694,7 +707,9 @@ async function loadMeter(){
   $('meter-table').querySelector('tbody').innerHTML=d.tenants.map((t,i)=>{
     const h=t.hub||{};
     const pushTag=!h.bound?'<span class="tag gray">未绑定通道</span>':h.pushOk?'<span class="tag g">正常</span>':'<span class="tag r">异常</span>';
-    const poll=(t.settings.pollIntervalSeconds/60)+' 分';
+    const poll=t.settings.pollMode==='fixed'
+      ? `每天 ${t.settings.fixedPollTime||'08:00'}`
+      : `${Math.round((t.settings.pollIntervalSeconds||3600)/60)} 分`;
     return `<tr>
       <td>${h.username||'—'}<div class="subtitle">${h.notifyToken||''}</div></td>
       <td>${t.device||'—'}</td>
@@ -709,10 +724,35 @@ async function loadMeter(){
 }
 function meterDetail(i){
   const t=STATE.meterTenants[i];
-  const rows=t.meters.map(m=>`<tr><td>${m.room}</td><td>${m.uid}</td><td>${m.shengyu} 度</td><td>${m.leiji}</td><td>${m.zhuangtai||'—'}</td><td>${m.low?'<span class="tag r">低电量</span>':'<span class="tag g">正常</span>'}</td></tr>`).join('');
-  openModal(`<h3>账户 ${t.hub.username||t.device||t.token} 电表明细</h3>
-    <table><thead><tr><th>房号</th><th>UID</th><th>剩余</th><th>累计</th><th>状态</th><th>判定</th></tr></thead><tbody>${rows||'<tr><td colspan=6 class=muted>无电表</td></tr>'}</tbody></table>
-    <div class="row" style="margin-top:12px"><button id="m-ok" onclick="closeModal()">关闭</button></div>`);
+  const poll=t.settings.pollMode==='fixed'
+    ? `每天 ${t.settings.fixedPollTime||'08:00'}`
+    : `${Math.round((t.settings.pollIntervalSeconds||3600)/60)} 分钟`;
+  const rows=t.meters.map(m=>{
+    const source=m.roomSource==='auto'?'自动识别':(m.roomSource==='manual'?'手动备注':'未识别');
+    return `<tr>
+      <td><input class="meter-room-input" data-uid="${esc(m.uid)}" value="${esc(m.roomManual||'')}" placeholder="${esc(m.roomAuto||'自动识别')}" style="width:118px">
+        <div class="subtitle">${esc(source)}${m.roomAuto?`：${esc(m.roomAuto)}`:''}</div></td>
+      <td>${esc(m.uid)}</td>
+      <td>${esc(m.lastReadAt||'—')}</td>
+      <td>${m.shengyu} 度</td><td>${m.leiji}</td><td>${esc(m.zhuangtai||'—')}</td>
+      <td>${m.low?'<span class="tag r">低电量</span>':'<span class="tag g">正常</span>'}</td>
+      <td><button class="ghost" onclick="saveMeterRoom('${esc(t.token)}','${esc(m.uid)}',this)">保存房号</button></td></tr>`;
+  }).join('');
+  openModal(`<div class="modal-close"><button class="ghost" onclick="closeModal()">关闭</button></div>
+    <h3>账户 ${esc(t.hub.username||t.device||t.token)} 电表明细</h3>
+    <p class="subtitle">轮询：${esc(poll)} · 阈值：${t.settings.lowThreshold} 度 · 电表 ${t.meters.length} 块</p>
+    <div class="table-wrap"><table><thead><tr><th>房号（可修改）</th><th>UID</th><th>最后抄表时间</th><th>剩余</th><th>累计</th><th>状态</th><th>判定</th><th>操作</th></tr></thead><tbody>${rows||'<tr><td colspan=8 class=muted>无电表</td></tr>'}</tbody></table></div>
+    <div class="row" style="margin-top:12px"><button id="m-ok" onclick="closeModal()">关闭</button></div>`, null, true);
+}
+async function saveMeterRoom(token,uid,btn){
+  const tr=btn.closest('tr');
+  const inp=tr?tr.querySelector('.meter-room-input'):null;
+  const room=inp?inp.value:'';
+  const r=await api(`/admin/api/meter/tenants/${encodeURIComponent(token)}/meters/${encodeURIComponent(uid)}/room`,
+    {method:'POST',body:JSON.stringify({room})});
+  if(!r.ok){alert('保存失败：'+(r.error||'未知错误'));return}
+  if(inp){inp.value=r.roomManual||'';inp.placeholder=r.roomAuto||'自动识别'}
+  toast(`已保存：${r.room||'自动识别'}`);
 }
 function meterToggle(i){
   const t=STATE.meterTenants[i];
@@ -785,7 +825,7 @@ function renderBarkUsers(users){
       <span class="tag a" style="margin-left:4px">${roleName(u.role)}</span></div></td>`;
     if(!devs.length){
       return [`<tr>${userCell}<td colspan="3" class="muted">未绑定 Bark 设备</td>
-        <td><button class="ghost" onclick="testBarkUser('${token}')">测试</button></td></tr>`];
+        <td><button class="ghost" style="color:var(--red)" onclick="removeBarkUser('${token}')">移除用户</button></td></tr>`];
     }
     return devs.map((dv,di)=>{
       const last=dv.lastOkAt?new Date(dv.lastOkAt*1000).toLocaleString():'—';
@@ -794,8 +834,7 @@ function renderBarkUsers(users){
         <td><div class="device-name">${esc(dv.name||'未命名设备')}</div><div class="subtitle">${esc(dv.platform||'—')} · ${esc(dv.deviceId||'')}</div></td>
         <td><span class="tag ${dv.enabled?'g':'r'}">${dv.enabled?'设备开':'设备关'}</span>${esc(dv.keyMasked||'')?`<div class="subtitle">${esc(dv.keyMasked)}</div>`:''}</td>
         <td>${esc(last)}${err}</td>
-        <td><button class="ghost" onclick="testBarkUser('${token}')">测试</button>
-          <button class="ghost" style="color:var(--red)" onclick="removeBarkDevice('${token}','${esc(dv.deviceId||'')}')">移除设备</button>
+        <td><button class="ghost" style="color:var(--red)" onclick="removeBarkDevice('${token}','${esc(dv.deviceId||'')}')">移除设备</button>
           ${di===0?`<button class="ghost" style="color:var(--red)" onclick="removeBarkUser('${token}')">移除全部</button>`:''}</td></tr>`;
     });
   }).join('');
@@ -811,17 +850,24 @@ function renderWechatUsers(users){
     return `<tr><td><strong>${esc(u.username||'未命名')}</strong><div class="subtitle">${esc(u.tokenMasked||'')}</div></td>
       <td><span class="tag ${w.enabled?'g':'gray'}">${w.enabled?'开':'关'}</span></td>
       <td>${esc(providers)}</td><td>${st}</td>
-      <td><button class="ghost" onclick="testWechatUser('${token}')" ${w.configured?'':'disabled'}>测试</button>
-        <button class="ghost" style="color:var(--red)" onclick="removeWechatUser('${token}')">移除接入</button></td></tr>`;
+      <td><button class="ghost" style="color:var(--red)" onclick="removeWechatUser('${token}')">移除接入</button></td></tr>`;
   }).join('');
   $('wechat-users').querySelector('tbody').innerHTML=rows||'<tr><td colspan="5" class="muted">暂无微信公众号接入用户（用户在 App 配置后显示）</td></tr>';
 }
 function readChannelChecks(prefix){
   return ['bark','wechat','wecom'].filter(k=>{const el=$(prefix+'-'+k);return el&&el.checked});
 }
-async function testBarkUser(token){
-  const d=await api('/admin/api/push/bark/test',{method:'POST',body:JSON.stringify({userToken:token})});
-  toast(d.ok?`BARK 测试已发送（${d.sent||0}/${d.total||0} 台设备）`:(d.error||d.reason||'发送失败'));loadPush();
+async function testBarkAdmin(){
+  const d=await api('/admin/api/push/bark/test',{method:'POST',body:JSON.stringify({})});
+  const who=(d.recipients||[]).map(x=>x.username||x.tokenMasked).join('、');
+  toast(d.ok?`BARK 测试已发管理员：${who||'—'}（${d.sent||0}/${d.total||0}）`:(d.message||d.error||d.reason||'发送失败'));
+  loadPush();
+}
+async function testWechatAdmin(){
+  const d=await api('/admin/api/push/wechat/test',{method:'POST',body:JSON.stringify({})});
+  const who=(d.recipients||[]).map(x=>x.username||x.tokenMasked).join('、');
+  toast(d.ok?`微信公众号测试已发管理员：${who||'—'}`:(d.message||d.error||'发送失败'));
+  loadPush();
 }
 async function removeBarkDevice(token,deviceId){
   if(!confirm('移除这台 Bark 设备？'))return;
@@ -832,10 +878,6 @@ async function removeBarkUser(token){
   if(!confirm('移除该用户的全部 Bark 设备？微信/企微不受影响。'))return;
   const d=await api('/admin/api/push/bark/users/remove',{method:'POST',body:JSON.stringify({userToken:token})});
   if(d.ok){toast('已移除全部 Bark 设备');loadPush()}else toast(d.error||'移除失败');
-}
-async function testWechatUser(token){
-  const d=await api('/admin/api/push/wechat/test',{method:'POST',body:JSON.stringify({userToken:token})});
-  toast(d.ok?'微信公众号测试已发送':('失败：'+(d.message||d.error||'未知错误')));loadPush();
 }
 async function removeWechatUser(token){
   if(!confirm('移除该用户的微信公众号接入？Bark/企微不受影响。'))return;
@@ -854,7 +896,7 @@ $('push-send').onclick=sendAdminNotice;
 $('push-send-user').onchange=fillSendDevices;
 
 // ---------- 企业微信通道 ----------
-const WECOM_MODULES=[['system','系统通知'],['meter','电表告警'],['house','房源动态'],['todo','待办提醒'],['business','经营提醒']];
+const WECOM_MODULES=[['meter','电表告警'],['house','房源动态'],['todo','待办提醒'],['business','经营提醒']];
 function wecomModuleName(k){const x=WECOM_MODULES.find(y=>y[0]===k);return x?x[1]:k}
 function wecomChkBoxes(prefix, values){
   return WECOM_MODULES.map(([k,name])=>`<label class="chk"><input type="checkbox" id="${prefix}-${k}" ${values&&values[k]!==false?'checked':''}>${name}</label>`).join('');
@@ -911,7 +953,6 @@ function renderWeComUsers(users){
       <td>${mods}</td>
       <td>${st}</td>
       <td><button class="ghost" onclick="wecomUserSettings(${i})">设置</button>
-        <button class="ghost" onclick="testWeComUser('${esc(u.userToken)}')" ${u.userId?'':'disabled'}>测试</button>
         <button class="ghost" style="color:var(--red)" onclick="removeWeComUser('${esc(u.userToken)}')">移除</button></td></tr>`;
   }).join('')||'<tr><td colspan="6" class="muted">暂无接入用户</td></tr>';
 }
@@ -921,7 +962,7 @@ function wecomUserSettings(i){
     <div class="field"><label>企业微信 UserID</label><input id="wu-userid" value="${esc(u.userId||'')}" placeholder="企业微信通讯录里的成员账号"></div>
     <div class="field"><label>通道开关</label><select id="wu-enabled"><option value="1" ${u.enabled?'selected':''}>开启</option><option value="0" ${!u.enabled?'selected':''}>关闭</option></select></div>
     <div class="field"><label>接收板块</label>${wecomChkBoxes('wu-mod',u.modules)}</div>
-    <p class="subtitle">保存后可在列表点「测试」验证；UserID 填错会显示企业微信返回的具体原因。</p>
+    <p class="subtitle">保存后请在通道顶部点「测试（仅管理员）」；后台测试不会发给普通用户。</p>
     <div class="row" style="margin-top:12px"><button id="m-ok">保存</button><button class="ghost" onclick="closeModal()">取消</button></div>`,
     async()=>{
       const r=await api('/admin/api/push/wecom/users/'+encodeURIComponent(u.userToken),
@@ -941,12 +982,9 @@ async function saveWeCom(){
 async function testWeCom(){
   $('wecom-test-result').textContent='发送中…';
   const r=await api('/admin/api/push/wecom/test',{method:'POST',body:JSON.stringify({})});
-  $('wecom-test-result').textContent=r.ok?'已发送，请在微信查看':('失败：'+(r.message||r.error||'未知错误'));
+  const who=(r.recipients||[]).map(x=>x.username||x.tokenMasked).join('、');
+  $('wecom-test-result').textContent=r.ok?`已发管理员：${who||'—'}`:(r.message||r.error||'发送失败');
   loadWeCom();
-}
-async function testWeComUser(token){
-  const r=await api('/admin/api/push/wecom/test',{method:'POST',body:JSON.stringify({userToken:token})});
-  alert(r.ok?'已发送，请在微信查看':('失败：'+(r.message||r.error||'未知错误')));loadWeCom();
 }
 async function removeWeComUser(token){
   if(!confirm('移除该用户的企业微信接入？Bark/微信不受影响。'))return;
@@ -1228,6 +1266,7 @@ function renderModuleTemplates(module){
       <div><div class="ev-name">${esc(e.name)}</div><div class="ph"><div class="ph-h">可用占位符</div>${ph}</div></div>
       <div><div class="lbl">标题</div><input class="tpl-title" placeholder="{title}" value="${esc(t.title||'')}"></div>
       <div><div class="lbl">正文</div><textarea class="tpl-body" placeholder="{body}">${esc(t.body||'')}</textarea></div>
+      <div class="tpl-act"><button class="ghost tpl-test" data-key="${esc(e.key)}">测试这条</button></div>
     </div>`;
   }).join('');
   host.innerHTML=`<div class="tpl-box">
@@ -1246,6 +1285,23 @@ function renderModuleTemplates(module){
   host.querySelectorAll('.ch-switch button').forEach(b=>b.onclick=()=>{
     host.dataset.ch=b.dataset.ch;renderModuleTemplates(module)});
   host.querySelector('.save-tpl').onclick=()=>saveModuleTemplates(module);
+  host.querySelectorAll('.tpl-test').forEach(btn=>{
+    btn.onclick=()=>testTemplateRow(module,btn.dataset.key,ch,btn);
+  });
+}
+async function testTemplateRow(module,key,channel,btn){
+  const row=btn.closest('.tpl-row');
+  const title=row.querySelector('.tpl-title').value.trim();
+  const body=row.querySelector('.tpl-body').value.trim();
+  // 先保存当前这一条，保证测试用的是屏幕上看到的文案。
+  const saved=await api('/admin/api/push/settings',{method:'POST',body:JSON.stringify({
+    channels:{[channel]:{[key]:{title,body}}}})});
+  if(!saved.ok){toast('保存失败：'+(saved.error||'未知错误'));return}
+  btn.disabled=true;const old=btn.textContent;btn.textContent='发送中…';
+  const d=await api('/admin/api/push/template/test',{method:'POST',body:JSON.stringify({key,channel})});
+  btn.disabled=false;btn.textContent=old;
+  const who=(d.recipients||[]).map(x=>x.username||x.tokenMasked).join('、');
+  toast(d.ok?`模板测试已发管理员：${who||'—'}`:(d.message||d.error||d.reason||'发送失败'));
 }
 async function saveModuleTemplates(module){
   const host=$(TPL_MODULES[module]);if(!host)return;
@@ -1373,7 +1429,7 @@ async function saveBackupNotify(){
 }
 async function testBackupNotify(){
   const d=await api('/admin/api/push/backup-notify/test',{method:'POST'});
-  const txt=d.ok?`已发 ${d.sent||0}/${d.total||0} 人`:(d.reason==='disabled'?'未启用，先保存设置':(d.reason==='no_recipient'?'未选择接收人':(d.error||d.reason||'发送失败')));
+  const txt=d.ok?`已发管理员 ${d.sent||0}/${d.total||0} 人`:(d.reason==='no_admin'?'推送中心没有管理员账号':(d.reason==='disabled'?'未启用，先保存设置':(d.reason==='no_recipient'?'未选择接收人':(d.error||d.reason||'发送失败'))));
   $('backup-notify-status').textContent=txt;toast(txt);
 }
 async function sendTargetCustom(){

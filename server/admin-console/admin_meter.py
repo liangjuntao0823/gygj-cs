@@ -19,9 +19,16 @@
 from __future__ import annotations
 
 import secrets
+import sys
 import time
 from pathlib import Path
 from typing import Any
+
+try:
+    from meter_room import room_fields
+except ImportError:  # 源码树/单测兜底
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "meter-watch"))
+    from meter_room import room_fields
 
 CODE_ROTATE_SEC = 24 * 3600
 
@@ -130,12 +137,23 @@ class MeterConsole:
             ms = mstates.get(uid, {}) if isinstance(mstates.get(uid), dict) else {}
             shengyu = float(ms.get("shengyu") or 0.0)
             threshold = float((tenant.get("settings") or {}).get("lowThreshold") or 30.0)
+            rooms = room_fields(uid, m.get("room") or "")
+            last_ok = float(ms.get("last_ok_ts") or 0.0)
+            last_read = str(ms.get("shijian") or "")
+            if not last_read and last_ok > 0:
+                last_read = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(last_ok))
             rows.append({
-                "uid": uid, "room": str(m.get("room") or ""),
+                "uid": uid,
+                "room": rooms["room"],
+                "roomManual": rooms["roomManual"],
+                "roomAuto": rooms["roomAuto"],
+                "roomSource": rooms["roomSource"],
                 "shengyu": shengyu, "leiji": float(ms.get("leiji") or 0.0),
                 "zhuangtai": str(ms.get("zhuangtai") or ""),
                 "time": str(ms.get("shijian") or ""),
-                "lastOkTs": float(ms.get("last_ok_ts") or 0.0),
+                "lastReadAt": last_read,
+                "lastReadTs": last_ok,
+                "lastOkTs": last_ok,
                 "low": shengyu <= threshold,
             })
         return rows
@@ -171,6 +189,8 @@ class MeterConsole:
                     "lowThreshold": float(settings.get("lowThreshold") or 30.0),
                     "lowAlertEnabled": bool(settings.get("lowAlertEnabled", True)),
                     "pollIntervalSeconds": int(settings.get("pollIntervalSeconds") or 3600),
+                    "pollMode": str(settings.get("pollMode") or "interval"),
+                    "fixedPollTime": str(settings.get("fixedPollTime") or "08:00"),
                     "provider": str(settings.get("provider") or "direct"),
                 },
                 "meters": rows,
@@ -211,6 +231,44 @@ class MeterConsole:
         if res is None:
             return {"ok": False, "error": "update_failed"}
         return {"ok": True, "settings": res.get("settings")}
+
+    def set_meter_room(self, token: str, uid: str, room: str) -> dict[str, Any]:
+        """后台手动修改某块表的房号备注；空字符串表示恢复自动识别。"""
+        full = self.resolve_token(token)
+        if full is None:
+            return {"ok": False, "error": "tenant_not_found"}
+        uid = str(uid or "").strip()
+        room = str(room or "").strip()[:100]
+        tenant = self.store.load_tenants().get(full)
+        if not isinstance(tenant, dict):
+            return {"ok": False, "error": "tenant_not_found"}
+        meters = tenant.get("meters") if isinstance(tenant.get("meters"), list) else []
+        found = False
+        cleaned: list[dict[str, Any]] = []
+        for m in meters:
+            if not isinstance(m, dict):
+                continue
+            item = dict(m)
+            if str(item.get("uid") or "").strip() == uid:
+                # 户号误填进房号时按清空处理，展示层会回退到自动识别。
+                item["room"] = "" if (room.isdigit() and room == uid) else room
+                found = True
+            cleaned.append(item)
+        if not found:
+            return {"ok": False, "error": "meter_not_found"}
+        res = self.store.upsert_config(full, {"meters": cleaned})
+        if res is None:
+            return {"ok": False, "error": "update_failed"}
+        rooms = room_fields(uid, room if not (room.isdigit() and room == uid) else "")
+        # 同步 state.json，后台弹窗和 App 快照立即可见，不必等下一轮轮询。
+        doc = self.store.load_state_doc()
+        tstate = (doc.get("tenants") or {}).get(full)
+        if isinstance(tstate, dict):
+            ms = (tstate.get("meters") or {}).get(uid)
+            if isinstance(ms, dict):
+                ms["room"] = rooms["room"]
+                self.store.save_state_doc(doc)
+        return {"ok": True, "uid": uid, **rooms}
 
     def _find_tenant(self, token: str) -> dict[str, Any] | None:
         full = self.resolve_token(token)

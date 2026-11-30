@@ -54,7 +54,7 @@ struct MeterSettingsDetailView: View {
             } header: {
                 Text("查询链接")
             } footer: {
-                Text("从微信复制电表缴费页链接粘贴到这里，App 会解析 openId 作为查询身份。换微信后需更换链接（openId 随微信账号变化）。链接默认仅保存在本机；若开启下方「云端轮询」，查询链接与 openId、电表清单会同步到你自己配置的服务器，用于服务器云端定时轮询（频率可在下方自行设置）；查出来的告警是否推送到手机，由「设置 → 远程推送」里的电表 BARK / 微信双开关控制。")
+                Text("从微信复制电表缴费页链接粘贴到这里，App 会解析 openId 作为查询身份。换微信后需更换链接（openId 随微信账号变化）。链接默认仅保存在本机；若开启下方「云端轮询」，查询链接与 openId、电表清单会同步到你自己配置的服务器，用于服务器云端定时轮询（频率可在下方自行设置）；查出来的告警是否推送到手机，由「设置 → 远程推送」里的电表 BARK / 微信 / 企微开关控制。")
             }
 
             Section {
@@ -93,7 +93,7 @@ struct MeterSettingsDetailView: View {
             } header: {
                 Text("预警")
             } footer: {
-                Text("刷新后剩余电量低于阈值的房号在列表标红，拉闸房号同样标红。低电量/拉闸告警由服务器云端轮询按通道推送（在「设置 → 远程推送 → 电表推送」的 BARK / 微信开关）；App 无法常驻后台，不再使用本机本地通知，避免漏报和重复弹。")
+                Text("刷新后剩余电量低于阈值的房号在列表标红，拉闸房号同样标红。低电量/拉闸告警由服务器云端轮询按通道推送（在「设置 → 远程推送 → 电表推送」的 BARK / 微信 / 企微开关）；App 无法常驻后台，不再使用本机本地通知，避免漏报和重复弹。")
             }
 
             Section {
@@ -159,6 +159,8 @@ private struct MeterCloudWatchSection: View {
     @State private var busy = false
     @State private var tokenSaved = false
     @State private var pollTag: Int = 1          // 云端轮询间隔：1–12 小时
+    @State private var pollMode: String = "interval" // interval / fixed
+    @State private var fixedPollTime = Date()     // 每天固定轮询时间
     @State private var runningNow = false         // 「立即轮询一次」请求中
 
     @MainActor
@@ -179,7 +181,7 @@ private struct MeterCloudWatchSection: View {
             }
             .disabled(busy || runningNow)
 
-            pollIntervalBlock
+            pollScheduleBlock
 
             VStack(alignment: .leading, spacing: 10) {
                     // 服务器地址与授权码只在「设置 → 账号与服务器」维护，这里不再重复输入。
@@ -230,36 +232,68 @@ private struct MeterCloudWatchSection: View {
         } header: {
             Text("云端轮询（测试）")
         } footer: {
-            Text("这个开关只决定服务器要不要按间隔替你查询电表（查询链接/openId、阈值、间隔与电表清单会自动同步；开启时进电表首页自动拉取云端快照，关闭后保持纯手动刷新）。查出来的告警要不要推送到手机，统一到「设置 → 远程推送」里控制；服务器授权统一在「设置 → 账号与服务器」里填写。")
+            Text("这个开关只决定服务器要不要按间隔或每天固定时间替你查询电表（查询链接/openId、阈值、轮询方式与电表清单会自动同步；开启时进电表首页自动拉取云端快照，关闭后保持纯手动刷新）。查出来的告警要不要推送到手机，统一到「设置 → 远程推送」里控制；服务器授权统一在「设置 → 账号与服务器」里填写。")
         }
         .onAppear {
             tokenSaved = sync.hasToken
             let hours = store.settings.cloudPollMinutes / 60
             pollTag = (1...12).contains(hours) ? hours : 1
+            pollMode = store.settings.cloudPollMode
+            let t = store.settings.cloudFixedTime
+            fixedPollTime = Calendar.current.date(
+                bySettingHour: t.hour, minute: t.minute, second: 0, of: Date()) ?? Date()
         }
     }
 
     // MARK: 云端轮询间隔（租户级，随 config 下发，服务器热生效）
 
     @ViewBuilder
-    private var pollIntervalBlock: some View {
+    private var pollScheduleBlock: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("服务器轮询间隔")
+            Text("服务器轮询方式")
                 .font(.system(size: 12))
                 .foregroundColor(.themeText3)
-            Picker("服务器轮询间隔", selection: $pollTag) {
-                ForEach(1...12, id: \.self) { h in
-                    Text("\(h) 小时").tag(h)
-                }
+            Picker("服务器轮询方式", selection: $pollMode) {
+                Text("按小时间隔").tag("interval")
+                Text("每天固定时间").tag("fixed")
             }
-            .pickerStyle(.menu)
-            .font(.system(size: 13))
-            .onChange(of: pollTag) { _, tag in
-                store.settings.cloudPollMinutes = tag * 60
-                store.saveSettings()   // 防抖全量同步，pollIntervalSeconds 随 config 下发
+            .pickerStyle(.segmented)
+            .onChange(of: pollMode) { _, mode in
+                store.settings.cloudPollMode = mode
+                store.saveSettings()
             }
 
-            Text("云端轮询开启并同步后，由服务器按此频率（1–12 小时）代你查询电表平台；未开启时选择先保存在本机。它与本页上方仅在 App 打开时生效的「定时自动刷新」是两套机制。保存并同步后服务器下一轮即按新间隔调度，无需重启。")
+            if pollMode == "fixed" {
+                DatePicker("每天轮询时间",
+                           selection: $fixedPollTime,
+                           displayedComponents: .hourAndMinute)
+                    .datePickerStyle(.wheel)
+                    .labelsHidden()
+                    .frame(maxWidth: .infinity)
+                    .onChange(of: fixedPollTime) { _, date in
+                        let c = Calendar.current.dateComponents([.hour, .minute], from: date)
+                        store.settings.setCloudFixedTime(hour: c.hour ?? 8, minute: c.minute ?? 0)
+                        store.saveSettings()
+                    }
+                Text("每天 \(store.settings.cloudFixedTimeText) 轮询一次；选固定时间后不再按小时间隔轮询。")
+                    .font(.system(size: 10))
+                    .foregroundColor(.themeText3)
+                    .frame(maxWidth: .infinity, alignment: .center)
+            } else {
+                Picker("服务器轮询间隔", selection: $pollTag) {
+                    ForEach(1...12, id: \.self) { h in
+                        Text("\(h) 小时").tag(h)
+                    }
+                }
+                .pickerStyle(.menu)
+                .font(.system(size: 13))
+                .onChange(of: pollTag) { _, tag in
+                    store.settings.cloudPollMinutes = tag * 60
+                    store.saveSettings()   // 防抖全量同步，pollIntervalSeconds 随 config 下发
+                }
+            }
+
+            Text("两种方式二选一：按小时间隔会在上一轮结束后隔 N 小时再跑；固定时间则每天到点跑一次。保存并同步后服务器下一轮即按新设置调度，无需重启。")
                 .font(.system(size: 10))
                 .foregroundColor(.themeText3)
         }
@@ -1144,14 +1178,14 @@ struct CloudPushSettingsView: View {
         if !hub.channelWarnings.isEmpty {
             text += "\n当前失败原因已在上方「当前状态」逐条列出。"
         }
-        return text + "\nBARK 是主通道；微信公众号默认作为 Bark 副本，企业微信独立开关，不受 Bark 总开关影响。"
+        return text + "\nBARK 是主通道；微信公众号和企业微信都是独立副本通道：各自开关打开就接收，不依赖 Bark 是否开启；关掉就停止。"
     }
 
     private var moduleFooter: String {
         if !hub.isBound {
             return "请先绑定 BARK 推送通道；微信公众号和企微也都使用同一个服务器账号。"
         }
-        var text = "每行下方三个开关互相独立：BARK 决定本板块是否发主通道；微信副本只控制是否额外抄送公众号，不影响 BARK；企微只控制企业微信这一条通道，不受 BARK 总开关影响。"
+        var text = "每行下方三个开关互相独立：BARK 决定本板块是否发主通道；微信公众号和企业微信都是独立副本，开关打开就接收，不受 BARK 总开关影响；关掉就停止。"
         if !hub.channelEnabled {
             text += "\nBark 总开关已关闭，BARK 列暂不可操作；微信公众号和企业微信仍按各自的总开关独立工作。"
         }

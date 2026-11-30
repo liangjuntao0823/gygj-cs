@@ -59,6 +59,31 @@ class PushConsole:
         self.hub = hub
         self.meter = meter
 
+    def admin_tokens(self) -> list[str]:
+        """后台测试推送的唯一接收人：推送中心 role=admin；老数据没有 hub 角色时
+        再从 tenants.json 的 role=admin 补一次。绝不回退到普通用户。"""
+        if self.hub is None:
+            return []
+        tokens = [str(t) for t in self.hub.admin_tokens()]
+        if tokens:
+            return tokens
+        users = self.hub.store.doc().get("users", {}) if self.hub is not None else {}
+        tenants = self._tenants()
+        fallback: list[str] = []
+        for token, tenant in tenants.items():
+            if not isinstance(tenant, dict) or _role(tenant) != "admin":
+                continue
+            linked = str(tenant.get("notify_user_token") or "")
+            candidate = linked if isinstance(users.get(linked), dict) else str(token)
+            if isinstance(users.get(candidate), dict) and candidate not in fallback:
+                fallback.append(candidate)
+        return fallback
+
+    def admin_recipients(self) -> list[dict[str, str]]:
+        users = self.hub.store.doc().get("users", {}) if self.hub is not None else {}
+        return [{"token": t, "username": str((users.get(t) or {}).get("username") or "")}
+                for t in self.admin_tokens()]
+
     # ---- 板块清单 ----
     def _catalog(self, users: list[dict[str, Any]]) -> list[dict[str, str]]:
         known = {m["key"]: dict(m) for m in MODULES}
@@ -545,7 +570,9 @@ class PushConsole:
     def send_backup_notice(self, item: dict[str, Any], test: bool = False) -> dict[str, Any]:
         if self.hub is None:
             return {"ok": False, "error": "notify_hub_unavailable"}
-        return self.hub.send_backup_notice(item, test=test)
+        return self.hub.send_backup_notice(
+            item, test=test,
+            tokens_override=self.admin_tokens() if test else None)
 
 
     # ---- 企业微信通道（后台集中管理）----
@@ -581,7 +608,7 @@ class PushConsole:
             "relay": relay,
             "users": users,
             "modules": [{"key": k, "name": v} for k, v in (
-                ("system", "系统通知"), ("meter", "电表告警"), ("house", "房源动态"),
+                ("meter", "电表告警"), ("house", "房源动态"),
                 ("todo", "待办提醒"), ("business", "经营提醒"))],
         }
 
@@ -630,11 +657,8 @@ class PushConsole:
     def wecom_test(self, payload: dict[str, Any]) -> dict[str, Any]:
         if self.hub is None:
             return {"ok": False, "error": "notify_hub_unavailable"}
-        user_token = str((payload or {}).get("userToken") or "").strip()
-        if user_token:
-            return self.hub.test_wecom(user_token)
-        touser = str((payload or {}).get("touser") or "").strip()
-        return self.hub.wecom_relay_test(touser=touser)
+        # 后台企微测试也只发管理员；不再支持按 touser 直接指定任意成员。
+        return self._admin_test(lambda token: self.hub.test_wecom(token))
 
     def set_wecom_user(self, token: str, payload: dict[str, Any]) -> dict[str, Any]:
         if self.hub is None:
@@ -651,18 +675,56 @@ class PushConsole:
     def test_bark(self, payload: dict[str, Any]) -> dict[str, Any]:
         if self.hub is None:
             return {"ok": False, "error": "notify_hub_unavailable"}
-        token = str((payload or {}).get("userToken") or "").strip()
-        if not token:
-            return {"ok": False, "error": "user_required"}
-        return self.hub.send_test(token, channels=["bark"])
+        return self._admin_test(lambda token: self.hub.send_test(token, channels=["bark"]))
 
     def test_wechat(self, payload: dict[str, Any]) -> dict[str, Any]:
         if self.hub is None:
             return {"ok": False, "error": "notify_hub_unavailable"}
-        token = str((payload or {}).get("userToken") or "").strip()
-        if not token:
-            return {"ok": False, "error": "user_required"}
-        return self.hub.test_wechat(token)
+        return self._admin_test(lambda token: self.hub.test_wechat(token))
+
+    def _admin_test(self, sender: Any) -> dict[str, Any]:
+        """后台测试只投管理员；返回逐管理员结果，绝不因 payload 里的 userToken 改收件人。"""
+        recipients = self.admin_recipients()
+        if not recipients:
+            return {"ok": False, "error": "no_admin",
+                    "message": "推送中心还没有 role=admin 的用户，先把管理员账号角色设为管理员"}
+        results = []
+        ok_any = False
+        for row in recipients:
+            try:
+                res = sender(row["token"])
+            except Exception as exc:
+                res = {"ok": False, "error": str(exc)[:200]}
+            ok = bool(res.get("ok"))
+            ok_any = ok_any or ok
+            results.append({"token": _mask(row["token"]), "username": row["username"],
+                            "ok": ok, "error": str(res.get("error") or ""),
+                            "sent": int(res.get("sent") or 0),
+                            "total": int(res.get("total") or 0)})
+        return {"ok": ok_any, "sent": sum(1 for r in results if r["ok"]),
+                "total": len(results), "recipients": [
+                    {"username": r["username"], "tokenMasked": r["token"]} for r in results],
+                "results": results}
+
+    def test_template(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.hub is None:
+            return {"ok": False, "error": "notify_hub_unavailable"}
+        key = str((payload or {}).get("key") or "").strip()
+        module = str((payload or {}).get("module") or "").strip()
+        event = str((payload or {}).get("event") or "").strip()
+        if key and ":" in key:
+            module, event = key.split(":", 1)
+        if not module or not event:
+            return {"ok": False, "error": "bad_template_key"}
+        channel = str((payload or {}).get("channel") or "bark").strip().lower()
+        if channel not in ("bark", "wechat", "wecom"):
+            return {"ok": False, "error": "bad_channel"}
+        res = self._admin_test(
+            lambda token: self.hub.test_template(token, module, event, channel))
+        res["module"] = module
+        res["event"] = event
+        res["channel"] = channel
+        return res
 
     def remove_bark_device(self, token: str, device_id: str) -> dict[str, Any]:
         if self.hub is None:

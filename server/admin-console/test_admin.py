@@ -46,6 +46,9 @@ class FakeMeterStore:
     def load_state_doc(self) -> dict[str, Any]:
         return self._state
 
+    def save_state_doc(self, doc: dict[str, Any]) -> None:
+        self._state = doc
+
     def save_service(self, svc: dict[str, Any]) -> None:
         self.svc = svc
 
@@ -80,9 +83,32 @@ class FakeHubStore:
 
 class FakeHub:
     def __init__(self, users: dict[str, Any]):
+        self.users = users
         self.store = FakeHubStore(users)
         self.dispatch_calls: list[dict[str, Any]] = []
         self.broadcast_calls: list[dict[str, Any]] = []
+        self.test_calls: list[dict[str, Any]] = []
+
+    def admin_tokens(self):
+        return [t for t, u in self.users.items()
+                if isinstance(u, dict) and u.get("role") == "admin"]
+
+    def send_test(self, token, channels=None):
+        self.test_calls.append({"token": token, "channels": channels})
+        return {"ok": True, "sent": 1, "total": 1}
+
+    def test_wechat(self, token):
+        self.test_calls.append({"token": token, "channels": ["wechat"]})
+        return {"ok": True, "sent": 1, "total": 1}
+
+    def test_wecom(self, token):
+        self.test_calls.append({"token": token, "channels": ["wecom"]})
+        return {"ok": True, "sent": 1, "total": 1}
+
+    def test_template(self, token, module, event, channel):
+        self.test_calls.append({"token": token, "module": module,
+                                "event": event, "channel": channel})
+        return {"ok": True, "sent": 1, "total": 1}
 
     def dispatch(self, user_token, module, event_type, title, body, data=None, **kw):
         self.dispatch_calls.append({"user": user_token, "module": module,
@@ -527,6 +553,118 @@ class ReminderBoardTests(unittest.TestCase):
         todo = pc.reminder_board("todo")
         self.assertEqual(todo["summary"]["total"], 1)
         self.assertEqual(todo["items"][0]["status"], "due")
+
+
+class PushAdminOnlyTests(unittest.TestCase):
+    """b64：后台所有测试推送只发管理员；模板支持逐条测试。"""
+
+    def _build(self, with_admin=True):
+        users = {
+            "hub-admin": {"username": "涛", "role": "admin",
+                          "prefs": {"enabled": True, "modules": {"meter": True}}},
+            "hub-normal": {"username": "小李", "role": "user",
+                           "prefs": {"enabled": True, "modules": {"meter": True}}},
+        }
+        if not with_admin:
+            users["hub-admin"]["role"] = "user"
+        hub = FakeHub(users)
+        return hub, apush.PushConsole(hub, None)
+
+    def test_bark_test_ignores_payload_and_only_goes_to_admin(self):
+        hub, pc = self._build()
+        res = pc.test_bark({"userToken": "hub-normal"})
+        self.assertTrue(res["ok"])
+        self.assertEqual([c["token"] for c in hub.test_calls], ["hub-admin"])
+        self.assertEqual(res["recipients"][0]["username"], "涛")
+
+    def test_wechat_and_wecom_tests_only_go_to_admin(self):
+        hub, pc = self._build()
+        pc.test_wechat({"userToken": "hub-normal"})
+        pc.wecom_test({"touser": "hub-normal"})
+        self.assertEqual([c["token"] for c in hub.test_calls],
+                         ["hub-admin", "hub-admin"])
+
+    def test_no_admin_does_not_fall_back_to_normal_user(self):
+        hub, pc = self._build(with_admin=False)
+        res = pc.test_bark({})
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error"], "no_admin")
+        self.assertEqual(hub.test_calls, [])
+
+    def test_template_test_key_and_channel(self):
+        hub, pc = self._build()
+        res = pc.test_template({"key": "meter:low", "channel": "wechat"})
+        self.assertTrue(res["ok"])
+        self.assertEqual(hub.test_calls, [{"token": "hub-admin", "module": "meter",
+                                           "event": "low", "channel": "wechat"}])
+        self.assertEqual((res["module"], res["event"], res["channel"]),
+                         ("meter", "low", "wechat"))
+
+    def test_template_test_rejects_bad_input(self):
+        _, pc = self._build()
+        self.assertEqual(pc.test_template({"key": "meter"})["error"], "bad_template_key")
+        self.assertEqual(pc.test_template({"key": "meter:low", "channel": "sms"})["error"],
+                         "bad_channel")
+
+
+class MeterDetailRoomTests(unittest.TestCase):
+    """b64：后台电表明细的自动房号、最后抄表时间和手动改房号。"""
+
+    def setUp(self):
+        tenants = {
+            "tok_room": {
+                "enabled": True, "device": "iPhone-房号",
+                "settings": {"openId": "oid", "lowThreshold": 30,
+                             "pollIntervalSeconds": 3600, "pollMode": "fixed",
+                             "fixedPollTime": "08:30"},
+                "meters": [{"uid": "011064", "room": ""},
+                           {"uid": "012334", "room": "1座2334上"}],
+                "notify_user_token": "hub-room",
+            },
+        }
+        state = {"tenants": {"tok_room": {"meters": {
+            "011064": {"shengyu": 5, "leiji": 30, "zhuangtai": "正常",
+                       "shijian": "2026-11-30 10:20:00"},
+            "012334": {"shengyu": 50, "leiji": 80, "zhuangtai": "正常",
+                       "shijian": "2026-11-30 11:00:00"},
+        }}}}
+        self.store = FakeMeterStore(tenants, state, {})
+        self.hub = FakeHub({"hub-room": {"username": "涛"}})
+        self.mc = amet.MeterConsole(self.store, self.hub)
+
+    def test_detail_auto_room_and_last_read(self):
+        t = self.mc.tenants()["tenants"][0]
+        row = next(m for m in t["meters"] if m["uid"] == "011064")
+        self.assertEqual(row["roomAuto"], "1座1043A")
+        self.assertEqual(row["room"], "1座1043A")
+        self.assertEqual(row["roomSource"], "auto")
+        self.assertEqual(row["lastReadAt"], "2026-11-30 10:20:00")
+        manual = next(m for m in t["meters"] if m["uid"] == "012334")
+        self.assertEqual(manual["room"], "1座2334上")
+        self.assertEqual(manual["roomManual"], "1座2334上")
+        self.assertEqual(manual["roomSource"], "manual")
+
+    def test_settings_expose_poll_mode(self):
+        s = self.mc.tenants()["tenants"][0]["settings"]
+        self.assertEqual(s["pollMode"], "fixed")
+        self.assertEqual(s["fixedPollTime"], "08:30")
+
+    def test_set_room_manual_and_clear(self):
+        res = self.mc.set_meter_room("tok_room", "011064", "1座1043A手改")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["roomManual"], "1座1043A手改")
+        self.assertEqual(res["room"], "1座1043A手改")
+        res2 = self.mc.set_meter_room("tok_room", "011064", "")
+        self.assertTrue(res2["ok"])
+        self.assertEqual(res2["roomManual"], "")
+        self.assertEqual(res2["room"], "1座1043A")
+        self.assertEqual(res2["roomSource"], "auto")
+
+    def test_set_room_uid_is_cleared(self):
+        res = self.mc.set_meter_room("tok_room", "011064", "011064")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["roomManual"], "")
+        self.assertEqual(res["room"], "1座1043A")
 
 
 if __name__ == "__main__":

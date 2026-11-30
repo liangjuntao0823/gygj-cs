@@ -299,6 +299,11 @@ def route_request(handler: Any, method: str, path: str, admin: Any) -> bool:
 
     rest = path[len(PREFIX + "/api/meter/tenants"):]
     segs = [urllib.parse.unquote(s) for s in rest.strip("/").split("/") if s]
+    if len(segs) == 4 and segs[1] == "meters" and segs[3] == "room" and method == "POST":
+        body = _read_body(handler)
+        res = admin.meter.set_meter_room(segs[0], segs[2], str(body.get("room") or ""))
+        _send_json(handler, 200 if res.get("ok") else 400, res)
+        return True
     if len(segs) == 2 and segs[1] == "enabled":
         body = _read_body(handler)
         res = admin.meter.set_enabled(segs[0], bool(body.get("enabled")))
@@ -336,6 +341,11 @@ def route_request(handler: Any, method: str, path: str, admin: Any) -> bool:
         return True
     if path == PREFIX + "/api/push/channels" and method == "GET":
         _send_json(handler, 200, admin.push.channels_status())
+        return True
+    if path == PREFIX + "/api/push/template/test" and method == "POST":
+        body = _read_body(handler)
+        res = admin.push.test_template(body)
+        _send_json(handler, 200 if res.get("ok") else 400, res)
         return True
     if path == PREFIX + "/api/push/bark/test" and method == "POST":
         body = _read_body(handler)

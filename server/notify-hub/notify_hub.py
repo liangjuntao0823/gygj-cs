@@ -119,7 +119,10 @@ def render_text(text: str, variables: dict[str, Any]) -> str:
     """
     def _repl(m: re.Match) -> str:
         return str(variables.get(m.group(1), ""))
-    s = _PLACEHOLDER_RE.sub(_repl, str(text or ""))
+    text = str(text or "")
+    # 旧模板可能直接写中文「{房号}」；统一按 room 别名替换，避免只能显示户号。
+    text = text.replace("{房号}", str(variables.get("房号") or variables.get("room") or ""))
+    s = _PLACEHOLDER_RE.sub(_repl, text)
     lines: list[str] = []
     for ln in s.split("\n"):
         ln = re.sub(r"[ \t]+", " ", ln)
@@ -408,7 +411,8 @@ class HubRuntime:
         modules = cfg.get("modules") if isinstance(cfg.get("modules"), dict) else {}
         clean_modules = {}
         for module in WECOM_MODULES:
-            clean_modules[module] = modules.get(module, True) is not False
+            # b64：系统通知不再提供独立开关，始终跟随企微通道开启。
+            clean_modules[module] = True if module == "system" else (modules.get(module, True) is not False)
         return {
             "enabled": cfg.get("enabled") is True,
             "userId": str(cfg.get("userId") or "").strip()[:128],
@@ -632,7 +636,7 @@ class HubRuntime:
         raw_wecom = user.get("wecom") if isinstance(user.get("wecom"), dict) else {}
         raw_wmods = raw_wecom.get("modules") if isinstance(raw_wecom.get("modules"), dict) else {}
         for module in WECOM_MODULES:
-            wecom_modules[module] = raw_wmods.get(module, True) is not False
+            wecom_modules[module] = True if module == "system" else (raw_wmods.get(module, True) is not False)
         prefs["wecomModules"] = wecom_modules
         view: dict[str, Any] = {
             "ok": True,
@@ -1269,10 +1273,11 @@ class HubRuntime:
         "{body}": "服务器运维告警原始正文（告警项、当前值和处理提示）",
     }
     METER_PLACEHOLDER_DOCS = {
-        "{label}": "电表显示名：优先用 App 备注的房号，没备注时按户号推导",
+        "{label}": "电表显示名：优先用 App 备注的房号，没备注时按户号推导（兼容旧模板）",
+        "{room}": "房号：{label} 的显式别名，推荐用这个；识别失败也不会回退成户号",
         "{remain}": "本次查询到的剩余电量（度）",
         "{threshold}": "App 设置里的低电量提醒阈值（度）",
-        "{uid}": "电表户号（平台户号，不是房源房号）",
+        "{uid}": "电表户号（平台户号，不是房源房号；要房号请用 {room}）",
     }
 
     # 后台每个板块可编辑的推送事件（固定清单，不依赖历史事件是否出现过）。
@@ -1285,13 +1290,13 @@ class HubRuntime:
         )},
         {"module": "meter", "name": "电表", "events": (
             {"event": "low", "name": "低电量",
-             "placeholders": ("{label}", "{remain}", "{threshold}", "{uid}"),
+             "placeholders": ("{label}", "{room}", "{remain}", "{threshold}", "{uid}"),
              "placeholderDocs": METER_PLACEHOLDER_DOCS},
             {"event": "off", "name": "拉闸",
-             "placeholders": ("{label}", "{remain}", "{threshold}", "{uid}"),
+             "placeholders": ("{label}", "{room}", "{remain}", "{threshold}", "{uid}"),
              "placeholderDocs": METER_PLACEHOLDER_DOCS},
             {"event": "recover", "name": "恢复合闸",
-             "placeholders": ("{label}", "{uid}"),
+             "placeholders": ("{label}", "{room}", "{uid}"),
              "placeholderDocs": METER_PLACEHOLDER_DOCS},
             {"event": "monitor", "name": "监控异常/恢复", "placeholders": ("{body}",)},
             {"event": "summary", "name": "启动汇总", "placeholders": ("{body}",)},
@@ -1611,18 +1616,33 @@ class HubRuntime:
             self.store.save(d)
         return {"ok": True, "settings": self._admin_push().get("backupNotify")}
 
-    def send_backup_notice(self, item: dict[str, Any], test: bool = False) -> dict[str, Any]:
+    def admin_tokens(self) -> list[str]:
+        """后台测试推送的唯一合法接收人：推送中心里 role=admin 的用户。"""
+        doc = self.store.doc()
+        users = doc.get("users") if isinstance(doc.get("users"), dict) else {}
+        return [str(token) for token, user in users.items()
+                if isinstance(user, dict) and str(user.get("role") or "normal") == "admin"]
+
+    def send_backup_notice(self, item: dict[str, Any], test: bool = False,
+                           tokens_override: list[str] | None = None) -> dict[str, Any]:
         """按后台配置给选中的用户名下发“服务器备份完成”。
 
         手动备份、每日 03:00 自动备份都会调用；未启用/未选人时不发，绝不群发。
+        测试（test=True）只发管理员，且忽略“备份通知是否启用”和勾选名单。
         返回逐用户结果，后台可直接展示。
         """
         settings = self._admin_push().get("backupNotify") or {}
-        if not settings.get("enabled"):
-            return {"ok": False, "reason": "disabled", "sent": 0, "total": 0, "results": []}
-        tokens = [str(t) for t in (settings.get("userTokens") or []) if str(t)]
-        if not tokens:
-            return {"ok": False, "reason": "no_recipient", "sent": 0, "total": 0, "results": []}
+        if test:
+            tokens = [str(t) for t in (tokens_override or self.admin_tokens()) if str(t)]
+            if not tokens:
+                return {"ok": False, "reason": "no_admin", "sent": 0, "total": 0,
+                        "results": [], "message": "推送中心还没有 role=admin 的用户"}
+        else:
+            if not settings.get("enabled"):
+                return {"ok": False, "reason": "disabled", "sent": 0, "total": 0, "results": []}
+            tokens = [str(t) for t in (settings.get("userTokens") or []) if str(t)]
+            if not tokens:
+                return {"ok": False, "reason": "no_recipient", "sent": 0, "total": 0, "results": []}
         doc = self.store.doc()
         users = doc.get("users") if isinstance(doc.get("users"), dict) else {}
         valid = [t for t in tokens if isinstance(users.get(t), dict)]
@@ -1722,19 +1742,19 @@ class HubRuntime:
                         for ev in (user.get("events") or []))
                     if duplicated:
                         continue
-                # 微信仍是 Bark 的补充副本；企微是独立通道，Bark 关掉也要能单独发。
-                wechat_ready = bark_on and wechat_on and self._wechat_ready(user)
+                # b64：微信/企微都是独立副本，Bark 关掉或无设备时仍可单独触达。
+                wechat_ready = wechat_on and self._wechat_ready(user)
                 if not bark_ready and not wechat_ready and not wecom_ready:
                     reason = "user_disabled" if not bark_global_on else "module_disabled"
                     self._suppressed_locked(doc, user, module, event_type, title, body, data,
                                             reason)
                     continue
-                # Bark 模块关了就只发企微；不要让企微把 Bark 又带起来。
+                # Bark 模块关了就只发微信/企微；不要让副本把 Bark 又带起来。
                 devices = [] if not bark_ready else [d for d in user.get("devices", [])
                            if self.device_allows(d, module)
                            and (not ex_dev or str(d.get("device_id") or "") != ex_dev)
                            and (not ex_src or str(d.get("source_device_id") or "") != ex_src)]
-                if not devices and not wecom_ready:
+                if not devices and not wecom_ready and not wechat_ready:
                     self._suppressed_locked(doc, user, module, event_type, title, body, data,
                                             "no_device")
                     continue
@@ -1836,9 +1856,9 @@ class HubRuntime:
                 wecom_users += 1
         log.info("房源广播 %s/%s 投递 %d/%d，微信触达用户 %d，企微触达用户 %d，总触达用户 %d",
                  module, event_type, total_sent, total_dev, wechat_users, wecom_users, reach_users)
-        # ok：所有实际 Bark 目标设备都成功，或没有 Bark 目标但企微成功。
+        # ok：所有实际 Bark 目标设备都成功；没有 Bark 目标时微信或企微任一成功也算触达。
         return {"ok": (total_dev > 0 and total_sent == total_dev)
-                      or (total_dev == 0 and wecom_users > 0),
+                      or (total_dev == 0 and (wecom_users > 0 or wechat_users > 0)),
                 "sent": total_sent, "total": total_dev, "users": len(targets),
                 "reachUsers": reach_users, "wechatUsers": wechat_users,
                 "wecomUsers": wecom_users,
@@ -1850,10 +1870,11 @@ class HubRuntime:
                  exclude_device_id: str = "",
                  exclude_source_device_id: str = "",
                  device_ids: list[str] | None = None,
-                 channels: list[str] | None = None) -> dict[str, Any]:
+                 channels: list[str] | None = None,
+                 dedup: bool = True) -> dict[str, Any]:
         """业务模块统一入口：只按 user_token 投该用户名下设备，绝不跨用户群发。
         exclude_* 用于“只通知本账号其他设备”，例如本机刚改完房源时跳过本机 Bark。
-        channels 为空表示沿用旧行为（Bark 主通道 + 微信副本 + 企微独立）；
+        channels 为空表示三通道按各自开关独立投递（Bark 主通道，微信/企微副本）；
         显式传入时只投选中的通道，后台手动推送据此支持多选。"""
         module = str(module or "generic")[:32]
         event_type = str(event_type or "alert")[:32]
@@ -1904,9 +1925,9 @@ class HubRuntime:
             wecom_ready = (want_wecom and not excluded_for_wecom
                            and self._wecom_ready(user, module,
                                                  self._admin_push(doc).get("wecom") or {}))
-            # 后台显式选微信时允许它独立发；旧行为仍保持“微信只是 Bark 副本”。
-            wechat_ready = (want_wechat and wechat_on and self._wechat_ready(user)
-                            and (requested is not None or bark_on))
+            # b64：微信与企微都是独立副本通道。只要各自总开关、板块开关和渠道
+            # 配置有效就发送，不再要求 Bark 总开关开启或有 Bark 设备。
+            wechat_ready = want_wechat and wechat_on and self._wechat_ready(user)
             bark_ready = want_bark and bark_global_on and bark_on
             if not bark_ready and not wechat_ready and not wecom_ready:
                 reason = "user_disabled" if not bark_global_on else "module_disabled"
@@ -1917,27 +1938,28 @@ class HubRuntime:
                        and (not ex_dev or str(d.get("device_id") or "") != ex_dev)
                        and (not ex_src or str(d.get("source_device_id") or "") != ex_src)
                        and (not wanted or str(d.get("device_id") or "") in wanted)]
-            if not devices and not wecom_ready and not (requested is not None and wechat_ready):
+            if not devices and not wecom_ready and not wechat_ready:
                 return self._suppressed_locked(doc, user, module, event_type, title, body, data, "no_device")
 
             fp = self._fingerprint(user_token, module, event_type, title, body)
             ts_now = now_ts()
-            for ev in reversed(list(user.get("events", []))[-DEDUP_LOOKBACK:]):
-                if not isinstance(ev, dict):
-                    continue
-                same_idem = bool(idem_key) and ev.get("idem_key") == idem_key
-                same_fp = (ev.get("fingerprint") == fp
-                           and ts_now - float(ev.get("ts") or 0) < DEDUP_WINDOW_SEC)
-                if (same_idem or same_fp) and ev.get("status") in (
-                        "sent", "partial", "ok", "wechat", "wecom", "pending"):
-                    total = int(ev.get("total") or 0)
-                    sent_n = int(ev.get("sent") or 0)
-                    wecom_ok = bool((ev.get("wecom") or {}).get("ok"))
-                    wechat_ok = bool((ev.get("wechat") or {}).get("ok"))
-                    return {"ok": (ev.get("status") != "pending"
-                                   and ((total > 0 and sent_n == total) or wecom_ok or wechat_ok)),
-                            "dedup": True, "sent": sent_n, "total": total,
-                            "event_id": ev.get("id")}
+            if dedup:
+                for ev in reversed(list(user.get("events", []))[-DEDUP_LOOKBACK:]):
+                    if not isinstance(ev, dict):
+                        continue
+                    same_idem = bool(idem_key) and ev.get("idem_key") == idem_key
+                    same_fp = (ev.get("fingerprint") == fp
+                               and ts_now - float(ev.get("ts") or 0) < DEDUP_WINDOW_SEC)
+                    if (same_idem or same_fp) and ev.get("status") in (
+                            "sent", "partial", "ok", "wechat", "wecom", "pending"):
+                        total = int(ev.get("total") or 0)
+                        sent_n = int(ev.get("sent") or 0)
+                        wecom_ok = bool((ev.get("wecom") or {}).get("ok"))
+                        wechat_ok = bool((ev.get("wechat") or {}).get("ok"))
+                        return {"ok": (ev.get("status") != "pending"
+                                       and ((total > 0 and sent_n == total) or wecom_ok or wechat_ok)),
+                                "dedup": True, "sent": sent_n, "total": total,
+                                "event_id": ev.get("id")}
 
             event = {
                 "id": "ev_" + secrets.token_hex(8), "ts": ts_now, "at": iso_now(),
@@ -1985,8 +2007,8 @@ class HubRuntime:
                 time.sleep(interval)
         total = len(snapshot)
 
-        # b44：微信仅作为 Bark 的补充副本。Bark 已成立（有设备）时才顺带发微信，
-        # 微信成功/失败不再反向改变事件状态，也不弥补 Bark 0 台的结果。
+        # b64：微信是独立副本通道，Bark 0 台也能单独成功；微信成功/失败
+        # 不改变 Bark 设备结果，只影响事件整体触达状态。
         wx: dict[str, Any] = {}
         if wechat_ready:
             try:
@@ -2323,8 +2345,10 @@ class HubRuntime:
             incoming = payload.get("modules")
             if isinstance(incoming, dict):
                 for module in WECOM_MODULES:
-                    if module in incoming:
+                    if module in incoming and module != "system":
                         copy_modules[module] = bool(incoming.get(module))
+            # 旧档案里可能有 system=False；升级后统一强制开启，避免老账号收不到系统通知。
+            copy_modules["system"] = True
             changed_id = user_id != old_cfg["userId"]
             user["wecom"] = {
                 "enabled": enabled,
@@ -2498,6 +2522,39 @@ class HubRuntime:
             user_token, "system", "test", "公寓管家推送通道测试",
             f"通道正常 · {iso_now()} · 本条仅发送到你账号绑定的设备。",
             level="active", channels=channels)
+
+    def test_template(self, user_token: str, module: str, event_type: str,
+                      channel: str) -> dict[str, Any]:
+        """按当前选中的通道 + 模块/事件模板发一条测试；调用方保证只发管理员。"""
+        channel = str(channel or "bark").strip().lower()
+        if channel not in CHANNEL_ORDER:
+            return {"ok": False, "reason": "bad_channel", "sent": 0, "total": 0}
+        module = str(module or "system")[:32]
+        event_type = str(event_type or "test")[:32]
+        if module == "meter":
+            title = "【测试】电表通知模板"
+            body = "1座1043A 剩余 12.5 度（阈值 30 度），请及时充值。"
+            data = {"label": "1座1043A", "room": "1座1043A", "uid": "011064",
+                    "remain": "12.5", "threshold": "30", "test": True}
+        elif module == "house":
+            title = "【测试】房源动态模板"
+            body = "新增房源：1座2334上，租金 1100 元。"
+            data = {"title": "新增房源", "body": body, "test": True}
+        elif module == "todo":
+            title = "【测试】待办提醒模板"
+            body = "有一条待办将在 10 分钟后到期，请及时处理。"
+            data = {"title": "待办提醒", "body": body, "test": True}
+        elif module == "business":
+            title = "【测试】经营提醒模板"
+            body = "1座2334上 租期将在 3 天后到期，请提前联系租客。"
+            data = {"title": "经营提醒", "body": body, "test": True}
+        else:
+            title = "【测试】系统通知模板"
+            body = "这是一条系统通知模板测试。"
+            data = {"title": "系统通知", "body": body, "test": True}
+        return self.dispatch(user_token, module, event_type, title, body,
+                             data=data, channels=[channel], dedup=False)
+
 
     # ---- 通知文案模板（用户级，存 notify.json）----
 

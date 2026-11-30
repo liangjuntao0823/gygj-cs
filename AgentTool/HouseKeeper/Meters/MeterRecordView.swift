@@ -44,7 +44,7 @@ struct MeterRecordView: View {
                 refreshRecordsBody
             }
         }
-        .navigationTitle(meter.room.isEmpty ? "\(meter.uid) · 详情" : "\(meter.room) · 详情")
+        .navigationTitle("\(meter.roomOrUID) · 详情")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
@@ -224,7 +224,7 @@ struct MeterRecordView: View {
     private func exportCSV() async {
         do {
             let recs = try await currentProvider().payRecords(store: store, uid: meter.uid)
-            let room = meter.room.isEmpty ? meter.uid : meter.room
+            let room = meter.roomOrUID
             var rows: [[String]] = [["房号", "电表用户号", "订单号", "充值金额", "充值时间", "状态"]]
             for r in recs {
                 rows.append([room, meter.uid, r.paymentOrder, r.paymentPayMoney, r.paymentPayDate, r.paid ? "成功" : "未支付"])
@@ -248,7 +248,7 @@ struct MeterRecordView: View {
     private func exportRefreshLogsCSV() {
         let logs = refreshLogs
         guard !logs.isEmpty else { return }
-        let room = meter.room.isEmpty ? meter.uid : meter.room
+        let room = meter.roomOrUID
         var rows: [[String]] = [["房号", "电表用户号", "第几次刷新", "剩余电量(度)", "刷新时间"]]
         for (idx, item) in logs.enumerated() {
             let t = DateFormatter.exportStamp.string(from: Date(timeIntervalSince1970: item.t))
