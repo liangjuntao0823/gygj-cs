@@ -375,8 +375,9 @@ func begin(id: UUID,
     }
 
     func hasPausedAutoSync() -> Bool {
-        running.contains { $0.kind == .cloudPull && $0.state == .paused
-            && ($0.source == "自动对账" || $0.title.contains("自动同步")) }
+        // b55：不只挡自动对账——任何暂停中的同步任务都先等用户点「继续」，
+        // 否则定时轮询可能在暂停期间另开一条任务，造成重复拉取/重复上传。
+        running.contains { $0.state == .paused && $0.isPausable }
     }
 
     /// 点暂停：先只打请求标记，不立刻伪装成已暂停；执行器在下一套房/下一个文件边界收尾后落 .paused。
@@ -1913,8 +1914,12 @@ struct TaskRowView: View {
                     Text("进度：\(detail)").font(.caption2).foregroundColor(.secondary)
                 }
             } else if record.state == .paused {
+                ProgressView(value: record.fraction)
+                    .tint(.orange)
+                Text("已完成 \(record.done)/\(record.total) · 点「继续」从断点接着跑")
+                    .font(.caption2).foregroundColor(.orange)
                 if !record.note.isEmpty {
-                    Text(record.note).font(.caption2).foregroundColor(.orange)
+                    Text(record.note).font(.caption2).foregroundColor(.secondary)
                 }
                 if let detail = record.detail, !detail.isEmpty {
                     Text("已保存进度：\(detail)").font(.caption2).foregroundColor(.secondary)

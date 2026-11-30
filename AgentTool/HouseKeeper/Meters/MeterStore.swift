@@ -1086,8 +1086,16 @@ final class NotifyHub: ObservableObject {
             "sourceDeviceId": HouseRemoteClient.shared.originDeviceId
         ]
         do {
-            let obj = try await request("register", method: "POST", body: body,
+            var obj: NotifyHubResponse
+            do {
+                obj = try await request("register", method: "POST", body: body,
                                         bearer: tenantToken.isEmpty ? nil : tenantToken)
+            } catch let e as NSError where e.code == 401 && !oldToken.isEmpty {
+                // 本机还留着旧通知令牌、但服务器已删档/换绑：自动回退到账号持久令牌重新建档，
+                // 不能把「令牌码不对」直接甩给用户（此时页面上已经没有任何输入入口）。
+                guard let tenant = MeterCloudSync.persistedToken(), !tenant.isEmpty else { throw e }
+                obj = try await request("register", method: "POST", body: body, bearer: tenant)
+            }
             applyProfile(obj)
             if !fallbackCode.isEmpty { rememberEnrollCode(fallbackCode) }
             // 仅首次拿到新的通道账号令牌（注册/换机登录）才补同步；已登录添加设备时 token 不变，不重复推电表配置
