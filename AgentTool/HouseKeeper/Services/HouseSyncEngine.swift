@@ -638,12 +638,14 @@ final class HouseSyncEngine: ObservableObject {
         let allHouses = try context.fetch(FetchDescriptor<House>())
         // b56：服务器返回空清单/明显不完整清单时，绝不能按“孤儿”清空本机。
         // 这是本次“App 房源全没了、媒体还在”的直接原因：一次空全量被当成服务器全删。
-        if !allHouses.isEmpty {
+        // 只对“曾经同步过”的本地房源做保护；纯本地未上传的房源本来就不该被删。
+        let syncedHouses = allHouses.filter { revMap[$0.mediaRoomKey] != nil }
+        if !syncedHouses.isEmpty {
             if remoteKeys.isEmpty {
                 throw HouseAPIError(message: "服务器返回空房源清单，已保护本机房源，请稍后重试")
             }
-            if allHouses.count >= 5 && remoteKeys.count * 2 < allHouses.count {
-                throw HouseAPIError(message: "服务器清单仅 \(remoteKeys.count)/\(allHouses.count) 套，疑似不完整，已停止清理本机")
+            if syncedHouses.count >= 5 && remoteKeys.count * 2 < syncedHouses.count {
+                throw HouseAPIError(message: "服务器清单仅 \(remoteKeys.count)/\(syncedHouses.count) 套，疑似不完整，已停止清理本机")
             }
         }
         var changed = 0
