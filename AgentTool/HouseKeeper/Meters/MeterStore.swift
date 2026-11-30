@@ -768,6 +768,9 @@ struct NotifyHubPrefs: Codable, Equatable {
 
 /// 企业微信通道（自建中继）。App 只保存 UserID 和板块开关，不接触 corpid/secret。
 struct NotifyHubWeCom: Codable, Equatable {
+    /// 配置接口回 enabled/modules；投递接口（test/dispatch）也复用同一个 wecom 字段，
+    /// 额外回 ok/error。加在这里兼容两种响应，避免再拆一套模型。
+    var ok: Bool? = nil
     var enabled: Bool? = nil
     var userId: String? = nil
     var modules: [String: Bool]? = nil
@@ -1093,6 +1096,12 @@ final class NotifyHub: ObservableObject {
         guard !body.isEmpty else { return nil }
         do {
             let obj = try await requestRaw("wecom", method: "POST", body: body)
+            if obj["ok"] as? Bool == false {
+                let msg = (obj["message"] as? String)
+                    ?? (obj["error"] as? String) ?? "保存失败"
+                wecomLastError = msg
+                return msg
+            }
             applyWeCom(obj)
             wecomLastError = ""
             return nil
