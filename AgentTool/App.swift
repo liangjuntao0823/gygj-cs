@@ -97,6 +97,8 @@ struct AgentToolApp: App {
         }
         // b29：统一仓库层拿到 HouseStore 主 context；所有视图的房源读写都从这里进。
         HouseRepository.shared.configure(context: houseContainer.mainContext)
+        // b56：启动即补拉租户角色/用户名；纯 App 用户没有通知中心档案，后台设了管理员这里也能生效。
+        Task { await MeterCloudSync.shared.refreshTenantProfile() }
     }
 
     /// v1.8：找回被隔离的主库文件（此前容器初始化失败时自动移入 backup_<时间戳> 的 store 文件）。

@@ -594,6 +594,11 @@ final class MeterCloudSync {
         let role = (obj["role"] as? String) ?? "normal"
         let name = (obj["username"] as? String) ?? ""
         NotifyHub.shared.applyTenantProfile(role: role, username: name)
+        // 老租户档案里还没有 username：本机已有名字就顺手补推一次，后台不再显示“未命名用户”。
+        if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let local = CloudUser.username.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !local.isEmpty { await pushUsername(local) }
+        }
     }
 
     func clearToken() {
