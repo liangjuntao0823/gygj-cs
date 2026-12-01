@@ -1381,7 +1381,15 @@ final class TaskRetryPerformer {
                 }
                 // b29：把原“待同步”日志就地收口成成功，并带上具体改动；
                 // 任务中心不再另写一条通用成功日志。
+                let hadPending = HousePendingRegistry.change(for: key) != nil
                 HouseRepository.shared.completePending(key, remoteKey: remote.roomKey)
+                // b68：状态修改任务没有走 markPending，重试成功后要补一条「修改房源 成功」，
+                // 否则操作日志里这次动作只剩任务中心、没有最终结果。
+                if !hadPending && item.title == "修改房源" {
+                    BackupLogStore.log(category: "房源", action: "修改房源", result: "成功",
+                                       detail: item.detail ?? "已保存到服务器",
+                                       room: key, cloud: true)
+                }
                 completed.insert(key)
             } catch {
                 failures.append(key)
