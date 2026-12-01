@@ -173,7 +173,7 @@ log "健康检查"
 fail=0
 wait_http "Bark" "http://127.0.0.1:8081/ping" 200 30 || fail=1
 wait_http "企微中继" "http://127.0.0.1:8090/health" 200 30 || fail=1
-wait_http "麻将首页" "http://127.0.0.1:8878/" 302 40 || fail=1
+wait_http "麻将首页" "http://127.0.0.1:8878/" 200 40 || fail=1
 wait_http "公寓管家 house health" "http://127.0.0.1:8082/api/house/health" 200 40 || fail=1
 wait_http "公寓管家 meter health" "http://127.0.0.1:8082/api/meter/health" 200 40 || fail=1
 wait_http "在线更新" "http://127.0.0.1:8082/api/public/app-update" 200 30 || fail=1

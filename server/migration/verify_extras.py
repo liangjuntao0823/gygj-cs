@@ -72,7 +72,7 @@ def main() -> int:
 
     print("== 迁移包完整性 ==")
     for app, meta in extras.get("apps", {}).items():
-        root = pkg / "apps" / ("jianli-majiang" if app == "jianli" else app)
+        root = pkg / "apps" / {"jianli": "jianli-majiang", "bark": "bark-server", "wecom": "wecom-push"}.get(app, app)
 
         def _files(root=root, meta=meta):
             files = [p for p in root.rglob("*") if p.is_file()]
