@@ -251,7 +251,7 @@ struct AgentToolApp: App {
                         HouseImportIntent.shared.request()
                         return
                     }
-                    // 旧对象存储配置导入已下线：只接受备份 zip
+                    // 只接受备份 zip
                     BackupImportHandler.handleIncomingZip(url)
                 }
                 // v2.51：电梯码全屏页（URL Scheme / 设置页预览触发）

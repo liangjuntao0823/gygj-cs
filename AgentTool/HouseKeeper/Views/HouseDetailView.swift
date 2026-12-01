@@ -797,7 +797,7 @@ struct HouseDetailView: View {
         let displayNo = house.displayRoomNo
         let statusDetail = "状态：\(oldStatus.label) → \(newStatus.label)"
         if HouseServerMode.ready {
-            // 服务器模式：状态切换直接推服务器权威库，不走旧 COS 账本链路；失败入待补传队列
+            // 服务器模式：状态切换直接推服务器权威库；失败入待补传队列
             Task {
                 do {
                     _ = try await HouseRepository.shared.push(house, changedFields: ["status"])
@@ -836,7 +836,7 @@ struct HouseDetailView: View {
 
     // MARK: - 单房刷新
 
-    /// 右上角单房刷新：旧桶 info.json 拉取检测已下线；服务器下行由同步引擎承接
+    /// 右上角单房刷新：服务器下行由同步引擎承接
     @MainActor
     private func refreshSingleHouse() async {
         guard HouseServerMode.ready else {
@@ -934,7 +934,7 @@ struct HouseDetailView: View {
             }
             return
         }
-        // 未接入服务器：旧桶下载兜底已下线
+        // 未接入服务器：不做云端下载
         isDownloading = false
         cloudDeleteMessage = "未接入服务器，无法下载服务器房源"
     }
@@ -975,7 +975,7 @@ struct HouseDetailView: View {
                 }
                 return
             }
-            // 未接入服务器：旧桶补缺兜底已下线
+            // 未接入服务器：不做云端补缺
             await MainActor.run { isDownloading = false }
         }
     }
@@ -1011,7 +1011,7 @@ struct HouseDetailView: View {
                 }
                 return
             }
-            // 未接入服务器：旧桶预下载兜底已下线，直接放行本次操作
+            // 未接入服务器：不做云端预下载，直接放行本次操作
             await MainActor.run { isDownloading = false }
             action()
         }
@@ -1031,7 +1031,7 @@ struct HouseDetailView: View {
 
     private func deleteHouse() {
         // 删除：服务器模式先删服务器权威库、成功后删本机记录；未接入仅删本地。
-        // 旧桶文件夹删除编排已下线；服务器模式删除服务器权威库与磁盘媒体。
+        // 服务器模式删除服务器权威库与磁盘媒体。
         let roomKey = house.mediaRoomKey
         // 删除事件不能先写“成功”：服务器硬删可能失败，账本文件也会随房源目录被删。
         // 统一在真正删完后写一条云端 ops；失败分支只写失败。
@@ -1070,7 +1070,7 @@ struct HouseDetailView: View {
             }
             return
         }
-        // 未接入服务器：旧桶删除编排已下线，仅删本地（目录/状态标记/待传队列/数据库记录）
+        // 未接入服务器：仅删本地（目录/状态标记/待传队列/数据库记录）
         MediaStore.deleteHouseDirectory(roomKey: roomKey)
         SyncFailStore.clear(roomKey)
         UnreadCloudHouseStore.clear(roomKey)
@@ -1146,7 +1146,7 @@ struct HouseDetailView: View {
         s.filter { !$0.isWhitespace }
     }
 
-    /// 分享入口：仅做素材前置校验（旧对象存储配置校验已下线，分享回退本地媒体 + 文字系统面板）
+    /// 分享入口：仅做素材前置校验，分享回退本地媒体 + 文字系统面板
     private func shareHouseCard() {
         guard !house.mediaItems.isEmpty else {
             shareError = "这套房源还没有照片或视频，先编辑添加素材再分享"
@@ -1174,7 +1174,7 @@ struct HouseDetailView: View {
         presentDetailShare(videoShareQueue[videoShareIndex])
     }
 
-    /// v2.17：只分享视频——不走云端卡片（无需备案域名、无需对象存储配置）。
+    /// v2.17：只分享视频——直接走本地媒体，不走云端卡片。
     /// 把本地视频转成 mp4 后以「视频素材」交给系统分享面板，微信按视频消息接收（有缩略图、可播放）；
     /// 同时在相册留一份副本，万一某个微信版本仍按文件接收，可从相册再发一次。
     private func startVideoOnlyShare() {
@@ -1256,7 +1256,7 @@ struct HouseDetailView: View {
             }
             return
         }
-        // 未接入服务器：旧桶卡片链接已下线，回退本地媒体 + 文字系统分享
+        // 未接入服务器：回退本地媒体 + 文字系统分享
         let localUrls: [URL] = files.compactMap { f in
             let u = MediaStore.url(for: f.name, roomKey: roomKey)
             return FileManager.default.fileExists(atPath: u.path) ? u : nil

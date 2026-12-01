@@ -11,7 +11,7 @@ struct HouseLedgerView: View {
     @State private var events: [HouseLedgerEvent] = []
     @State private var isSyncing = false
     @State private var syncHint: String?
-    /// 数据来源标识：服务器账本 / 旧云端账本 / 本机镜像
+    /// 数据来源标识：服务器账本 / 本机镜像
     @State private var sourceText: String = "本机镜像"
     @State private var sourceIsServer = false
 

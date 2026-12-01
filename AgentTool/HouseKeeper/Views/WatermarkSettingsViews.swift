@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 
 /// 分享页水印设置与预览（只影响分享图渲染，不写原图）。
-/// 不依赖对象存储或服务器配置。
+/// 不依赖网络或服务器配置。
 struct WatermarkSettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var enabled: Bool

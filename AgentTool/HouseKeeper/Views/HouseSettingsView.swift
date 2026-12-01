@@ -515,16 +515,15 @@ struct ShareProfileView: View {
 
 // MARK: - v1.47 公开选房链接（发给租客的实时选房 H5）
 
-/// 选房链接页：生成「公开选房 H5」链接（云函数 ?act=rooms&u=<用户名>），
+/// 选房链接页：生成「公开选房 H5」链接（服务器 createShare，kind=list），
 /// 复制/分享给租客即可实时查看所有待租房源；改房源、改名片、换二维码后租客刷新即最新。
 struct RoomsShareView: View {
     @State private var serverLink = UserDefaults.standard.string(forKey: "roomsShare.listURL") ?? ""
     @State private var linkTip: String?
     @State private var copiedTip: String?
 
-    /// v1.49：公开选房链接改为 服务器托管链接（与单房分享 H5 同域名同机制，微信内可正常打开）。
-    /// 由云函数 roomsSeed 生成静态壳并上传服务器 users/<用户名>/rooms/index.html 后返回；
-    /// 壳页面每次打开/刷新 JS 实时拉 rooms_json 数据，房源/名片/二维码变化刷新即最新，无需重建。
+    /// v1.49：公开选房链接改为服务器托管链接（与单房分享 H5 同域名同机制，微信内可正常打开）。
+    /// 由 HouseRemoteClient.createShare 生成签名链接；页面实时读取服务器房源，刷新即最新，无需重建。
     private var link: String { serverLink }
 
     var body: some View {

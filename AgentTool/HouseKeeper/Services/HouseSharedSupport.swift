@@ -7,7 +7,7 @@ import CryptoKit
 
 /// 房源模块的共享基础类型：
 /// 本机钥匙串、分享模式/二维码、媒体命名、水印、用户名与服务器操作日志、服务器房源记录。
-/// 这里不包含任何对象存储（COS）配置、签名、上传或桶路径。
+/// 媒体与备份均走 8082 服务器。
 
 /// 分享压缩开关默认开启——未设置过时按开启处理（省流量）
 /// v1.80：用户未手动设置时，默认值改读云端远程配置（后台「远程配置」可改，改后 App 同步即生效）
@@ -28,7 +28,6 @@ var roomsLinkExpiryDays: Int {
 enum KeychainKey {
     static let shareName = "share.name"
     static let sharePhone = "share.phone"
-    static let adminPassword = "cloud.adminPassword"
 }
 
 enum KeychainStore {
@@ -274,54 +273,6 @@ enum WatermarkSettingsStore {
     }
 }
 
-// MARK: - v1.36 云函数配置（H5 埋点统计 + 管理后台鉴权）
-
-enum CloudConfig {
-    // v1.40：云函数地址不再内置默认值——新装 App 的地址栏为空，由用户自行填写保存。
-    // 旧版默认地址仅供升级用户参考（若 UserDefaults 无值且钥匙串有旧值则读取兼容）。
-    static var functionURL: String {
-        get {
-            // v2.68：共享区优先（分享扩展同地址）；兼容 standard 与 v1.39 钥匙串旧值。
-            SharedBridge.migrateKey("cloud.functionURL")
-            if let s = SharedBridge.defaults.string(forKey: "cloud.functionURL"), !s.isEmpty { return s }
-            if let s = UserDefaults.standard.string(forKey: "cloud.functionURL"), !s.isEmpty { return s }
-            if let s = KeychainStore.load("cloud.functionURL"), !s.isEmpty { return s }
-            // v2.71：扩展镜像未写（覆盖安装后主 App 没启动过）时用默认地址兜底——
-            // 否则 CloudOps.isConfigured 判未配置，分享新增/补传的公共日志静默不上云
-            if SharedBridge.isExtension { return SharedBridge.fallbackFunctionURL }
-            return ""
-        }
-        set {
-            SharedBridge.defaults.set(newValue, forKey: "cloud.functionURL")
-            UserDefaults.standard.set(newValue, forKey: "cloud.functionURL")
-        }
-    }
-    static func clearFunctionURL() {
-        SharedBridge.defaults.removeObject(forKey: "cloud.functionURL")
-        UserDefaults.standard.removeObject(forKey: "cloud.functionURL")
-        _ = KeychainStore.save("", for: "cloud.functionURL")
-    }
-    /// 管理后台口令（网页版登录；App 内免登录直接带哈希）。默认 12345678，可在设置页修改。
-    /// v1.40：改存钥匙串——重装 App 后 UserDefaults 清空但钥匙串保留，口令不丢，云端后台不会因口令回默认而 401。
-    static var adminPassword: String {
-        get {
-            if let s = KeychainStore.load(KeychainKey.adminPassword), !s.isEmpty { return s }
-            if let s = UserDefaults.standard.string(forKey: "cloud.adminPassword"), !s.isEmpty {
-                _ = KeychainStore.save(s, for: KeychainKey.adminPassword)
-                return s
-            }
-            return "12345678"
-        }
-        set { _ = KeychainStore.save(newValue, for: KeychainKey.adminPassword) }
-    }
-    static var passwordHash: String {
-        // v2.68：扩展进程读不到主 App 钥匙串，用主 App 镜像的哈希（本就随请求 URL 传输，不扩大暴露面）
-        if SharedBridge.isExtension { return SharedBridge.mirroredPasswordHash }
-        let data = Data(adminPassword.utf8)
-        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-    }
-}
-
 // MARK: - 用户名 / 设备署名
 
 
@@ -456,7 +407,7 @@ enum CloudOpPendingQueue {
 }
 
 enum CloudOps {
-    /// 服务器权威日志：地址与令牌都来自 8082 服务器；不再判断旧对象存储/云函数配置。
+    /// 服务器权威日志：地址与令牌都来自 8082 服务器。
     static var isConfigured: Bool {
         !endpoint.isEmpty && !(token ?? "").isEmpty
     }

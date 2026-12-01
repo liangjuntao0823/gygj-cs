@@ -1,7 +1,7 @@
 import Foundation
 
 // MARK: - 云端备份服务（服务器磁盘）
-// 备份实体落服务器本地磁盘（替代旧对象存储备份目录）：
+// 备份实体落服务器本地磁盘：
 //   · 快速备份：备份后自动上传（断网/失败自动加入重试队列，下次启动或回前台自动重试）
 //   · 全量备份：查看器里手动上传（zip 本体整体上传，媒体已含在 zip 内）
 //   · 云端文件清单由服务器返回，本地 UserDefaults 同步维护权威记录
@@ -140,14 +140,6 @@ final class CloudBackupService {
     static func uploadZip(url: URL, isAuto: Bool, progress: @escaping (Double) -> Void) async throws {
         throw NSError(domain: "CloudBackupService", code: 0,
                       userInfo: [NSLocalizedDescriptionKey: "分享扩展不参与备份上传"])
-    }
-#endif
-
-#if !APP_EXTENSION
-    /// 全量备份媒体镜像增量（旧对象存储 sha1 去重镜像）：服务器架构下媒体已含在全量 zip 内，
-    /// 不再单独上传媒体镜像；保留方法壳避免调用点编译断裂，直接完成进度。
-    static func uploadFullMedia(zipURL: URL, progress: @escaping (Double) -> Void) async throws {
-        progress(1.0)
     }
 #endif
 

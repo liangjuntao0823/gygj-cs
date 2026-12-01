@@ -155,7 +155,7 @@ final class AIManager: ObservableObject {
 
         // 任务保存在属性上：View 关闭不取消；App 划掉进程终止
         let task = Task {
-            // 媒体落服务器本地磁盘，无存储桶用量；云端用量段留空
+            // 媒体落服务器本地磁盘，无云端存储用量；云端用量段留空
             let cloudUsage = ""
             let systemPrompt = buildSystemPrompt(cloudUsage: cloudUsage)
             var messages: [[String: Any]] = [["role": "system", "content": systemPrompt]]

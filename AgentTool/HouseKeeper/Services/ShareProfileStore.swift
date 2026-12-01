@@ -2,7 +2,7 @@ import Foundation
 import Security
 
 /// 分享名片（姓名/电话）本机存取。
-/// 只读写本机钥匙串，不进入服务器、不上传对象存储；分享链接生成时作为查询参数携带。
+/// 只读写本机钥匙串，不进入服务器；分享链接生成时作为查询参数携带。
 enum ShareProfileStore {
     private static let nameKey = "share.name"
     private static let phoneKey = "share.phone"

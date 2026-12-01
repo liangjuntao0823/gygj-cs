@@ -37,7 +37,7 @@ enum RemoteConfig {
         var helpTexts: [String: String] = [:]
         var changelog: [ChangelogEntry]?
         var aiModels: [AIModelInfo]? = nil
-        /// v2.21：App 在线更新（云端后台「App 更新」填写；桶里只存最新一个包）
+        /// v2.21：App 在线更新（云端后台「App 更新」填写；服务器 releases 目录只留最新一个包）
         var update: UpdateInfo? = nil
 
         /// b29：公开更新接口只返回 update/changelog/minimumVersion 三块，

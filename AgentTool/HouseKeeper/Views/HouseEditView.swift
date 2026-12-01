@@ -555,11 +555,11 @@ struct HouseEditView: View {
             performSave()
             return
         }
-        // 冲突校验由服务器字段级合并承接；旧云账本守卫链已下线，未接入直接存本机
+        // 冲突校验由服务器字段级合并承接；未接入直接存本机
         saveRaw()
     }
 
-    /// 落库入口：联网直接保存，断网提示仅存本机；旧桶先探后写三选一已下线
+    /// 落库入口：联网直接保存，断网提示仅存本机；房号重复由服务器 createOnly 校验
     private func saveRaw() {
         // v1.40 第10点：无稳定网络 → 先提示「仅存本机」，用户确认后再保存（避免静默只存本地造成误解）
         // v1.66：改为异步确认（最多等 1.2s），避免 NWPathMonitor 未就绪/路径切换瞬间误报离线——
@@ -601,7 +601,7 @@ struct HouseEditView: View {
                 }
             }
             await MainActor.run {
-                // 本地 duplicateCheck + 服务器 createOnly 双保险；旧桶先探后写已下线
+                // 本地 duplicateCheck + 服务器 createOnly 双保险
                 performSave()
             }
         }

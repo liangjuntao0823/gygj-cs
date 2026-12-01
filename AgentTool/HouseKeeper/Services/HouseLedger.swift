@@ -322,7 +322,7 @@ enum HouseLedgerStore {
 
     /// 账本权威源在 8082 服务器库：待确认事件逐条 POST 服务器上行；
     /// 成功并入本地正式账本，失败/未绑定令牌时保留 pending 并记 dirty，启动后自动补传。
-    /// 旧对象存储直连兜底已下线，账本只走服务器权威接口。
+    /// 账本只走服务器权威接口。
     static func scheduleSync(roomKey: String) {
         markDirty(roomKey)
         #if !APP_EXTENSION

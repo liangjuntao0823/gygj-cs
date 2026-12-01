@@ -1227,7 +1227,7 @@ struct HouseListView: View {
             return
         }
 
-        // 未接入服务器：旧桶删除编排已下线，双端删除仅删本地（目录/状态标记/待传队列/记录）
+        // 未接入服务器：双端删除仅删本地（目录/状态标记/待传队列/记录）
         for h in houses where keys.contains(h.mediaRoomKey) {
             MediaStore.deleteHouseDirectory(roomKey: h.mediaRoomKey)
             SyncFailStore.clear(h.mediaRoomKey)
@@ -1369,9 +1369,9 @@ struct HouseListView: View {
 
     // MARK: - v1.19 云端房源同步（共享房源）
 
-    /// 状态切换上行：服务器模式推服务器权威库（失败入待补传队列）；旧对象存储账本/媒体上行已下线，非服务器模式仅本机落库。
+    /// 状态切换上行：服务器模式推服务器权威库（失败入待补传队列）；非服务器模式仅本机落库。
     private func pushHouseToCloud(_ house: House, action: String = "同步房源（本地→云端）", changeText: String = "") {
-        // 服务器模式：状态切换直接推服务器权威库，不走旧对象存储账本链路；失败入待补传队列
+        // 服务器模式：状态切换直接推服务器权威库；失败入待补传队列
         if HouseServerMode.ready {
             let roomKey = house.mediaRoomKey
             let roomNo = house.displayRoomNo
@@ -1409,7 +1409,7 @@ struct HouseListView: View {
             }
             return
         }
-        // 旧桶账本上行已下线：非服务器模式仅本机落库，不再上传旧对象存储账本/媒体
+        // 非服务器模式仅本机落库，不上传服务器
     }
 
     /// v2.50：云端有更新横幅——常驻顶栏，只有点右侧 ✕ 才收起；同步成功后自动收起。
@@ -1637,11 +1637,11 @@ struct HouseListView: View {
         // v2.63：标记「手动云端同步进行中」——自动检测看到这个标记直接跳过，两边不会同时拉清单
         await MainActor.run { CloudDetectActivity.shared.beginManualSync() }
         defer { DispatchQueue.main.async { CloudDetectActivity.shared.endManualSync() } }
-        // 服务器模式：房源读写走 8082 house-keeper 权威接口，短路旧对象存储直连链路
+        // 服务器模式：房源读写走 8082 house-keeper 权威接口
         if HouseServerMode.ready {
             return await runServerSync(retryTaskID: retryTaskID, deep: deep)
         }
-        // 旧对象存储直连兜底链路已下线：未连接服务器时仅返回失败，本地数据可离线查看
+        // 未连接服务器时仅返回失败，本地数据可离线查看
         return .failed("请先配置服务器，再刷新房源")
     }
 
@@ -1668,7 +1668,7 @@ struct HouseListView: View {
         }
         try? HouseRepository.shared.save()
         // v2.24：批量已租也要推云端（此前只改本地，下次同步被云端旧状态回滚回去）
-        // 服务器模式：逐套推服务器权威库，失败入待补传；旧对象存储链路仅在非服务器模式走
+        // 服务器模式：逐套推服务器权威库，失败入待补传；非服务器模式仅本机落库
         if HouseServerMode.ready, !rentedHouses.isEmpty {
             let toPush = rentedHouses
             Task {
@@ -1718,7 +1718,7 @@ struct HouseListView: View {
 
     /// v1.7：卡片左滑「分享」→ 单套分享卡片（脱敏 / 完整），生成链接后弹系统分享面板
     /// 注意：Task 内只传值类型，绝不直接访问 SwiftData @Model（跨线程读取模型会闪退）
-    /// v2.17：列表页单套 → 只分享视频（不走云端卡片，不需要对象存储配置）
+    /// v2.17：列表页单套 → 只分享视频（直接走本地媒体，不走云端卡片）
     private func generateSingleVideoShare() {
         guard let house = singleShareHouse else { return }
         let urls = house.videos
@@ -1816,7 +1816,7 @@ struct HouseListView: View {
             }
             return
         }
-        // 旧桶卡片链接已下线：未接入服务器回退本地媒体 + 纯文字系统分享
+        // 未接入服务器：回退本地媒体 + 纯文字系统分享
         let localUrls = files.compactMap { f in
             let u = MediaStore.url(for: f.name, roomKey: roomKey)
             return FileManager.default.fileExists(atPath: u.path) ? u : nil
@@ -1897,7 +1897,7 @@ struct HouseListView: View {
             return
         }
 
-        // 旧桶合集卡片已下线：未接入服务器按套分批本地媒体 + 纯文字依次系统分享
+        // 未接入服务器：按套分批本地媒体 + 纯文字依次系统分享
         var localBatches: [[Any]] = []
         for house in sortedShareable {
             let roomKey = house.mediaRoomKey

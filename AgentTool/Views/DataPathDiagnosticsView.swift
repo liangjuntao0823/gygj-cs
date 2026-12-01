@@ -174,13 +174,10 @@ struct DataPathDiagnosticsView: View {
             diagRow("App Group ID", snap.groupID, mono: true)
             diagRow("App Group 容器", snap.groupPath, mono: true)
             diagRow("共享区 cloud.username", snap.sharedUser)
-            diagRow("共享区 cloud.functionURL", snap.sharedFunctionURL, mono: true)
             diagRow("本机标准 cloud.username", snap.standardUser)
-            diagRow("本机标准 cloud.functionURL", snap.standardFunctionURL, mono: true)
             diagRow("实际生效 CloudUser.username", snap.effectiveUser)
-            diagRow("实际生效 CloudConfig.functionURL", snap.effectiveFunctionURL, mono: true)
         } header: {
-            Text("共享区与云端配置")
+            Text("共享区与用户")
         } footer: {
             Text("共享区有值 = App Group 可用；容器显示 nil = 该安装没有可用的 App Group（未签名侧载常见）。")
         }
@@ -353,16 +350,13 @@ struct DataPathDiagnosticsView: View {
         s.mediaPath = mediaURL.path
         s.mediaFiles = Self.fileCount(in: mediaURL)
 
-        // 共享区与云端配置
+        // 共享区与用户
         s.groupID = SharedBridge.groupID
         s.groupPath = SharedBridge.containerURL?.path ?? "nil（App Group 不可用）"
         let sharedDefaults = UserDefaults(suiteName: SharedBridge.groupID)
         s.sharedUser = sharedDefaults?.string(forKey: "cloud.username") ?? "—"
-        s.sharedFunctionURL = sharedDefaults?.string(forKey: "cloud.functionURL") ?? "—"
         s.standardUser = UserDefaults.standard.string(forKey: "cloud.username") ?? "—"
-        s.standardFunctionURL = UserDefaults.standard.string(forKey: "cloud.functionURL") ?? "—"
         s.effectiveUser = CloudUser.username
-        s.effectiveFunctionURL = CloudConfig.functionURL
 
         s.generated = s.generated.isEmpty ? Self.stampFormatter.string(from: now) : s.generated
         snap = s
@@ -480,11 +474,8 @@ struct DataPathDiagnosticsView: View {
         lines.append("App Group ID：\(snap.groupID)")
         lines.append("App Group 容器：\(snap.groupPath)")
         lines.append("共享区 cloud.username：\(snap.sharedUser)")
-        lines.append("共享区 cloud.functionURL：\(snap.sharedFunctionURL)")
         lines.append("本机标准 cloud.username：\(snap.standardUser)")
-        lines.append("本机标准 cloud.functionURL：\(snap.standardFunctionURL)")
         lines.append("实际生效 CloudUser.username：\(snap.effectiveUser)")
-        lines.append("实际生效 CloudConfig.functionURL：\(snap.effectiveFunctionURL)")
         lines.append("")
         lines.append("[探针]")
         lines.append("本 App 探针前缀：\(ownProbePrefix)")
@@ -637,9 +628,6 @@ private struct DiagSnapshot {
     var groupID = ""
     var groupPath = ""
     var sharedUser = ""
-    var sharedFunctionURL = ""
     var standardUser = ""
-    var standardFunctionURL = ""
     var effectiveUser = ""
-    var effectiveFunctionURL = ""
 }
