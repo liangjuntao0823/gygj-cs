@@ -961,6 +961,11 @@ final class HouseSyncEngine: ObservableObject {
             HouseBaseSnapshotStore.remove(key)
             HouseMediaNameMap.removeRoom(key)
             UnreadCloudHouseStore.clear(key)
+            HouseConflictStore.remove(key)
+            HousePendingRenameStore.clear(newKey: key)
+            // b68 根因：以前漏了 revMap，重录同房号会带旧 revision 按“编辑旧房”提交，
+            // 服务器没有这套房就直接 RevisionConflict。彻底删除必须把这代编号清掉。
+            removeServerRevision(forKey: key)
             context.delete(house)
             deleted += 1
             BackupLogStore.log(category: "房源", action: "彻底删除本机房源", result: "成功",
@@ -972,6 +977,21 @@ final class HouseSyncEngine: ObservableObject {
             NotificationCenter.default.post(name: HouseListView.houseStoreChanged, object: nil)
         }
         return deleted
+    }
+
+    /// b68：删除房源后清掉这一代的所有客户端状态。
+    /// 重建同房号必须从全新代际开始：不能带旧 revision、旧 base、旧冲突、旧改名别名、
+    /// 旧媒体名映射或旧“服务器已删除”标记，否则会走成编辑旧房或删了又复活。
+    func clearGenerationState(roomKey: String) {
+        guard !roomKey.isEmpty else { return }
+        removeServerRevision(forKey: roomKey)
+        HouseBaseSnapshotStore.remove(roomKey)
+        HouseConflictStore.remove(roomKey)
+        HousePendingRenameStore.clear(newKey: roomKey)
+        HouseMediaNameMap.removeRoom(roomKey)
+        HouseServerMissingStore.remove(roomKey)
+        HouseLocalDeletionStore.remove(roomKey)
+        HouseLedgerStore.clearDirty(roomKey)
     }
 
     /// 硬删：通知服务器物理移除（不进回收站）；本地记录由调用方在成功后 ctx.delete 清除

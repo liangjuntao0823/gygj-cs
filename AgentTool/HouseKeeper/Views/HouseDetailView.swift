@@ -92,6 +92,9 @@ struct HouseDetailView: View {
                     Text("\(Int(shareProgress * 100))%")
                         .font(.caption)
                         .foregroundColor(.white.opacity(0.85))
+                    Text("请勿退出 App")
+                        .font(.caption2.weight(.medium))
+                        .foregroundColor(.orange)
                 }
                 .padding(20)
                 .background(Color.black.opacity(0.6))
@@ -110,6 +113,9 @@ struct HouseDetailView: View {
                     Text("正在准备视频…")
                         .font(.footnote)
                         .foregroundColor(.white)
+                    Text("请勿退出 App")
+                        .font(.caption2.weight(.medium))
+                        .foregroundColor(.orange)
                 }
                 .padding(20)
                 .background(Color.black.opacity(0.6))
@@ -127,6 +133,9 @@ struct HouseDetailView: View {
                     Text("正在保存到相册…")
                         .font(.footnote)
                         .foregroundColor(.white)
+                    Text("请勿退出 App")
+                        .font(.caption2.weight(.medium))
+                        .foregroundColor(.orange)
                 }
                 .padding(20)
                 .background(Color.black.opacity(0.6))
@@ -1042,6 +1051,7 @@ struct HouseDetailView: View {
                 do {
                     // 走任务中心：成功也留一条“删除服务器房源”，失败自动进待处理可重试。
                     try await HouseRepository.shared.deleteRemoteTask(roomKey, title: "删除服务器房源")
+                    HouseSyncEngine.shared.clearGenerationState(roomKey: roomKey)
                     HouseLocalDeletionStore.remove(roomKey)
                     await MainActor.run {
                         MediaStore.deleteHouseDirectory(roomKey: roomKey)
@@ -1075,6 +1085,7 @@ struct HouseDetailView: View {
         SyncFailStore.clear(roomKey)
         UnreadCloudHouseStore.clear(roomKey)
         HouseMediaUploadQueue.removeRoom(roomKey)
+        HouseSyncEngine.shared.clearGenerationState(roomKey: roomKey)
         HouseRepository.shared.delete(house)
         try? HouseRepository.shared.save()
         BackupLogStore.log(category: "房源", action: "删除房源", result: "成功",

@@ -589,7 +589,7 @@ func begin(id: UUID,
                 pushDone(settled)
             } else {
                 settled.state = .failed
-                settled.failure = "撤回未完成：服务器不可达或部分媒体未清，点「继续撤回」再试"
+                settled.failure = "撤回未完成：服务器不可达或部分媒体未清，点「重试」继续"
                 failed.insert(settled, at: 0)
             }
             persist()
@@ -609,6 +609,7 @@ func begin(id: UUID,
             }
             MediaStore.deleteHouseDirectory(roomKey: rb.roomKey)
             do { try await repo.deleteRemote(rb.roomKey) } catch { ok = false }
+            HouseSyncEngine.shared.clearGenerationState(roomKey: rb.roomKey)
             HouseLedgerStore.purgeEventsLocal(roomKey: rb.roomKey, eventIds: Set(rb.ledgerEventIds))
         case .rename:
             MediaStore.migrateHouseDirectory(from: rb.roomKey, to: rb.oldRoomKey)
@@ -883,6 +884,9 @@ func begin(id: UUID,
     // MARK: 持久化
 
     private func pushDone(_ item: TaskRecord) {
+        // b68：最近完成只保留用户动作「新增房源 / 修改房源」。
+        // 同步刷新、删除、媒体补传、账本补传、取消都不进这里；一次动作只由主任务记一条。
+        guard item.title == "新增房源" || item.title == "修改房源" else { return }
         done.insert(item, at: 0)
         if done.count > maxDone { done = Array(done.prefix(maxDone)) }
     }
@@ -894,7 +898,7 @@ func begin(id: UUID,
         }
         if let data = UserDefaults.standard.data(forKey: doneKey),
            let list = try? JSONDecoder().decode([TaskRecord].self, from: data) {
-            done = list
+            done = list.filter { $0.title == "新增房源" || $0.title == "修改房源" }
         }
         // running 也要落盘：进程在上传/同步/删除中途被杀，重进 App 时 bootstrap
         // 才能把它们转成“已中断”，而不是任务凭空消失。
@@ -1127,45 +1131,69 @@ final class TaskRetryPerformer {
             completion(.failure(message: "缺少房号信息，请到这套房编辑页重新操作")); return
         }
         let files = item.files ?? []
-        guard !files.isEmpty else {
-            completion(.failure(message: "没有记录到具体文件，请到这套房编辑页重新操作")); return
-        }
+        let totalFiles = max(1, files.count)
         var failures: [String] = []
         var missing: [String] = []
         let progress = HouseSyncProgress.shared
         progress.begin(roomKey: roomKey, direction: .upload, progress: 0, label: "准备重试")
         defer { progress.end() }
-        SyncTaskCenter.shared.advance(id: item.id, done: 0, total: files.count, note: "准备重试")
+        SyncTaskCenter.shared.advance(id: item.id, done: 0, total: totalFiles, note: "准备重试")
         var completedFiles = Set(item.checkpoint?.completedKeys ?? [])
         for (index, fileName) in files.enumerated() {
             let fileCheckpoint = "\(roomKey)|\(fileName)"
             if completedFiles.contains(fileCheckpoint) { continue }
-            if pauseIfNeeded(item, completedKeys: completedFiles, done: index, total: files.count) { return }
+            if pauseIfNeeded(item, completedKeys: completedFiles, done: index, total: totalFiles) { return }
             let ext = (fileName as NSString).pathExtension.lowercased()
             let kind = ["mov", "mp4", "m4v", "avi"].contains(ext) ? "video" : "image"
             let localURL = MediaStore.url(for: fileName, roomKey: roomKey)
-            SyncTaskCenter.shared.advance(id: item.id, done: index, total: files.count, note: "上传中…", currentFileFraction: 0)
+            SyncTaskCenter.shared.advance(id: item.id, done: index, total: totalFiles, note: "上传中…", currentFileFraction: 0)
             do {
                 guard FileManager.default.fileExists(atPath: localURL.path) else {
                     // 本地文件已失：清队列条目，但必须让任务失败，不能最后报“已补传 N 个”。
                     HouseMediaUploadQueue.remove(roomKey: roomKey, fileName: fileName)
                     missing.append(fileName)
-                    SyncTaskCenter.shared.advance(id: item.id, done: index + 1, total: files.count, note: "本地缺失：\(fileName)")
+                    SyncTaskCenter.shared.advance(id: item.id, done: index + 1, total: totalFiles, note: "本地缺失：\(fileName)")
                     continue
                 }
                 _ = try await HouseRepository.shared.uploadMedia(
-                    roomKey: roomKey, fileName: fileName, kind: kind, fileURL: localURL)
+                    roomKey: roomKey, fileName: fileName, kind: kind, fileURL: localURL,
+                    onTranscodeProgress: { fraction in
+                        Task { @MainActor in
+                            let overall = (Double(index) + fraction) / Double(totalFiles)
+                            progress.updateTranscodeProgress(roomKey: roomKey, direction: .upload,
+                                                             progress: overall, fraction: fraction)
+                            SyncTaskCenter.shared.advance(id: item.id, done: index,
+                                                          total: totalFiles,
+                                                          note: "视频转码中 \(Int(fraction * 100))%",
+                                                          currentFileFraction: fraction)
+                        }
+                    },
+                    onUploadProgress: { sent, totalBytes, speed in
+                        guard totalBytes > 0 else { return }
+                        let fraction = min(1, Double(sent) / Double(totalBytes))
+                        Task { @MainActor in
+                            let overall = (Double(index) + fraction) / Double(totalFiles)
+                            progress.update(roomKey: roomKey, direction: .upload,
+                                            progress: overall, label: "上传中…")
+                            if speed > 0 { progress.updateSpeed(bytesPerSecond: speed) }
+                            SyncTaskCenter.shared.advance(id: item.id, done: index,
+                                                          total: totalFiles,
+                                                          note: "上传中 \(Int(fraction * 100))%",
+                                                          currentFileFraction: fraction)
+                            if speed > 0 { SyncTaskCenter.shared.updateSpeed(id: item.id, bytesPerSecond: speed) }
+                        }
+                    })
                 HouseMediaUploadQueue.remove(roomKey: roomKey, fileName: fileName)
                 completedFiles.insert(fileCheckpoint)
-                SyncTaskCenter.shared.advance(id: item.id, done: index + 1, total: files.count, note: "已上传 \(index + 1)/\(files.count)", currentFileFraction: 1)
+                SyncTaskCenter.shared.advance(id: item.id, done: index + 1, total: totalFiles, note: "已上传 \(index + 1)/\(totalFiles)", currentFileFraction: 1)
                 progress.update(roomKey: roomKey, direction: .upload,
-                                progress: Double(index + 1) / Double(files.count), label: "已上传 \(index + 1)/\(files.count)")
+                                progress: Double(index + 1) / Double(totalFiles), label: "已上传 \(index + 1)/\(totalFiles)")
             } catch {
                 failures.append(fileName)
             }
         }
         if pauseIfNeeded(item, completedKeys: completedFiles, done: completedFiles.count,
-                         total: files.count) { return }
+                         total: totalFiles) { return }
         if !missing.isEmpty {
             completion(.failure(message: "有 \(missing.count) 个文件本地已经找不到（\(missing.prefix(3).joined(separator: "、"))），已从待传队列移除；请到房源里重新拍/重新选"))
             return
@@ -1179,9 +1207,16 @@ final class TaskRetryPerformer {
                 if let house = all.first(where: { $0.mediaRoomKey == roomKey && !$0.isTrashed }) {
                     do {
                         _ = try await HouseRepository.shared.push(house)
+                        let ledger = await HouseLedgerStore.syncPending(
+                            roomKey: roomKey, existingTaskID: item.id,
+                            reportProgress: false)
+                        if !ledger.success {
+                            completion(.failure(message: "房源和媒体已传上，但账本没写完，点重试继续"))
+                            return
+                        }
                         SyncFailStore.clear(roomKey)
                         ledgerWritten = true
-                        note += "，服务器账本已补上这 \(files.count) 个"
+                        note += files.isEmpty ? "，服务器账本已补上" : "，服务器账本已补上这 \(files.count) 个"
                     } catch {
                         completion(.failure(message: "媒体已传上，但账本没写上（\(error.localizedDescription)）；再点一次重试即可"))
                         return
@@ -1249,6 +1284,7 @@ final class TaskRetryPerformer {
                     UnreadCloudHouseStore.clear(key)
                     ctx.delete(h)
                     try? ctx.save()
+                    HouseSyncEngine.shared.clearGenerationState(roomKey: key)
                     localCleaned += 1
                 } else {
                     // 本地已无记录：服务器记录直接硬删，清残留目录与标记，同样安全幂等
@@ -1256,6 +1292,7 @@ final class TaskRetryPerformer {
                     MediaStore.deleteHouseDirectory(roomKey: key)
                     SyncFailStore.clear(key)
                     UnreadCloudHouseStore.clear(key)
+                    HouseSyncEngine.shared.clearGenerationState(roomKey: key)
                 }
                 HouseMediaUploadQueue.removeRoom(key)
                 NotificationCenter.default.post(name: HouseListView.houseStoreChanged, object: nil)
@@ -1441,11 +1478,8 @@ struct LocalHouseSyncCandidate: Identifiable {
 struct TaskCenterView: View {
     @ObservedObject private var center = SyncTaskCenter.shared
     @Environment(\.houseModelContext) private var houseModelContext
-    // v2.54：无回滚载荷的待处理任务点「删除」时，二次确认防误删
-    @State private var purgeTarget: TaskRecord?
-    /// 服务器已硬删、本机待补传：任务中心直接给「彻底删除本机房源」入口
-    @State private var localPurgeTarget: TaskRecord?
-    @State private var serverMissingKeys = Set<String>()
+    // b68：失败任务只留「重试」「删除」；删除前统一二次确认。
+    @State private var revokeTarget: TaskRecord?
     // b31：本地房源候选（只在任务中心展示，用户点同步才会上传）
     @State private var localCandidates: [LocalHouseSyncCandidate] = []
     @State private var candidateLoading = false
@@ -1479,11 +1513,11 @@ struct TaskCenterView: View {
                     HStack(spacing: 10) {
                         taskStat("进行中", center.running.count, .themeAccent)
                         taskStat("待处理", center.failed.count, .orange)
-                        taskStat("最近完成", center.done.count, .green)
+                        taskStat("最近完成", completedActions.count, .green)
                     }
                     .padding(.vertical, 3)
                 } footer: {
-                    Text("每条任务都记录：任务类型、对象、具体内容、结果和来源。完成记录保留最近 100 条，方便回溯同步了什么、上传了什么。")
+                    Text("进行中显示转码/上传进度和网速。最近完成只留新增房源、修改房源，每条只显示动作、内容、房号。")
                 }
 
                 if !center.running.isEmpty {
@@ -1614,11 +1648,10 @@ struct TaskCenterView: View {
                         ForEach(center.failed) { record in
                             VStack(alignment: .leading, spacing: 6) {
                                 TaskRowView(record: record)
-                                // 撤回没完成的失败任务，主按钮必须继续撤回，不能又走“重试上传”。
+                                // b68：失败任务只给两个按钮。撤回没完成的，点「重试」继续撤回；
+                                // 「删除」按任务自带的 rollback 撤回本次动作，不再有“更多”菜单。
                                 let continueRevoke = record.rollback != nil
                                     && (record.failure.contains("撤回") || record.failure.contains("取消未完全"))
-                                // v2.56：主操作「重试」+ 一个「更多」菜单——放弃类操作收进菜单，
-                                // 不再三个按钮挤在一起；每个动作写清后果，破坏性操作二次确认，purge 保证任务一定删得掉
                                 HStack(spacing: 10) {
                                     Button {
                                         if continueRevoke {
@@ -1627,8 +1660,7 @@ struct TaskCenterView: View {
                                             center.retry(id: record.id)
                                         }
                                     } label: {
-                                        Label(continueRevoke ? "继续撤回" : "重试",
-                                              systemImage: continueRevoke ? "arrow.uturn.backward" : "arrow.clockwise")
+                                        Label("重试", systemImage: "arrow.clockwise")
                                             .font(.subheadline.weight(.semibold))
                                             .frame(maxWidth: .infinity)
                                             .padding(.vertical, 8)
@@ -1636,40 +1668,19 @@ struct TaskCenterView: View {
                                             .foregroundColor(.themeAccent)
                                             .clipShape(RoundedRectangle(cornerRadius: 8))
                                     }
-                                    Menu {
-                                        if record.rollback != nil {
-                                            Button(role: .destructive) {
-                                                center.revoke(id: record.id, houseContext: houseModelContext)
-                                            } label: {
-                                                Label("撤回本次改动（本地+云端恢复）", systemImage: "arrow.uturn.backward")
-                                            }
-                                        }
-                                        Button(role: .destructive) {
-                                            purgeTarget = record
-                                        } label: {
-                                            Label("仅删除任务记录（保留文件和云端）", systemImage: "trash")
-                                        }
-                                    } label: {
-                                        Image(systemName: "ellipsis.circle")
-                                            .font(.title3)
-                                            .padding(.vertical, 8)
-                                            .padding(.horizontal, 12)
-                                            .background(Color.gray.opacity(0.12))
-                                            .clipShape(RoundedRectangle(cornerRadius: 8))
-                                    }
-                                }
-                                if record.roomKeys.contains(where: { serverMissingKeys.contains($0) }) {
+                                    .buttonStyle(.plain)
                                     Button(role: .destructive) {
-                                        localPurgeTarget = record
+                                        revokeTarget = record
                                     } label: {
-                                        Label("彻底删除本机房源（服务器已删除）", systemImage: "trash.slash")
-                                            .font(.footnote.weight(.medium))
+                                        Label("删除", systemImage: "trash")
+                                            .font(.subheadline.weight(.semibold))
                                             .frame(maxWidth: .infinity)
-                                            .padding(.vertical, 7)
+                                            .padding(.vertical, 8)
                                             .background(Color.red.opacity(0.10))
                                             .foregroundColor(.red)
                                             .clipShape(RoundedRectangle(cornerRadius: 8))
                                     }
+                                    .buttonStyle(.plain)
                                 }
                             }
                         }
@@ -1677,19 +1688,21 @@ struct TaskCenterView: View {
                         Text("待处理（不会自动重试，点重试才继续）")
                     }
                 }
-                if !center.done.isEmpty {
+                if !completedActions.isEmpty {
                     Section {
-                        ForEach(center.done) { TaskRowView(record: $0) }
+                        ForEach(completedActions) { record in
+                            CompletedActionRow(record: record)
+                        }
                     } header: {
                         HStack {
-                            Text("最近完成（最近 100 条）")
+                            Text("最近完成")
                             Spacer()
                             Button("清空") { center.clearDone() }
                                 .font(.caption)
                         }
                     }
                 }
-                if !center.hasAnything && center.done.isEmpty {
+                if !center.hasAnything && completedActions.isEmpty {
                     Section {
                         VStack(spacing: 8) {
                             Image(systemName: "checkmark.circle.fill")
@@ -1704,54 +1717,37 @@ struct TaskCenterView: View {
                 }
             }
             .onAppear {
-                serverMissingKeys = HouseServerMissingStore.keys()
                 Task { await loadLocalCandidates() }
             }
             .sheet(isPresented: $showLogs) { BackupLogsView() }
             .sheet(isPresented: $showBatchImport) { HouseBatchImportView() }
-            .onReceive(NotificationCenter.default.publisher(for: HouseServerMissingStore.didChange)) { _ in
-                serverMissingKeys = HouseServerMissingStore.keys()
-            }
             .navigationTitle("任务中心")
             .navigationBarTitleDisplayMode(.inline)
             .confirmationDialog("删除这条任务？",
                                 isPresented: Binding(
-                                    get: { purgeTarget != nil },
-                                    set: { if !$0 { purgeTarget = nil } }
+                                    get: { revokeTarget != nil },
+                                    set: { if !$0 { revokeTarget = nil } }
                                 ),
-                                presenting: purgeTarget) { target in
+                                presenting: revokeTarget) { target in
                 Button("删除", role: .destructive) {
-                    center.purge(id: target.id)
-                    purgeTarget = nil
-                }
-                Button("取消", role: .cancel) { purgeTarget = nil }
-            } message: { _ in
-                Text("仅删除这条任务记录，不会删除本地文件或云端数据。")
-            }
-            .confirmationDialog("彻底删除本机房源？",
-                                isPresented: Binding(
-                                    get: { localPurgeTarget != nil },
-                                    set: { if !$0 { localPurgeTarget = nil } }
-                                ),
-                                presenting: localPurgeTarget) { target in
-                Button("彻底删除", role: .destructive) {
-                    guard let ctx = houseModelContext else {
-                        localPurgeTarget = nil
-                        return
+                    if target.rollback != nil {
+                        center.revoke(id: target.id, houseContext: houseModelContext)
+                    } else {
+                        center.purge(id: target.id)
                     }
-                    let keys = target.roomKeys
-                    _ = HouseRepository.shared.purgeLocal(keys)
-                    // 房源已按服务器为准删除，对应失败任务不能留着再让人重试。
-                    for task in center.failed where !Set(task.roomKeys).isDisjoint(with: Set(keys)) {
-                        center.purge(id: task.id)
-                    }
-                    localPurgeTarget = nil
+                    revokeTarget = nil
                 }
-                Button("取消", role: .cancel) { localPurgeTarget = nil }
+                Button("取消", role: .cancel) { revokeTarget = nil }
             } message: { target in
-                Text("服务器已删除 \(target.roomKeys.first ?? "这套房源")，服务器模式下以服务器为准。本机改动、图片视频和待补传记录将一并清除，不再尝试同步。")
+                Text(target.rollback != nil
+                     ? "会删除这条任务，并把本次动作在本地和服务器上的改动一起撤回。"
+                     : "这条旧任务没有回滚快照，只删除任务记录，不会改房源数据。")
             }
         }
+    }
+
+    private var completedActions: [TaskRecord] {
+        center.done.filter { $0.title == "新增房源" || $0.title == "修改房源" }
     }
 
     private func taskStat(_ title: String, _ count: Int, _ color: Color) -> some View {
@@ -1882,6 +1878,27 @@ struct TaskCenterView: View {
     }
 }
 
+/// b68：最近完成只显示三项——动作、内容、房号。
+struct CompletedActionRow: View {
+    let record: TaskRecord
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 7) {
+                Image(systemName: record.title == "新增房源" ? "plus.circle.fill" : "pencil.circle.fill")
+                    .font(.subheadline)
+                    .foregroundColor(.green)
+                Text(record.title).font(.subheadline.weight(.semibold))
+            }
+            Text("内容：" + ((record.detail?.isEmpty == false) ? record.detail! : "已同步"))
+                .font(.caption2).foregroundColor(.secondary)
+            Text("房号：" + record.roomKeys.joined(separator: "、"))
+                .font(.caption2).foregroundColor(.secondary)
+        }
+        .padding(.vertical, 3)
+    }
+}
+
 /// 统一行组件（顶部条 / 中心 / 其他页面复用同一个）
 struct TaskRowView: View {
     let record: TaskRecord
@@ -1890,7 +1907,7 @@ struct TaskRowView: View {
     private var failureText: String {
         if record.kind == .pushUp, let key = record.roomKeys.first,
            let change = HousePendingRegistry.change(for: key), !change.detail.isEmpty {
-            return "\(key)：\(change.detail)"
+            return change.detail
         }
         return record.failure
     }
@@ -1911,15 +1928,12 @@ struct TaskRowView: View {
                 case .cancelled: Text("已取消").font(.caption2).foregroundColor(.secondary)
                 }
             }
-            if let subject = record.subject, !subject.isEmpty {
-                Text("对象：\(subject)")
-                    .font(.caption2).foregroundColor(.secondary)
-            }
             if record.state == .running {
                 ProgressView(value: record.fraction)
                 if !record.note.isEmpty {
                     Text(record.note).font(.caption2).foregroundColor(.secondary)
                 }
+                Text("请勿退出 App").font(.caption2.weight(.medium)).foregroundColor(.orange)
                 if let detail = record.detail, !detail.isEmpty {
                     Text("进度：\(detail)").font(.caption2).foregroundColor(.secondary)
                 }
@@ -1928,6 +1942,7 @@ struct TaskRowView: View {
                     .tint(.orange)
                 Text("已完成 \(record.done)/\(record.total) · 点「继续」从断点接着跑")
                     .font(.caption2).foregroundColor(.orange)
+                Text("请勿退出 App").font(.caption2.weight(.medium)).foregroundColor(.orange)
                 if !record.note.isEmpty {
                     Text(record.note).font(.caption2).foregroundColor(.secondary)
                 }
@@ -1935,6 +1950,9 @@ struct TaskRowView: View {
                     Text("已保存进度：\(detail)").font(.caption2).foregroundColor(.secondary)
                 }
             } else if record.state == .failed {
+                if let detail = record.detail, !detail.isEmpty {
+                    Text("内容：\(detail)").font(.caption2).foregroundColor(.secondary)
+                }
                 Text(failureText).font(.caption2).foregroundColor(.secondary)
             } else if record.state == .cancelled {
                 Text(failureText).font(.caption2).foregroundColor(.secondary)
@@ -1952,18 +1970,17 @@ struct TaskRowView: View {
                 Text("房源：\(record.roomKeys.prefix(8).joined(separator: "、"))")
                     .font(.caption2).foregroundColor(.secondary)
             }
-            HStack(spacing: 6) {
-                if let source = record.source, !source.isEmpty {
-                    Text(source)
+            if record.state == .running || record.state == .paused {
+                HStack(spacing: 6) {
+                    if let source = record.source, !source.isEmpty {
+                        Text(source)
+                    }
+                    Text(record.kind.displayName)
+                    Text(record.createdAt.formatted(date: .abbreviated, time: .shortened))
                 }
-                Text(record.kind.displayName)
-                Text(record.createdAt.formatted(date: .abbreviated, time: .shortened))
-                if let finished = record.finishedAt {
-                    Text("完成 " + finished.formatted(date: .omitted, time: .shortened))
-                }
+                .font(.system(size: 9))
+                .foregroundColor(.themeText3)
             }
-            .font(.system(size: 9))
-            .foregroundColor(.themeText3)
         }
         .padding(.vertical, 2)
     }

@@ -151,7 +151,6 @@ enum MediaOptimizer {
             await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
             DispatchQueue(label: "media.video.compress").async {
                 var ok = true
-                let deadline = Date().addingTimeInterval(170)
                 var lastProgressAt = Date.distantPast
 
                 func drainAudio() {
@@ -166,10 +165,6 @@ enum MediaOptimizer {
 
                 while ok {
                     if cancelFlag.isCancelled {
-                        ok = false
-                        break
-                    }
-                    if Date() > deadline {
                         ok = false
                         break
                     }
@@ -343,16 +338,19 @@ enum MediaOptimizer {
 
     /// 视频：统一转 mp4（H.264/AAC）。
     /// 压缩开关开 → 长边 960 / 约 1 Mbps；关 → 原质量转封装，画质不损失。
-    static func optimizedVideoDataForUpload(from url: URL, compress: Bool) async -> Data? {
-        await uploadVideoData(from: url, compress: compress)
+    static func optimizedVideoDataForUpload(from url: URL, compress: Bool,
+                                            onProgress: ((Double) -> Void)? = nil) async -> Data? {
+        await uploadVideoData(from: url, compress: compress, onProgress: onProgress)
     }
 
     /// 内存里的视频数据（旧版本已落盘的 .mov 补传路径）先落临时文件，再走同一套转码。
-    static func optimizedVideoDataForUpload(from data: Data, compress: Bool) async -> Data? {
+    static func optimizedVideoDataForUpload(from data: Data, compress: Bool,
+                                            onProgress: ((Double) -> Void)? = nil) async -> Data? {
         let temp = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString + ".mov")
         defer { try? FileManager.default.removeItem(at: temp) }
         guard (try? data.write(to: temp)) != nil else { return nil }
-        return await optimizedVideoDataForUpload(from: temp, compress: compress)
+        return await optimizedVideoDataForUpload(from: temp, compress: compress,
+                                                 onProgress: onProgress)
     }
 }

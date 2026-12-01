@@ -350,7 +350,8 @@ enum HouseLedgerStore {
     ///   不在重试过程中再新建一条任务；为 nil 时按正常上行新建任务。
     /// - Returns: 是否全部成功 + 给任务中心的说明，供手动重试分支结算原任务。
     @discardableResult
-    static func syncPending(roomKey: String, existingTaskID: UUID? = nil) async -> (success: Bool, message: String) {
+    static func syncPending(roomKey: String, existingTaskID: UUID? = nil,
+                            reportProgress: Bool = true) async -> (success: Bool, message: String) {
         guard HouseServerMode.ready else {
             markDirty(roomKey)
             return (false, "尚未绑定账号令牌")
@@ -388,9 +389,11 @@ enum HouseLedgerStore {
             } catch {
                 failed = true
             }
-            await MainActor.run {
-                SyncTaskCenter.shared.advance(id: taskID, done: idx + 1,
-                                              note: "已处理 \(idx + 1)/\(pending.count)")
+            if reportProgress {
+                await MainActor.run {
+                    SyncTaskCenter.shared.advance(id: taskID, done: idx + 1,
+                                                  note: "已处理 \(idx + 1)/\(pending.count)")
+                }
             }
         }
         if !uploaded.isEmpty {

@@ -637,11 +637,69 @@ final class HouseRemoteClient {
         }
     }
 
+    // MARK: 保存前轻量测速
+
+    struct NetworkSpeedSample {
+        let downBytesPerSecond: Double
+        let upBytesPerSecond: Double
+    }
+
+    /// b68：保存前用 1–64KB 小包实测上下行，不写库、不碰媒体。
+    /// 返回 nil 表示 5 秒内连不通或服务器没响应，按不可达处理。
+    func probeNetworkSpeed(sampleBytes: Int = 24_576) async -> NetworkSpeedSample? {
+        guard let base = URL(string: endpoint) else { return nil }
+        let bytes = max(1024, min(65_536, sampleBytes))
+        var components = URLComponents(url: base.appendingPathComponent("api/house/speedtest"),
+                                       resolvingAgainstBaseURL: false)
+        components?.queryItems = [URLQueryItem(name: "bytes", value: String(bytes))]
+        guard let getURL = components?.url else { return nil }
+
+        var getReq = URLRequest(url: getURL)
+        getReq.httpMethod = "GET"
+        getReq.timeoutInterval = 5
+        getReq.cachePolicy = .reloadIgnoringLocalCacheData
+        if let t = token, !t.isEmpty {
+            getReq.setValue("Bearer \(t)", forHTTPHeaderField: "Authorization")
+        }
+        let downStart = CFAbsoluteTimeGetCurrent()
+        guard let (downData, downResp) = try? await URLSession.shared.data(for: getReq),
+              (downResp as? HTTPURLResponse)?.statusCode == 200,
+              let obj = (try? JSONSerialization.jsonObject(with: downData)) as? [String: Any],
+              let b64 = obj["data"] as? String,
+              let payload = Data(base64Encoded: b64), !payload.isEmpty else {
+            return nil
+        }
+        let downElapsed = max(0.05, CFAbsoluteTimeGetCurrent() - downStart)
+        let downBps = Double(payload.count) / downElapsed
+
+        var postReq = URLRequest(url: getURL)
+        postReq.httpMethod = "POST"
+        postReq.timeoutInterval = 6
+        postReq.cachePolicy = .reloadIgnoringLocalCacheData
+        postReq.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        if let t = token, !t.isEmpty {
+            postReq.setValue("Bearer \(t)", forHTTPHeaderField: "Authorization")
+        }
+        postReq.httpBody = Data(repeating: 0x41, count: bytes)
+        let upStart = CFAbsoluteTimeGetCurrent()
+        guard let (upData, upResp) = try? await URLSession.shared.data(for: postReq),
+              (upResp as? HTTPURLResponse)?.statusCode == 200,
+              let upObj = (try? JSONSerialization.jsonObject(with: upData)) as? [String: Any],
+              (upObj["ok"] as? Bool) == true else {
+            return nil
+        }
+        let upElapsed = max(0.05, CFAbsoluteTimeGetCurrent() - upStart)
+        return NetworkSpeedSample(downBytesPerSecond: downBps,
+                                  upBytesPerSecond: Double(bytes) / upElapsed)
+    }
+
     // MARK: 媒体（服务器本地磁盘，二进制直传/直出）
 
     /// 上传单个媒体文件到服务器；返回服务器相对引用 objectKey 与落盘文件名
     func uploadMedia(roomKey: String, fileName: String, kind: String,
-                     data: Data, houseUid: String? = nil) async throws -> (objectKey: String, fileName: String) {
+                     data: Data, houseUid: String? = nil,
+                     onTranscodeProgress: ((Double) -> Void)? = nil,
+                     onUploadProgress: ((Int64, Int64, Double) -> Void)? = nil) async throws -> (objectKey: String, fileName: String) {
         let path = "/api/house/media/\(encodedRoomKey(roomKey))"
         guard let base = URL(string: endpoint),
               let url = URL(string: path, relativeTo: base) else {
@@ -658,7 +716,8 @@ final class HouseRemoteClient {
             // 只补转真正的 QuickTime 原片；已是 mp4 容器（含本地 .mov 名但内容已压成 mp4）不重复转码。
             if container == "mov" {
                 if let mp4 = await MediaOptimizer.optimizedVideoDataForUpload(
-                    from: data, compress: shareCompressionEnabled) {
+                    from: data, compress: shareCompressionEnabled,
+                    onProgress: onTranscodeProgress) {
                     uploadData = mp4
                     uploadName = (uploadName as NSString).deletingPathExtension + ".mp4"
                 }
@@ -690,7 +749,9 @@ final class HouseRemoteClient {
             req.setValue("Bearer \(t)", forHTTPHeaderField: "Authorization")
         }
         req.httpBody = uploadData
+        onUploadProgress?(0, Int64(uploadData.count), 0)
         let (respData, resp) = try await URLSession.shared.data(for: req)
+        onUploadProgress?(Int64(uploadData.count), Int64(uploadData.count), 0)
         guard let http = resp as? HTTPURLResponse else {
             throw HouseAPIError(message: "媒体上传失败（服务器响应无效）")
         }
@@ -715,7 +776,9 @@ final class HouseRemoteClient {
     /// 从本地文件流式上传：大视频不再先 Data(contentsOf:) 全读进内存。
     /// 只有确实需要转码的 QuickTime 原片、以及 >2.5MB 的 JPG 才回退到内存优化路径。
     func uploadMedia(fileURL: URL, roomKey: String, fileName: String,
-                     kind: String, houseUid: String? = nil) async throws -> (objectKey: String, fileName: String) {
+                     kind: String, houseUid: String? = nil,
+                     onTranscodeProgress: ((Double) -> Void)? = nil,
+                     onUploadProgress: ((Int64, Int64, Double) -> Void)? = nil) async throws -> (objectKey: String, fileName: String) {
         var uploadURL = fileURL
         var uploadName = MediaNaming.remoteName(fileName: fileName, kind: kind)
         var tempURL: URL?
@@ -730,11 +793,14 @@ final class HouseRemoteClient {
             if container == "mov" {
                 guard let data = try? Data(contentsOf: fileURL),
                       let mp4 = await MediaOptimizer.optimizedVideoDataForUpload(
-                        from: data, compress: shareCompressionEnabled) else {
+                        from: data, compress: shareCompressionEnabled,
+                        onProgress: onTranscodeProgress) else {
                     // 转码失败时退回旧路径，保证“能传上去”优先于内存优化。
                     return try await uploadMedia(roomKey: roomKey, fileName: fileName,
                                                  kind: kind, data: Data(contentsOf: fileURL),
-                                                 houseUid: houseUid)
+                                                 houseUid: houseUid,
+                                                 onTranscodeProgress: onTranscodeProgress,
+                                                 onUploadProgress: onUploadProgress)
                 }
                 let tmp = FileManager.default.temporaryDirectory
                     .appendingPathComponent(UUID().uuidString + ".mp4")
@@ -747,7 +813,9 @@ final class HouseRemoteClient {
             // 大图需要压缩后再传，回退旧路径；普通照片全部流式。
             return try await uploadMedia(roomKey: roomKey, fileName: fileName,
                                          kind: kind, data: Data(contentsOf: fileURL),
-                                         houseUid: houseUid)
+                                         houseUid: houseUid,
+                                         onTranscodeProgress: onTranscodeProgress,
+                                         onUploadProgress: onUploadProgress)
         }
 
         // 流式算 SHA-256，避免为算哈希再整文件读一遍。
@@ -782,7 +850,9 @@ final class HouseRemoteClient {
         if let t = token, !t.isEmpty {
             req.setValue("Bearer \(t)", forHTTPHeaderField: "Authorization")
         }
-        let (respData, resp) = try await URLSession.shared.upload(for: req, fromFile: uploadURL)
+        let progressDelegate = MediaUploadProgressDelegate(onProgress: onUploadProgress)
+        let (respData, resp) = try await URLSession.shared.upload(for: req, fromFile: uploadURL,
+                                                                  delegate: progressDelegate)
         guard let http = resp as? HTTPURLResponse else {
             throw HouseAPIError(message: "媒体上传失败（服务器响应无效）")
         }
@@ -1608,6 +1678,33 @@ struct HouseSyncPayload {
     }
 }
 
+
+// MARK: - 媒体上传进度 Delegate
+
+private final class MediaUploadProgressDelegate: NSObject, URLSessionTaskDelegate {
+    private let onProgress: ((Int64, Int64, Double) -> Void)?
+    private var lastTime = CFAbsoluteTimeGetCurrent()
+    private var lastBytes: Int64 = 0
+
+    init(onProgress: ((Int64, Int64, Double) -> Void)?) {
+        self.onProgress = onProgress
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didSendBodyData bytesSent: Int64, totalBytesSent: Int64,
+                    totalBytesExpectedToSend: Int64) {
+        guard let onProgress, totalBytesExpectedToSend > 0 else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+        let elapsed = now - lastTime
+        var speed: Double = 0
+        if elapsed >= 0.35 {
+            speed = Double(totalBytesSent - lastBytes) / elapsed
+            lastTime = now
+            lastBytes = totalBytesSent
+        }
+        onProgress(totalBytesSent, totalBytesExpectedToSend, speed)
+    }
+}
 
 // MARK: - 备份上传进度 Delegate
 

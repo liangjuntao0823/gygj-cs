@@ -111,6 +111,8 @@ struct ServerConfigView: View {
     @State private var authTip: String?
     @State private var authPositive = true
     @State private var tokenVersion = 0
+    // b68：保存前测速阈值，默认 10 KB/s；上下行都低于它才判弱网。
+    @AppStorage("house.weakBandwidthKBps.v1") private var weakKBps: Double = 10
     @ObservedObject private var meterStore = MeterStore.shared
 
     private var sync: MeterCloudSync { MeterCloudSync.shared }
@@ -213,6 +215,20 @@ struct ServerConfigView: View {
                 Text("用户名")
             } footer: {
                 Text("操作日志 / 分享 / 统计都会带上这个名字。")
+            }
+
+            Section {
+                Stepper(value: $weakKBps, in: 3...50, step: 1) {
+                    HStack {
+                        Text("弱网阈值")
+                        Spacer()
+                        Text("\(Int(weakKBps)) KB/s").foregroundColor(.secondary)
+                    }
+                }
+            } header: {
+                Text("保存前测速")
+            } footer: {
+                Text("保存前用几十 KB 小包实测上下行；上下行都低于这个值时不允许保存，提示等网络恢复后再试。单纯延迟高不会拦。默认 10 KB/s。")
             }
         }
         .navigationTitle("服务器配置")

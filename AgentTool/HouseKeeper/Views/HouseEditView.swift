@@ -408,6 +408,11 @@ struct HouseEditView: View {
                                     .padding(.leading, 4)
                             }
                         }
+                        if loadingMedia {
+                            Text("正在读取媒体，请勿退出 App")
+                                .font(.caption2.weight(.medium))
+                                .foregroundColor(.orange)
+                        }
 
                         if mediaItems.isEmpty {
                             Text("还没添加照片或视频，添加后可实时预览")
@@ -559,23 +564,30 @@ struct HouseEditView: View {
     }
 
     private func save() {
-        // v2.39：编辑已收录房源 → 先做「保存前强校验」（不走缓存）。
-        // 新增房源仍走原流程（它本身有先探后写的三选一）。
-        if let house, isEditing {
-            Task { await guardedSave(house: house) }
-        } else {
-            saveRaw()
-        }
+        // b68：新增和编辑都先过网络门槛，弱网/断网不允许“先存本机”。
+        Task { await guardedSave(house: house) }
     }
 
-    /// v2.39 保存前拦截：断网时不再只塞进没有出口的草稿箱。
-    /// v2.72（#3）：直接本地落库并挂 pending，联网后任务中心/自动补传会继续提交。
+    /// b68 保存前拦截：服务器模式下先实测上下行带宽。
+    /// 只有上下行都低于设置页阈值（默认 10 KB/s）才判弱网；单纯延迟高不拦。
     @MainActor
-    private func guardedSave(house: House) async {
-        let reachable = await NetworkMonitor.shared.awaitReachable(timeout: 2.5)
-        guard reachable else {
-            offlineSaveConfirmed = true
-            performSave()
+    private func guardedSave(house: House?) async {
+        guard HouseServerMode.ready else {
+            saveRaw()
+            return
+        }
+        guard let sample = await HouseRemoteClient.shared.probeNetworkSpeed() else {
+            errorMessage = "网络连不通或服务器没响应。等网络恢复后再保存，本次不会存本机。"
+            showError = true
+            return
+        }
+        let kb = max(1, UserDefaults.standard.object(forKey: "house.weakBandwidthKBps.v1") as? Double ?? 10)
+        let limit = kb * 1024
+        if sample.downBytesPerSecond < limit && sample.upBytesPerSecond < limit {
+            let down = String(format: "%.0f", sample.downBytesPerSecond / 1024)
+            let up = String(format: "%.0f", sample.upBytesPerSecond / 1024)
+            errorMessage = "当前网速太慢（下行约 \(down) KB/s，上行约 \(up) KB/s）。等网络恢复后再保存，本次不会存本机。"
+            showError = true
             return
         }
         // 冲突校验由服务器字段级合并承接；未接入直接存本机
@@ -589,6 +601,13 @@ struct HouseEditView: View {
         // 此前「有网络但保存提示没网络、取消再保存就好了」即瞬态误报
         Task {
             let ok = await NetworkMonitor.shared.awaitReachable()
+            if !ok && HouseServerMode.ready {
+                await MainActor.run {
+                    errorMessage = "网络不可用。等网络恢复后再保存，本次不会存本机。"
+                    showError = true
+                }
+                return
+            }
             if !ok && !offlineSaveConfirmed {
                 await MainActor.run { showOfflineAlert = true }
                 return
@@ -1026,7 +1045,8 @@ struct HouseEditView: View {
                 roomKey: target.mediaRoomKey,
                 action: "新增房源",
                 detail: "新建房源，" + (initial.isEmpty ? "无媒体" : initial),
-                writeOpLog: false)
+                writeOpLog: false,
+                syncNow: false)
             ledgerEventIds.append(ev.id)
         } else if hasFieldChanges {
             // 有字段变化（无论是否同时动媒体）：账本动作仍是「编辑保存」，媒体变化放账本明细
@@ -1035,7 +1055,8 @@ struct HouseEditView: View {
                 action: "编辑保存",
                 detail: ledgerDetailParts.joined(separator: "；"),
                 fieldChanges: ledgerChanges,
-                writeOpLog: false)
+                writeOpLog: false,
+                syncNow: false)
             ledgerEventIds.append(ev.id)
         } else {
             // 纯媒体改动：账本按真实动作分别记录；操作日志由上传/删除完成后的那条负责，
@@ -1059,7 +1080,8 @@ struct HouseEditView: View {
                     roomKey: target.mediaRoomKey,
                     action: removeAction,
                     detail: removedParts.map { "删除\($0)" }.joined(separator: "；"),
-                    writeOpLog: false)
+                    writeOpLog: false,
+                    syncNow: false)
                 ledgerEventIds.append(ev.id)
             }
         }
@@ -1093,9 +1115,22 @@ struct HouseEditView: View {
                 dismiss()
                 return
             }
+            var taskDetailParts: [String] = []
+            if isNewHouse {
+                if !syncChange.isEmpty { taskDetailParts.append(syncChange) }
+            } else {
+                if !syncChange.isEmpty {
+                    taskDetailParts.append(syncChange.replacingOccurrences(of: "\n", with: "；"))
+                }
+                if !addedParts.isEmpty { taskDetailParts.append("新增" + addedParts.joined(separator: "、")) }
+                if !removedParts.isEmpty { taskDetailParts.append("删除" + removedParts.joined(separator: "、")) }
+            }
+            let taskDetail = taskDetailParts.isEmpty
+                ? (isNewHouse ? "新建房源" : "修改房源") : taskDetailParts.joined(separator: "；")
             launchServerPush(target: target, mediaSnapshots: mediaSnapshots,
                              kind: cloudPushKind, oldRoomKey: oldRoomKeyForPurge,
-                             opAction: opAction, opDetail: opDetail, rollback: rollback,
+                             opAction: opAction, opDetail: opDetail,
+                             taskDetail: taskDetail, rollback: rollback,
                              changedFields: isNewHouse ? nil : changedFieldKeys,
                              deferredAddedLedgerID: deferredAddedLedgerID)
             NotificationCenter.default.post(name: HouseListView.houseStoreChanged, object: nil)
@@ -1156,21 +1191,26 @@ struct HouseEditView: View {
     private func launchServerPush(target: House, mediaSnapshots: [MediaUploadSnapshot],
                                   kind: CloudPushKind, oldRoomKey: String,
                                   opAction: String, opDetail: String,
+                                  taskDetail explicitTaskDetail: String? = nil,
                                   rollback: HouseUploadRollback? = nil,
                                   changedFields: Set<String>? = nil,
                                   force: Bool = false,
                                   deferredAddedLedgerID: String? = nil) {
         let taskID = UUID()
         let logRoomKey = target.mediaRoomKey
-        let taskSubject = "\(logRoomKey) · \(target.layout) · \(target.price)元 · \(target.landlord)"
-        let taskDetail = opDetail.isEmpty ? opAction : opDetail
+        let taskSubject = "\(target.layout) · \(target.price)元 · \(target.landlord)"
+        let taskDetail = {
+            if let explicitTaskDetail, !explicitTaskDetail.isEmpty { return explicitTaskDetail }
+            return opDetail.isEmpty ? opAction : opDetail
+        }()
+        let taskTitle = kind == .newHouse ? "新增房源" : "修改房源"
         // 必须在工作 Task 创建前同步建任务：以前包在 Task { @MainActor } 里异步排队，
         // 工作 Task 快速失败时 finish 找不到任务，随后 begin 才把任务加进来，永久卡“进行中”。
         SyncTaskCenter.shared.begin(
             id: taskID,
             kind: mediaSnapshots.isEmpty ? .pushUp : .media,
-            title: mediaSnapshots.isEmpty ? "保存房源到服务器" : "上传房源实拍媒体",
-            roomKeys: mediaSnapshots.isEmpty ? [logRoomKey] : [target.mediaRoomKey],
+            title: taskTitle,
+            roomKeys: [target.mediaRoomKey],
             total: max(1, mediaSnapshots.count),
             note: "准备上传",
             files: mediaSnapshots.isEmpty ? [] : mediaSnapshots.map { $0.fileName },
@@ -1235,7 +1275,10 @@ struct HouseEditView: View {
                     oldRoomKey: (kind == .rename ? oldRoomKey : nil), force: force)
                 // 新房先有房源、后有账本：append 时的上行会因“房源不存在”失败，
                 // 权威房源落库后立刻补一次账本上行，避免新收房源账本要等下次启动才出现。
-                await HouseLedgerStore.syncPending(roomKey: remote.roomKey)
+                let ledgerResult = await HouseLedgerStore.syncPending(
+                    roomKey: remote.roomKey, existingTaskID: taskID,
+                    reportProgress: false)
+                let ledgerFailed = !ledgerResult.success
                 // 改名已由服务器原子 move 完成（同一行换 key，历史/媒体一起迁移），
                 // 不再“新名建好后删旧名”；删旧失败会留僵尸房源，这条路径已移除。
                 // 旧正式版规则：服务器推送成功后才落操作日志（本机+云端同一条），
@@ -1260,12 +1303,17 @@ struct HouseEditView: View {
                         guard let uploadResult, !mediaSnapshots.isEmpty else { return "" }
                         return "；媒体 \(uploadResult.success)/\(mediaSnapshots.count) 个成功"
                     }()
+                    let actionOK = (mediaFailed == 0 && !ledgerFailed)
                     SyncTaskCenter.shared.finish(
-                        id: taskID, success: mediaFailed == 0,
-                        failure: mediaFailed > 0
-                            ? "\(mediaFailed) 个媒体没传上，已挂媒体补传队列；点重试会逐套补传"
+                        id: taskID, success: actionOK,
+                        failure: !actionOK
+                            ? (mediaFailed > 0
+                                ? "有 \(mediaFailed) 个媒体没传完，点重试继续"
+                                : "账本还没传完，点重试继续")
                             : "",
-                        note: mediaFailed > 0 ? "房源文本已保存，媒体待补传" : "已保存到服务器",
+                        note: !actionOK
+                            ? (mediaFailed > 0 ? "房源已保存，媒体待重试" : "房源已保存，账本待重试")
+                            : "已保存到服务器",
                         result: "服务器修订号 \(remote.revision)\(mediaSummary)")
                     let roomKey = remote.roomKey
                     switch kind {
@@ -1295,7 +1343,9 @@ struct HouseEditView: View {
                     // 代际过期不是网络失败：绝不能再挂 pending 反复覆盖新一代房源，
                     // 只能提示用户刷新；本机旧记录保留，由详情页彻底删除。
                     HousePendingUploader.shared.clearPending(logRoomKey)
-                    HouseServerMissingStore.mark(logRoomKey)
+                    if kind != .newHouse {
+                        HouseServerMissingStore.mark(logRoomKey)
+                    }
                     BackupLogStore.log(category: "房源", action: opAction.isEmpty ? "房源同步" : opAction,
                                        result: "冲突", detail: failureDetail,
                                        room: logRoomKey, cloud: false)
@@ -1366,11 +1416,14 @@ struct HouseEditView: View {
                         }
                         HouseRepository.shared.clearPending(logRoomKey)
                     } else {
-                        // 标记待补传，并把“动作 + 字段变化”一并登记，任务中心和补传成功日志都能显示具体改动
-                        HouseRepository.shared.markPending(
-                            logRoomKey,
-                            action: opAction.isEmpty ? "上传房源改动" : opAction,
-                            detail: changeText, changedFields: changedFields)
+                        // 新增房源失败时不再走 markPending：那会再生成一条「上传房源改动」，
+                        // 同一个新增动作就变成两条任务。失败任务本身已带 rollback，可直接重试。
+                        if kind != .newHouse {
+                            HouseRepository.shared.markPending(
+                                logRoomKey,
+                                action: opAction.isEmpty ? "上传房源改动" : opAction,
+                                detail: changeText, changedFields: changedFields)
+                        }
                         HouseActionNotifier.shared.send(
                             key: "fail.\(target.mediaRoomKey)",
                             title: "已存本机",
@@ -1423,7 +1476,43 @@ struct HouseEditView: View {
                 // 流式上传：不再先 Data(contentsOf:) 把整个视频读进内存。
                 let result = try await HouseRepository.shared.uploadMedia(
                     roomKey: snap.roomKey, fileName: snap.fileName,
-                    kind: snap.kind, fileURL: url, houseUid: houseUid)
+                    kind: snap.kind, fileURL: url, houseUid: houseUid,
+                    onTranscodeProgress: { fraction in
+                        Task { @MainActor in
+                            let overall = (Double(idx) + fraction) / Double(total)
+                            HouseSyncProgress.shared.updateTranscodeProgress(
+                                roomKey: snap.localRoomKey, direction: .upload,
+                                progress: overall, fraction: fraction)
+                            if let taskID {
+                                SyncTaskCenter.shared.advance(
+                                    id: taskID, done: idx, total: total,
+                                    note: "视频转码中 \(Int(fraction * 100))%",
+                                    currentFileFraction: fraction)
+                            }
+                        }
+                    },
+                    onUploadProgress: { sent, totalBytes, speed in
+                        guard totalBytes > 0 else { return }
+                        let fraction = min(1, Double(sent) / Double(totalBytes))
+                        Task { @MainActor in
+                            let overall = (Double(idx) + fraction) / Double(total)
+                            HouseSyncProgress.shared.update(
+                                roomKey: snap.localRoomKey, direction: .upload,
+                                progress: overall, label: "正在上传")
+                            if speed > 0 {
+                                HouseSyncProgress.shared.updateSpeed(bytesPerSecond: speed)
+                            }
+                            if let taskID {
+                                SyncTaskCenter.shared.advance(
+                                    id: taskID, done: idx, total: total,
+                                    note: "上传中 \(Int(fraction * 100))%",
+                                    currentFileFraction: fraction)
+                                if speed > 0 {
+                                    SyncTaskCenter.shared.updateSpeed(id: taskID, bytesPerSecond: speed)
+                                }
+                            }
+                        }
+                    })
                 // 本地文件名/后缀保持不动（原名原后缀），服务器唯一化/转码后的真实名
                 // 已由 HouseRemoteClient 写入 HouseMediaNameMap；media_refs 照映射取。
                 // 这里不再改本地文件或模型文件名，避免磁盘与账本对不上。
@@ -1502,33 +1591,28 @@ struct HouseEditView: View {
         for item in items {
             var savedName: String?
 
-            // 方式一：URL（安全作用域访问后拷贝临时文件）
+            // 选择阶段只做一件事：把相册原文件拷进 App 沙盒。
+            // 不在这里转码、不压缩、不改后缀；真正转码放到点「保存」后的上传阶段。
             if let url = try? await item.loadTransferable(type: URL.self) {
                 let didStart = url.startAccessingSecurityScopedResource()
                 defer { if didStart { url.stopAccessingSecurityScopedResource() } }
                 if FileManager.default.fileExists(atPath: url.path) {
-                    // 压缩开关开 → 720p H.264 mp4；关 → 原质量转 mp4 封装。
-                    // 本地仍沿用 .mov 名（与旧账本/服务器引用映射一致），上传时统一改成 .mp4。
-                    if let optimized = await MediaOptimizer.optimizedVideoDataForUpload(
-                        from: url, compress: shareCompressionEnabled) {
-                        savedName = MediaStore.save(data: optimized, ext: "mov", roomKey: currentRoomKey)
-                    } else {
-                        savedName = MediaStore.saveFile(from: url, roomKey: currentRoomKey)
+                    let copied = MediaStore.saveFile(from: url, roomKey: currentRoomKey)
+                    if !copied.isEmpty,
+                       FileManager.default.fileExists(
+                        atPath: MediaStore.url(for: copied, roomKey: currentRoomKey).path) {
+                        savedName = copied
                     }
                 }
             }
 
-            // 方式二：直接读数据（URL 方式拿不到时兜底）
-            // v2.37（#9）：不写死 .mov，先看数据真实容器格式再命名，避免「内容 mp4 却套 mov 后缀」
+            // 兜底：相册只给 Data 时也原样写盘，按真实容器决定本地后缀。
             if savedName == nil,
                let data = try? await item.loadTransferable(type: Data.self) {
-                if let optimized = await MediaOptimizer.optimizedVideoDataForUpload(
-                    from: data, compress: shareCompressionEnabled) {
-                    savedName = MediaStore.save(data: optimized, ext: "mov", roomKey: currentRoomKey)
-                } else {
-                    // 兜底也统一用 .mov 本地名：服务器引用按 .mp4 换算，本地不再出现两套后缀。
-                    savedName = MediaStore.save(data: data, ext: "mov", roomKey: currentRoomKey)
-                }
+                let ext = MediaNaming.videoExtension(for: data)
+                savedName = MediaStore.save(data: data,
+                                            ext: ext.isEmpty ? "mov" : ext,
+                                            roomKey: currentRoomKey)
             }
 
             if let savedName {

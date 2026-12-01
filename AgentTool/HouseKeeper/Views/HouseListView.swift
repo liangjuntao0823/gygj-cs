@@ -468,6 +468,9 @@ struct HouseListView: View {
                             Text("\(Int(generateProgress * 100))%")
                                 .font(.caption)
                                 .foregroundColor(.white.opacity(0.85))
+                            Text("请勿退出 App")
+                                .font(.caption2.weight(.medium))
+                                .foregroundColor(.orange)
                         }
                         .padding(20)
                         .background(Color.black.opacity(0.6))
@@ -1340,6 +1343,9 @@ struct HouseListView: View {
                 Text("\(deleteDone)/\(deleteTotal)" + (deleteCurrentRoom.isEmpty ? "" : " · 房号 \(deleteCurrentRoom)"))
                     .font(.caption)
                     .foregroundColor(.secondary)
+                Text("请勿退出 App")
+                    .font(.caption2.weight(.medium))
+                    .foregroundColor(.orange)
             }
             .padding(24)
             .background(.regularMaterial)
@@ -1547,9 +1553,6 @@ struct HouseListView: View {
                 ? "已同步 \(result.changed) 套房源" : "已刷新，无变化")
             let toast = changeText + tail
             showToast(toast)
-            // b31：手动同步也写本机操作日志（此前只写云端/任务中心，用户在本机日志里查不到）。
-            BackupLogStore.log(category: "房源", action: "刷新服务器房源",
-                               result: "成功", detail: toast, cloud: false)
             if result.paused {
                 syncCenter.markPaused(id: taskID,
                                       completedKeys: result.completedKeys,
@@ -1566,6 +1569,11 @@ struct HouseListView: View {
             }
             let note = changeText + (result.mediaTotal > 0 ? "，媒体已随每套房补齐" : "")
             let briefDetails = result.details.prefix(40).joined(separator: "\n")
+            // b68：同步任务不写流水日志；只有确实同步到变化、且整套跑成功，才留一条本机记录。
+            if result.changed > 0 {
+                BackupLogStore.log(category: "房源", action: "刷新服务器房源",
+                                   result: "成功", detail: toast, cloud: false)
+            }
             syncCenter.finish(id: taskID, success: true, note: note,
                               detail: briefDetails.isEmpty ? nil : briefDetails)
             cloudUpdateBannerVisible = false
@@ -1573,8 +1581,7 @@ struct HouseListView: View {
         } catch {
             let msg = "服务器同步失败：\(error.localizedDescription)"
             showToast(msg, isError: true)
-            BackupLogStore.log(category: "房源", action: "刷新服务器房源",
-                               result: "失败", detail: msg, cloud: false)
+            // b68：失败的同步只进任务中心，不写本机流水日志。
             syncCenter.finish(id: taskID, success: false, failure: msg)
             return .failed(msg)
         }
@@ -1602,8 +1609,6 @@ struct HouseListView: View {
                     // b31：无变化不再弹“与服务器同步房源？”确认框（旧版这里直接提示“已刷新，无变化”）。
                     if preview.isEmpty {
                         showToast("已刷新，无变化")
-                        BackupLogStore.log(category: "房源", action: "刷新服务器房源",
-                                           result: "成功", detail: "已刷新，无变化", cloud: false)
                     } else if hidden > 0 {
                         refreshPrompt = .hidden(count: hidden, deep: deep, summary: preview.summary)
                     } else {

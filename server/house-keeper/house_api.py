@@ -21,6 +21,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import logging
@@ -683,6 +684,30 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
                 if path_file is None:
                     return send(404, {"ok": False, "error": "not_found"})
                 return send_path(200, path_file, store.media.guess_content_type(rel))
+
+        # b68：保存前轻量测速。只收发 1–64KB，不落库、不写文件。
+        # GET 返回 base64 随机字节（下行），POST 读取原始字节（上行）。
+        if path == f"{PREFIX}/speedtest" and method in ("GET", "POST"):
+            if not auth_house():
+                return True
+            q = _q(handler)
+            try:
+                want = int(q.get("bytes") or 24576)
+            except ValueError:
+                want = 24576
+            want = max(1024, min(65536, want))
+            if method == "GET":
+                payload = os.urandom(want)
+                return send(200, {"ok": True, "bytes": len(payload),
+                                  "data": base64.b64encode(payload).decode("ascii")})
+            try:
+                length = int(handler.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = 0
+            if length <= 0 or length > 65536:
+                return send(413, {"ok": False, "error": "bad_size"})
+            body = handler.rfile.read(length)
+            return send(200, {"ok": True, "bytes": len(body)})
 
         if path == f"{PREFIX}/health" and method == "GET":
             return send(200, {"ok": True, "service": "house-keeper", **store.stats()})

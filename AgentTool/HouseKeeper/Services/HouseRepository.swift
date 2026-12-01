@@ -406,16 +406,24 @@ final class HouseRepository {
     }
 
     func uploadMedia(roomKey: String, fileName: String, kind: String,
-                     data: Data, houseUid: String? = nil) async throws -> (objectKey: String, fileName: String) {
+                     data: Data, houseUid: String? = nil,
+                     onTranscodeProgress: ((Double) -> Void)? = nil,
+                     onUploadProgress: ((Int64, Int64, Double) -> Void)? = nil) async throws -> (objectKey: String, fileName: String) {
         try await HouseRemoteClient.shared.uploadMedia(roomKey: roomKey, fileName: fileName,
-                                                       kind: kind, data: data, houseUid: houseUid)
+                                                       kind: kind, data: data, houseUid: houseUid,
+                                                       onTranscodeProgress: onTranscodeProgress,
+                                                       onUploadProgress: onUploadProgress)
     }
 
     func uploadMedia(roomKey: String, fileName: String, kind: String,
-                     fileURL: URL, houseUid: String? = nil) async throws -> (objectKey: String, fileName: String) {
+                     fileURL: URL, houseUid: String? = nil,
+                     onTranscodeProgress: ((Double) -> Void)? = nil,
+                     onUploadProgress: ((Int64, Int64, Double) -> Void)? = nil) async throws -> (objectKey: String, fileName: String) {
         try await HouseRemoteClient.shared.uploadMedia(fileURL: fileURL, roomKey: roomKey,
                                                        fileName: fileName, kind: kind,
-                                                       houseUid: houseUid)
+                                                       houseUid: houseUid,
+                                                       onTranscodeProgress: onTranscodeProgress,
+                                                       onUploadProgress: onUploadProgress)
     }
 
     func deleteMedia(roomKey: String, fileName: String,

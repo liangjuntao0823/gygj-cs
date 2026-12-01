@@ -445,6 +445,10 @@ struct HouseCardView: View {
                         }
                         Spacer()
                     }
+                    Text("请勿退出 App")
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundColor(.orange)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .padding(.top, 6)
             }
