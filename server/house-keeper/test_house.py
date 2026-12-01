@@ -451,6 +451,38 @@ class HouseStoreTests(unittest.TestCase):
         self.assertEqual(len(self.store.ledger("1-2059")), 2)
         self.assertEqual(len(self.store.pending_outbox()), before_outbox)
 
+    def test_append_media_ledger_requires_uploaded_media(self):
+        """新增视频/图片账本事件必须在对应媒体已经落库后才能接收。
+
+        旧客户端上传大视频前就写「新增视频」；传输中断时账本有记录、media_refs
+        为空，后台看不到视频。这里拒绝没有媒体引用的假成功事件。
+        """
+        self.store.upsert_house(make_house(), operator="涛(iPhone)")
+        with self.assertRaises(ValueError):
+            self.store.append_ledger_event(
+                "1-2059", {"id": "LED-V0", "action": "新增视频", "detail": "新增视频 1 个"},
+                operator="涛(iPhone)")
+
+        self.store.media.save_house_media("1-2059", "a.jpg", b"a")
+        image = {"objectKey": "houses/1-2059/a.jpg", "fileName": "a.jpg", "kind": "image"}
+        self.store.upsert_house(make_house(media=[image]), operator="涛(iPhone)")
+        with self.assertRaises(ValueError):
+            self.store.append_ledger_event(
+                "1-2059", {"id": "LED-V1", "action": "新增视频", "detail": "新增视频 1 个"},
+                operator="涛(iPhone)")
+        self.store.append_ledger_event(
+            "1-2059", {"id": "LED-I1", "action": "新增图片", "detail": "新增图片 1 个"},
+            operator="涛(iPhone)")
+
+        self.store.media.save_house_media("1-2059", "v.mp4", b"v")
+        video = {"objectKey": "houses/1-2059/v.mp4", "fileName": "v.mp4", "kind": "video"}
+        self.store.upsert_house(make_house(media=[image, video]), operator="涛(iPhone)")
+        res = self.store.append_ledger_event(
+            "1-2059", {"id": "LED-V2", "action": "新增视频", "detail": "新增视频 1 个"},
+            operator="涛(iPhone)")
+        self.assertFalse(res["deduplicated"])
+        self.assertTrue(any(e["action"] == "新增视频" for e in self.store.ledger("1-2059")))
+
     def test_append_ledger_event_auto_id(self):
         self.store.upsert_house(make_house(), operator="涛(iPhone)")
         res = self.store.append_ledger_event("1-2059", {"action": "补齐媒体"},

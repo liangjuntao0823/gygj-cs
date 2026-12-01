@@ -690,6 +690,18 @@ class HouseStore:
             action = str(event.get("action") or "")
             detail = str(event.get("detail") or "")
             migrated = 1 if event.get("migrated") in (True, 1, "1", "true", "True") else 0
+            # 媒体账本事件必须等媒体真正落盘后才能接收。
+            # 旧客户端在视频上传开始前就写「新增视频」；上传中断时事件已经进了账本，
+            # 后台看起来有视频、实际 media_refs 为空。这里按 kind 校验，媒体没到就拒绝，
+            # 客户端会把它留在 pending，等上传成功后的 syncPending 再补上。
+            if not migrated:
+                required = {"新增视频": "video", "新增图片": "image"}.get(action)
+                media_kinds = {str(r["kind"] or "image") for r in conn.execute(
+                    "SELECT kind FROM media_refs WHERE room_key=?", (room_key,)).fetchall()}
+                if required and required not in media_kinds:
+                    raise ValueError("media not uploaded")
+                if action == "新增媒体" and not media_kinds:
+                    raise ValueError("media not uploaded")
             conn.execute(
                 "INSERT OR IGNORE INTO ledger_events "
                 "(id,room_key,ts,operator,action,detail,migrated) "

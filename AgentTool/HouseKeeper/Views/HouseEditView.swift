@@ -1017,6 +1017,9 @@ struct HouseEditView: View {
         }
         // v2.53：收集本次账本事件 id，供「彻底取消」全量撤回时按 id 移除
         var ledgerEventIds: [String] = []
+        // 纯媒体新增的账本事件要等媒体真正上传成功后再上行；先只写 pending，
+        // 上传失败时把这条 pending 摘掉，避免账本出现“有视频记录、服务器没视频”。
+        var deferredAddedLedgerID: String?
         if isNewHouse {
             let initial = HouseLedgerFormat.mediaSummary(images: addedSplit.images.count, videos: addedSplit.videos.count)
             let ev = HouseLedgerStore.append(
@@ -1044,8 +1047,10 @@ struct HouseEditView: View {
                     roomKey: target.mediaRoomKey,
                     action: addAction,
                     detail: addedParts.map { "新增\($0)" }.joined(separator: "；"),
-                    writeOpLog: false)
+                    writeOpLog: false,
+                    syncNow: false)
                 ledgerEventIds.append(ev.id)
+                deferredAddedLedgerID = ev.id
             }
             if !removedParts.isEmpty {
                 let removeAction = removedSplit.videos.isEmpty ? "删除图片"
@@ -1091,7 +1096,8 @@ struct HouseEditView: View {
             launchServerPush(target: target, mediaSnapshots: mediaSnapshots,
                              kind: cloudPushKind, oldRoomKey: oldRoomKeyForPurge,
                              opAction: opAction, opDetail: opDetail, rollback: rollback,
-                             changedFields: isNewHouse ? nil : changedFieldKeys)
+                             changedFields: isNewHouse ? nil : changedFieldKeys,
+                             deferredAddedLedgerID: deferredAddedLedgerID)
             NotificationCenter.default.post(name: HouseListView.houseStoreChanged, object: nil)
             dismiss()
             return
@@ -1152,7 +1158,8 @@ struct HouseEditView: View {
                                   opAction: String, opDetail: String,
                                   rollback: HouseUploadRollback? = nil,
                                   changedFields: Set<String>? = nil,
-                                  force: Bool = false) {
+                                  force: Bool = false,
+                                  deferredAddedLedgerID: String? = nil) {
         let taskID = UUID()
         let logRoomKey = target.mediaRoomKey
         let taskSubject = "\(logRoomKey) · \(target.layout) · \(target.price)元 · \(target.landlord)"
@@ -1216,6 +1223,13 @@ struct HouseEditView: View {
                     let failed = Set(uploadResult.failedFiles)
                     return Set(target.mediaItems.map { $0.fileName }).subtracting(failed)
                 }()
+                let mediaFailed = uploadResult?.failed ?? 0
+                // 纯媒体新增：上传失败就把提前写入的 pending 账本事件摘掉，
+                // 不能让账本先出现“新增视频/图片”，服务器却没有对应媒体。
+                if mediaFailed > 0, let id = deferredAddedLedgerID {
+                    HouseLedgerStore.removePendingEvents(roomKey: target.mediaRoomKey,
+                                                         eventIds: [id])
+                }
                 let remote = try await HouseRepository.shared.push(
                     target, mediaFileNames: allowedNames, changedFields: changedFields,
                     oldRoomKey: (kind == .rename ? oldRoomKey : nil), force: force)
@@ -1226,7 +1240,6 @@ struct HouseEditView: View {
                 // 不再“新名建好后删旧名”；删旧失败会留僵尸房源，这条路径已移除。
                 // 旧正式版规则：服务器推送成功后才落操作日志（本机+云端同一条），
                 // 动作名直接用「新增房源 / 修改备注 / 修改租金…」，失败不再先留一条假成功。
-                let mediaFailed = uploadResult?.failed ?? 0
                 if !opAction.isEmpty {
                     // 一次动作只写一条最终结果：媒体没传全记“部分失败”，不再先写假成功
                     let result = mediaFailed > 0 ? "部分失败" : "成功"
@@ -1325,7 +1338,8 @@ struct HouseEditView: View {
                                              kind: kind, oldRoomKey: oldRoomKey,
                                              opAction: opAction, opDetail: opDetail,
                                              rollback: rollback, changedFields: changedFields,
-                                             force: true)
+                                             force: true,
+                                             deferredAddedLedgerID: deferredAddedLedgerID)
                         }
                         conflictAbandon = {
                             Task { @MainActor in
