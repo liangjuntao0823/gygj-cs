@@ -143,6 +143,13 @@ fi
 log "重载 systemd 并按顺序启动"
 systemctl daemon-reload
 systemctl enable bark-server.service wecom-push.service jianli-majiang.service meter-watch.service nginx.service >/dev/null
+
+if [[ "${NO_START:-0}" == "1" ]]; then
+  log "NO_START=1：已复制扩展服务并安装 unit/nginx；不启动服务、不跑健康检查"
+  log "完成（仅暂存）：/opt/jianli-majiang /opt/bark-server /opt/wecom-push"
+  exit 0
+fi
+
 systemctl start bark-server.service
 systemctl start wecom-push.service
 systemctl start jianli-majiang.service

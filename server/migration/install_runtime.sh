@@ -111,6 +111,12 @@ chmod 600 "$SRC_DIR"/.env "$SRC_DIR"/service.json "$SRC_DIR"/tenants.json \
   "$SRC_DIR"/share_secret "$SRC_DIR"/house_v2.db
 chown -R "$RUN_USER:$RUN_GROUP" "$SRC_DIR"
 
+if [[ "${NO_START:-0}" == "1" ]]; then
+  log "NO_START=1：已复制数据/媒体并安装 unit；不启动服务、不跑 HTTP 验收"
+  log "完成（仅暂存）：$SRC_DIR"
+  exit 0
+fi
+
 log "启动 meter-watch.service"
 systemctl restart meter-watch.service
 
