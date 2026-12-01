@@ -1079,7 +1079,9 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
                                           "detail": "房源已被重新收录，旧媒体删除请求已拒绝",
                                           "house": getattr(e, "existing", None) or None})
                     raise
-                return send(200, {"ok": True, "deleted": file_name})
+                current = store.get_house(room_key, with_media=False)
+                return send(200, {"ok": True, "deleted": file_name,
+                                  "revision": int(current["revision"]) if current else None})
             return send(405, {"ok": False, "error": "method_not_allowed"})
 
         # ---- 备份 zip（服务器磁盘；替代旧 COS backups/ 目录）----

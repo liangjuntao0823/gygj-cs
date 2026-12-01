@@ -943,8 +943,9 @@ final class HouseRemoteClient {
     }
 
     /// 删除服务器上的单个媒体文件
+    @discardableResult
     func deleteMedia(roomKey: String, fileName: String,
-                     houseUid: String? = nil, expectedRevision: Int? = nil) async throws {
+                     houseUid: String? = nil, expectedRevision: Int? = nil) async throws -> Int? {
         // 优先用上传时记下的 objectKey ↔ 本地名映射；没有映射再按旧口径把 .mov 换算成 .mp4。
         let remoteName: String
         if let objectKey = HouseMediaNameMap.objectKey(roomKey: roomKey,
@@ -975,6 +976,8 @@ final class HouseRemoteClient {
             }
             throw HouseAPIError(message: "媒体删除失败（服务器 \(http.statusCode)）")
         }
+        let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        return obj?["revision"] as? Int
     }
 
     // MARK: 备份 zip（服务器本地磁盘）

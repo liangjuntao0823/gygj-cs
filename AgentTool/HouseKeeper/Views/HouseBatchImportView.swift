@@ -149,7 +149,10 @@ struct HouseBatchImportView: View {
         }
         .overlay {
             if isImporting && syncCenter.running.isEmpty {
-                ProgressView("正在导入…").padding(24).background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 12))
+                VStack(spacing: 8) {
+                    ProgressView("正在导入…")
+                    Text("请勿退出 App").font(.caption2).foregroundColor(.secondary)
+                }.padding(24).background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 12))
             }
         }
         .onAppear {

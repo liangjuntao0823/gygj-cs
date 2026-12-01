@@ -426,8 +426,9 @@ final class HouseRepository {
                                                        onUploadProgress: onUploadProgress)
     }
 
+    @discardableResult
     func deleteMedia(roomKey: String, fileName: String,
-                     houseUid: String? = nil, expectedRevision: Int? = nil) async throws {
+                     houseUid: String? = nil, expectedRevision: Int? = nil) async throws -> Int? {
         try await HouseRemoteClient.shared.deleteMedia(roomKey: roomKey, fileName: fileName,
                                                        houseUid: houseUid,
                                                        expectedRevision: expectedRevision)

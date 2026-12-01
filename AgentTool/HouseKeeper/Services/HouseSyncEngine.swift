@@ -136,6 +136,12 @@ final class HouseSyncEngine: ObservableObject {
     private var revMap: [String: Int] {
         (defaults.dictionary(forKey: revMapKey) as? [String: Int]) ?? [:]
     }
+    /// 媒体删除等接口会推进服务器 revision，成功后必须回写，否则下一次 push 必撞 CAS。
+    func noteServerRevision(_ rev: Int, forKey key: String) {
+        setServerRevision(rev, forKey: key)
+        setTop(max(topRevision, rev))
+    }
+
     private func setServerRevision(_ rev: Int, forKey key: String) {
         var m = revMap
         m[key] = rev

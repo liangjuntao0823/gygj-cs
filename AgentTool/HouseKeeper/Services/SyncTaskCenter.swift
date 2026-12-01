@@ -1131,7 +1131,12 @@ final class TaskRetryPerformer {
             completion(.failure(message: "缺少房号信息，请到这套房编辑页重新操作")); return
         }
         let files = item.files ?? []
-        let totalFiles = max(1, files.count)
+        let removedRefs = item.rollback?.removed ?? []
+        let totalFiles = max(1, files.count + removedRefs.count)
+        let targetHouse: House? = houseContext.flatMap { ctx in
+            let all = (try? ctx.fetch(FetchDescriptor<House>())) ?? []
+            return all.first(where: { $0.mediaRoomKey == roomKey && !$0.isTrashed })
+        }
         var failures: [String] = []
         var missing: [String] = []
         let progress = HouseSyncProgress.shared
@@ -1199,8 +1204,37 @@ final class TaskRetryPerformer {
             return
         }
         if failures.isEmpty {
+            var deleteFailures = 0
+            var deleted = 0
+            let deleteRoomKey = (item.rollback?.scene == .rename
+                                 && !(item.rollback?.oldRoomKey ?? "").isEmpty)
+                ? (item.rollback?.oldRoomKey ?? roomKey) : roomKey
+            for (idx, ref) in removedRefs.enumerated() {
+                if pauseIfNeeded(item, completedKeys: completedFiles,
+                                 done: files.count + idx, total: totalFiles) { return }
+                do {
+                    let revision = try await HouseRepository.shared.deleteMedia(
+                        roomKey: deleteRoomKey, fileName: ref.fileName,
+                        houseUid: targetHouse?.houseUid,
+                        expectedRevision: HouseSyncEngine.shared.serverRevision(forKey: deleteRoomKey))
+                    if let revision {
+                        HouseSyncEngine.shared.noteServerRevision(revision, forKey: deleteRoomKey)
+                    }
+                    deleted += 1
+                } catch {
+                    deleteFailures += 1
+                }
+                SyncTaskCenter.shared.advance(id: item.id, done: files.count + idx + 1,
+                                              total: totalFiles,
+                                              note: "清理旧媒体 \(idx + 1)/\(removedRefs.count)")
+            }
+            if deleteFailures > 0 {
+                completion(.failure(message: "有 \(deleteFailures) 个旧媒体没从服务器删掉，点重试继续"))
+                return
+            }
             // 文件全传上后，按本地记录重推服务器房源（带上媒体引用数组），清单与旧账本镜像不再补写
             var note = "已补传 \(files.count) 个媒体"
+            if deleted > 0 { note += "，清理旧媒体 \(deleted) 个" }
             var ledgerWritten = false
             if let ctx = houseContext {
                 let all = (try? ctx.fetch(FetchDescriptor<House>())) ?? []

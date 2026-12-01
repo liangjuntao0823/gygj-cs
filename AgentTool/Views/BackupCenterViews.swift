@@ -729,6 +729,9 @@ struct RestoreProgressOverlay: View {
                 Text("\(Int(progress * 100))%")
                     .font(.caption)
                     .foregroundColor(.white.opacity(0.85))
+                Text("请勿退出 App")
+                    .font(.caption2)
+                    .foregroundColor(.white.opacity(0.7))
             }
             .padding(22)
             .frame(maxWidth: 300)
@@ -760,6 +763,9 @@ struct UploadProgressOverlay: View {
                 Text("\(Int(progress * 100))%")
                     .font(.caption)
                     .foregroundColor(.white.opacity(0.85))
+                Text("请勿退出 App")
+                    .font(.caption2)
+                    .foregroundColor(.white.opacity(0.7))
             }
             .padding(22)
             .frame(maxWidth: 300)

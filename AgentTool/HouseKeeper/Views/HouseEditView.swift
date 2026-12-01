@@ -917,50 +917,6 @@ struct HouseEditView: View {
                 }
                 MediaStore.delete(fileName: old.fileName, roomKey: rk)
             }
-            if !removedMediaItems.isEmpty {
-                let removed = removedMediaItems.map { (name: $0.fileName, kind: $0.kind) }
-                if HouseServerMode.ready {
-                    Task {
-                        let taskID = SyncTaskCenter.shared.begin(
-                            id: UUID(),
-                            kind: .mediaDelete, title: "删除服务器房源媒体",
-                            roomKeys: [rk], total: max(1, removed.count),
-                            note: "准备删除", files: removed.map { $0.name })
-                        var succeeded: [(name: String, kind: String)] = []
-                        var failed: [(name: String, kind: String, error: String)] = []
-                        for (idx, item) in removed.enumerated() {
-                            do {
-                                try await HouseRepository.shared.deleteMedia(
-                                    roomKey: rk, fileName: item.name,
-                                    houseUid: house.houseUid,
-                                    expectedRevision: HouseSyncEngine.shared.serverRevision(forKey: rk))
-                                succeeded.append(item)
-                            } catch {
-                                failed.append((name: item.name, kind: item.kind, error: error.localizedDescription))
-                            }
-                            SyncTaskCenter.shared.advance(id: taskID, done: idx + 1,
-                                                          note: "已处理 \(idx + 1)/\(removed.count)")
-                        }
-                        let successSplit = HouseLedgerFormat.split(succeeded)
-                        let failSplit = HouseLedgerFormat.split(failed.map { (name: $0.name, kind: $0.kind) })
-                        let summary = HouseLedgerFormat.mediaSummary(images: successSplit.images.count, videos: successSplit.videos.count)
-                        let failSummary = HouseLedgerFormat.mediaSummary(images: failSplit.images.count, videos: failSplit.videos.count)
-                        if failed.isEmpty {
-                            SyncTaskCenter.shared.finish(id: taskID, success: true,
-                                                         note: "服务器已删掉 \(removed.count) 个媒体")
-                            BackupLogStore.log(category: "房源", action: "删除媒体（本地→服务器）", result: "成功",
-                                               detail: "已删除\(summary)", room: rk, cloud: false)
-                        } else {
-                            // b42：失败留在任务中心，由用户点重试；不再另记一条“已挂任务中心”的伪任务。
-                            SyncTaskCenter.shared.finish(
-                                id: taskID, success: false,
-                                failure: "\(rk) 有 \(failed.count) 个媒体没从服务器删掉；点重试")
-                            BackupLogStore.log(category: "房源", action: "删除媒体（本地→服务器）", result: "失败",
-                                               detail: "\(failSummary) 删除失败，已挂任务中心", room: rk, cloud: false)
-                        }
-                    }
-                }
-            }
             // 房号/座号变更 → 数据库已存好，再整体迁移本地媒体目录（文件不丢）
             if isEditing && !originalRoomKey.isEmpty && originalRoomKey != newRoomKey {
                 MediaStore.migrateHouseDirectory(from: originalRoomKey, to: newRoomKey)
@@ -1204,6 +1160,8 @@ struct HouseEditView: View {
             return opDetail.isEmpty ? opAction : opDetail
         }()
         let taskTitle = kind == .newHouse ? "新增房源" : "修改房源"
+        let removedRefs = rollback?.removed ?? []
+        let totalSteps = max(1, mediaSnapshots.count + removedRefs.count)
         // 必须在工作 Task 创建前同步建任务：以前包在 Task { @MainActor } 里异步排队，
         // 工作 Task 快速失败时 finish 找不到任务，随后 begin 才把任务加进来，永久卡“进行中”。
         SyncTaskCenter.shared.begin(
@@ -1211,7 +1169,7 @@ struct HouseEditView: View {
             kind: mediaSnapshots.isEmpty ? .pushUp : .media,
             title: taskTitle,
             roomKeys: [target.mediaRoomKey],
-            total: max(1, mediaSnapshots.count),
+            total: totalSteps,
             note: "准备上传",
             files: mediaSnapshots.isEmpty ? [] : mediaSnapshots.map { $0.fileName },
             isHouseUpload: true, rollback: rollback,
@@ -1231,7 +1189,8 @@ struct HouseEditView: View {
                     uploadResult = try await uploadMedia(snapshots: mediaSnapshots,
                                                          writeSuccessLog: (kind != .newHouse),
                                                          taskID: taskID,
-                                                         houseUid: target.houseUid)
+                                                         houseUid: target.houseUid,
+                                                         progressTotal: totalSteps)
                 } catch {
                     if Self.isCancellation(error) {
                         SyncTaskCenter.shared.cancel(id: taskID, note: "已取消上传，未改服务器")
@@ -1255,6 +1214,48 @@ struct HouseEditView: View {
                         try? HouseRepository.shared.save()
                     }
                 }
+            }
+            // 删除旧媒体也属于本次「修改房源」动作，不另起任务；删失败整条任务挂起等重试。
+            var deleteFailed = 0
+            var deleteLastError = ""
+            if !removedRefs.isEmpty {
+                let deleteRoomKey = kind == .rename ? oldRoomKey : target.mediaRoomKey
+                for (idx, ref) in removedRefs.enumerated() {
+                    if Task.isCancelled {
+                        await MainActor.run {
+                            SyncTaskCenter.shared.cancel(id: taskID, note: "已取消，未改服务器")
+                        }
+                        return
+                    }
+                    do {
+                        let revision = try await HouseRepository.shared.deleteMedia(
+                            roomKey: deleteRoomKey, fileName: ref.fileName,
+                            houseUid: target.houseUid,
+                            expectedRevision: HouseSyncEngine.shared.serverRevision(forKey: deleteRoomKey))
+                        if let revision {
+                            HouseSyncEngine.shared.noteServerRevision(revision, forKey: deleteRoomKey)
+                        }
+                    } catch {
+                        deleteFailed += 1
+                        deleteLastError = error.localizedDescription
+                    }
+                    await MainActor.run {
+                        SyncTaskCenter.shared.advance(
+                            id: taskID,
+                            done: min(totalSteps, mediaSnapshots.count + idx + 1),
+                            total: totalSteps,
+                            note: "清理旧媒体 \(idx + 1)/\(removedRefs.count)")
+                    }
+                }
+            }
+            if deleteFailed > 0 {
+                await MainActor.run {
+                    SyncTaskCenter.shared.finish(
+                        id: taskID, success: false,
+                        failure: "有 \(deleteFailed) 个旧媒体没从服务器删掉，点重试继续",
+                        result: deleteLastError.isEmpty ? "旧媒体待清理" : deleteLastError)
+                }
+                return
             }
             do {
                 // 上传失败的媒体不写进服务器引用；否则服务器账本指向不存在的文件，刷新必 404。
@@ -1446,12 +1447,12 @@ struct HouseEditView: View {
         return false
     }
 
-    private func uploadMedia(snapshots: [MediaUploadSnapshot], writeSuccessLog: Bool = true, taskID: UUID? = nil, isNewHouse: Bool = false, houseUid: String? = nil) async throws -> (success: Int, failed: Int, failedFiles: [String], uploaded: [(old: String, new: String)], lastError: String) {
+    private func uploadMedia(snapshots: [MediaUploadSnapshot], writeSuccessLog: Bool = true, taskID: UUID? = nil, isNewHouse: Bool = false, houseUid: String? = nil, progressTotal: Int? = nil) async throws -> (success: Int, failed: Int, failedFiles: [String], uploaded: [(old: String, new: String)], lastError: String) {
         guard !snapshots.isEmpty else { return (0, 0, [], [], "") }
         var success = 0, failed = 0, lastError = ""
         var failedFiles: [String] = []
         var uploaded: [(old: String, new: String)] = []
-        let total = snapshots.count
+        let total = max(snapshots.count, progressTotal ?? snapshots.count)
         let roomKey = snapshots[0].localRoomKey
         HouseSyncProgress.shared.begin(roomKey: roomKey, direction: .upload, progress: 0)
         for (idx, snap) in snapshots.enumerated() {

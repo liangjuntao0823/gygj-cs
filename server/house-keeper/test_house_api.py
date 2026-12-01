@@ -1,3 +1,5 @@
+import base64
+import io
 import threading
 import unittest
 
@@ -336,6 +338,44 @@ class ShareCreateUrlTests(unittest.TestCase):
         h._read_json = lambda: {"kind": "collection", "roomKeys": ["1-1", "2-2"]}
         house_api.route_request(h, "POST", "/api/house/share/create", store, None)
         self.assertIn("/s/tok", store.url)
+
+
+class SpeedTestRouteTests(unittest.TestCase):
+    def _handler(self, body=b"", path="/api/house/speedtest?bytes=24576", tenant=None):
+        h = FakeAuthHandler(tenant if tenant is not None else {"house_access": True})
+        h.path = path
+        h.headers = {"Content-Length": str(len(body))} if body else {}
+        h.rfile = io.BytesIO(body)
+        return h
+
+    def test_get_returns_requested_bytes(self):
+        h = self._handler(path="/api/house/speedtest?bytes=4096")
+        done = house_api.route_request(h, "GET", "/api/house/speedtest", None, None)
+        self.assertTrue(done)
+        code, obj = h.sent[0]
+        self.assertEqual(code, 200)
+        self.assertEqual(obj["bytes"], 4096)
+        self.assertEqual(len(base64.b64decode(obj["data"])), 4096)
+
+    def test_post_accepts_raw_body(self):
+        h = self._handler(body=b"x" * 2048)
+        done = house_api.route_request(h, "POST", "/api/house/speedtest", None, None)
+        self.assertTrue(done)
+        self.assertEqual(h.sent[0], (200, {"ok": True, "bytes": 2048}))
+
+    def test_post_rejects_oversize(self):
+        h = self._handler(body=b"x" * 123)
+        h.headers["Content-Length"] = "65537"
+        done = house_api.route_request(h, "POST", "/api/house/speedtest", None, None)
+        self.assertTrue(done)
+        self.assertEqual(h.sent[0][0], 413)
+
+    def test_requires_auth(self):
+        h = self._handler(tenant=None)
+        h._tenant = None
+        done = house_api.route_request(h, "GET", "/api/house/speedtest", None, None)
+        self.assertTrue(done)
+        self.assertEqual(h.sent[0][0], 401)
 
 
 if __name__ == "__main__":
