@@ -872,6 +872,7 @@ struct HouseDetailView: View {
             rollback: HouseUploadRollback(
                 scene: .plainEdit,
                 roomKey: roomKey,
+                oldRoomKey: "",
                 before: HouseUploadBeforeSnapshot(
                     roomNo: house.roomNo, tower: house.tower,
                     landlord: house.landlord, layout: house.layout,
