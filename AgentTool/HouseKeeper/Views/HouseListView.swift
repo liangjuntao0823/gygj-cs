@@ -1426,8 +1426,6 @@ struct HouseListView: View {
             roomKeys: [roomKey],
             total: 1,
             note: "准备保存",
-            subject: "\(house.layout) · \(house.price)元 · \(house.landlord)",
-            detail: statusDetail,
             isHouseUpload: true,
             rollback: HouseUploadRollback(
                 scene: .plainEdit,
@@ -1441,6 +1439,8 @@ struct HouseListView: View {
                     statusRaw: oldStatus == .rented ? "rented" : "available"),
                 added: [], removed: [], ledgerEventIds: [ev.id],
                 stashID: nil),
+            subject: "\(house.layout) · \(house.price)元 · \(house.landlord)",
+            detail: statusDetail,
             source: "本机房源状态")
         do {
             _ = try await HouseRepository.shared.push(house, changedFields: ["status"])

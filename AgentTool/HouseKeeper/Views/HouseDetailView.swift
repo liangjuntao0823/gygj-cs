@@ -868,8 +868,6 @@ struct HouseDetailView: View {
             roomKeys: [roomKey],
             total: 1,
             note: "准备保存",
-            subject: "\(house.layout) · \(house.price)元 · \(house.landlord)",
-            detail: statusDetail,
             isHouseUpload: true,
             rollback: HouseUploadRollback(
                 scene: .plainEdit,
@@ -883,6 +881,8 @@ struct HouseDetailView: View {
                     statusRaw: oldStatus == .rented ? "rented" : "available"),
                 added: [], removed: [], ledgerEventIds: [ev.id],
                 stashID: nil),
+            subject: "\(house.layout) · \(house.price)元 · \(house.landlord)",
+            detail: statusDetail,
             source: "本机房源状态")
         Task {
             do {
