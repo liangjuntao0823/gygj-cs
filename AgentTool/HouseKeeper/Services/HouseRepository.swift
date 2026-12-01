@@ -277,8 +277,10 @@ final class HouseRepository {
                                                  detail: detailText)
                 }
             }
-            // b55/b56：自动同步成功后写本机日志；横幅不依赖任务中心。
-            if result.mediaFailed == 0 && result.conflictCount == 0 {
+            // b55/b56：自动同步只有确实拉到变化且整套成功才写本机日志；
+            // b68：无变化的自动核对不再产生日志。
+            if result.mediaFailed == 0 && result.conflictCount == 0
+                && (result.changed > 0 || result.mediaDownloaded > 0) {
                 BackupLogStore.log(category: "房源", action: "自动同步服务器房源",
                                    result: "成功",
                                    detail: summary + (detailText.isEmpty ? "" : "；\(detailText)"),

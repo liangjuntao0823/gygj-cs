@@ -1570,7 +1570,7 @@ struct HouseListView: View {
             let note = changeText + (result.mediaTotal > 0 ? "，媒体已随每套房补齐" : "")
             let briefDetails = result.details.prefix(40).joined(separator: "\n")
             // b68：同步任务不写流水日志；只有确实同步到变化、且整套跑成功，才留一条本机记录。
-            if result.changed > 0 {
+            if result.changed > 0 || result.mediaDownloaded > 0 {
                 BackupLogStore.log(category: "房源", action: "刷新服务器房源",
                                    result: "成功", detail: toast, cloud: false)
             }
