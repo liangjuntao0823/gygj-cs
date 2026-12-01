@@ -225,6 +225,33 @@ class HouseStoreTests(unittest.TestCase):
             self.store.upsert_house(make_house(media=[legacy]), operator="A(iPhone)")
         self.assertIsNone(self.store.get_house("1-2059"))
 
+    def test_update_rejects_legacy_h_media_ref(self):
+        """编辑保存也不能把旧 h/ 引用重新写回服务器。"""
+        first = self.store.upsert_house(make_house(), operator="A(iPhone)")
+        legacy = {"objectKey": "h/1-2059/a.jpg", "fileName": "a.jpg",
+                  "kind": "image"}
+        with self.assertRaises(ValueError):
+            self.store.upsert_house(make_house(price=1200, media=[legacy]),
+                                    operator="A(iPhone)",
+                                    expected_revision=first["revision"])
+        self.assertEqual(self.store.get_house("1-2059")["price"], 1100)
+
+    def test_rename_rejects_legacy_h_media_ref(self):
+        """改房号也不能把旧 h/ 引用迁到新房号目录。"""
+        self.store.media.save_house_media("1-2059", "a.jpg", b"a")
+        first = self.store.upsert_house(
+            make_house(media=[{"objectKey": "houses/1-2059/a.jpg",
+                               "fileName": "a.jpg", "kind": "image"}]),
+            operator="A(iPhone)")
+        legacy = {"objectKey": "h/1-2059/a.jpg", "fileName": "a.jpg",
+                  "kind": "image"}
+        with self.assertRaises(ValueError):
+            self.store.move_house(
+                "1-2059", make_house("1-2060", media=[legacy]),
+                operator="A(iPhone)", expected_revision=first["revision"])
+        self.assertIsNotNone(self.store.get_house("1-2059"))
+        self.assertIsNone(self.store.get_house("1-2060"))
+
     def test_validation_rejects_bad_values(self):
         for bad in (make_house(price=-100), make_house(status="whatever"),
                     make_house(tower=99)):
