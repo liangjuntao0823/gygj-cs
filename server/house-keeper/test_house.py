@@ -201,8 +201,10 @@ class HouseStoreTests(unittest.TestCase):
 
     def test_media_union_keeps_server_media(self):
         """只带本次新媒体：服务器原有媒体不能被覆盖掉。"""
-        a = {"objectKey": "h/1-2059/a.jpg", "fileName": "a.jpg", "kind": "image"}
+        a = {"objectKey": "houses/1-2059/a.jpg", "fileName": "a.jpg", "kind": "image"}
         b = {"objectKey": "houses/1-2059/b.jpg", "fileName": "b.jpg", "kind": "image"}
+        self.store.media.house_path("1-2059", "a.jpg").parent.mkdir(parents=True, exist_ok=True)
+        self.store.media.house_path("1-2059", "a.jpg").write_bytes(b"a")
         first = self.store.upsert_house(make_house(media=[a]), operator="A(iPhone)")
         # b 必须真实存在磁盘（houses/ 前缀会做存在性校验）
         self.store.media.house_path("1-2059", "b.jpg").parent.mkdir(parents=True, exist_ok=True)
@@ -214,6 +216,14 @@ class HouseStoreTests(unittest.TestCase):
         keys = [m["objectKey"] for m in doc["media"]]
         self.assertIn(a["objectKey"], keys)
         self.assertIn(b["objectKey"], keys)
+
+    def test_rejects_legacy_h_media_ref(self):
+        """旧 h/ 媒体键已经清理，新写入必须拒绝，不能静默保留。"""
+        legacy = {"objectKey": "h/1-2059/a.jpg", "fileName": "a.jpg",
+                  "kind": "image"}
+        with self.assertRaises(ValueError):
+            self.store.upsert_house(make_house(media=[legacy]), operator="A(iPhone)")
+        self.assertIsNone(self.store.get_house("1-2059"))
 
     def test_validation_rejects_bad_values(self):
         for bad in (make_house(price=-100), make_house(status="whatever"),
@@ -252,7 +262,9 @@ class HouseStoreTests(unittest.TestCase):
         self.assertEqual(self.store.list_houses()["count"], 1)
 
     def test_hard_delete_cascades(self):
-        media = [{"objectKey": "h/1-2059/a.jpg", "fileName": "a.jpg", "kind": "image"}]
+        media = [{"objectKey": "houses/1-2059/a.jpg", "fileName": "a.jpg", "kind": "image"}]
+        self.store.media.house_path("1-2059", "a.jpg").parent.mkdir(parents=True, exist_ok=True)
+        self.store.media.house_path("1-2059", "a.jpg").write_bytes(b"a")
         self.store.upsert_house(make_house(media=media), operator="涛(iPhone)")
         # 改一次价产生账本事件与字段变更
         self.store.upsert_house(make_house(price=1200), operator="涛(iPhone)",
@@ -323,14 +335,16 @@ class HouseStoreTests(unittest.TestCase):
 
     def test_incremental_since(self):
         self.store.upsert_house(make_house("1-2059"), operator="涛(iPhone)")
-        self.store.upsert_house(make_house("2-1418", tower=2, media=[{"objectKey": "h/2-1418/a.jpg",
+        self.store.media.house_path("2-1418", "a.jpg").parent.mkdir(parents=True, exist_ok=True)
+        self.store.media.house_path("2-1418", "a.jpg").write_bytes(b"a")
+        self.store.upsert_house(make_house("2-1418", tower=2, media=[{"objectKey": "houses/2-1418/a.jpg",
                                                               "fileName": "a.jpg",
                                                               "kind": "image"}]),
                                operator="涛(iPhone)")
         r = self.store.list_houses(since=1)
         self.assertEqual(r["count"], 1)
         self.assertEqual(r["houses"][0]["roomKey"], "2-1418")
-        self.assertEqual(r["houses"][0]["media"][0]["objectKey"], "h/2-1418/a.jpg")
+        self.assertEqual(r["houses"][0]["media"][0]["objectKey"], "houses/2-1418/a.jpg")
 
     def test_stats(self):
         self.store.upsert_house(make_house("1-2059"), operator="涛(iPhone)")
@@ -346,8 +360,10 @@ class HouseStoreTests(unittest.TestCase):
             "landlord": "业主", "layout": "复式", "price": 1500,
             "password": "", "remark": "全屋定制", "status": "rented",
             "updatedBy": "pc端", "updatedAt": "2026-11-01T10:00:00+08:00",
-            "media": [{"objectKey": "h/1-1004/a.jpg", "fileName": "a.jpg",
+            "media": [{"objectKey": "houses/1-1004/a.jpg", "fileName": "a.jpg",
                        "kind": "image"}]}
+        self.store.media.house_path("1-1004", "a.jpg").parent.mkdir(parents=True, exist_ok=True)
+        self.store.media.house_path("1-1004", "a.jpg").write_bytes(b"a")
         events = [{"id": "EV-1", "ts": "2026-11-01T10:00:00+08:00",
                    "operator": "pc端", "action": "新增房源", "detail": "",
                    "fieldChanges": [{"field": "price", "oldValue": "0",
@@ -379,7 +395,9 @@ class HouseStoreTests(unittest.TestCase):
         self.assertEqual(again["revision"], first["revision"])  # 修订号不推进
 
     def test_import_house_dedupes_media_refs(self):
-        dup = {"objectKey": "h/1-1004/a.jpg", "fileName": "a.jpg", "kind": "image"}
+        dup = {"objectKey": "houses/1-1004/a.jpg", "fileName": "a.jpg", "kind": "image"}
+        self.store.media.house_path("1-1004", "a.jpg").parent.mkdir(parents=True, exist_ok=True)
+        self.store.media.house_path("1-1004", "a.jpg").write_bytes(b"a")
         payload = {"roomKey": "1-1004", "tower": 1, "price": 1500,
                    "status": "available", "media": [dup, dict(dup)]}
         doc = self.store.import_house(payload)

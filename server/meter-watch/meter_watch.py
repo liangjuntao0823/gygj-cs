@@ -788,12 +788,11 @@ class Engine:
             mstates: dict[str, Any] = ts.setdefault("meters", {})
             ok_count = 0
             pending = list(targets)
-            # 每个轮询点必须把“所有表”都查成功才算这一轮成功：单表失败不能
-            # 只 continue 等下一轮（30 分钟后），否则某块表离线时其余表成功会
-            # 把连续失败计数清零，故障被掩盖。失败表在同一轮内继续重试，
-            # 最多 meter_retry_rounds 轮（默认 10，可在 service.json 调整）。
+            # 每个轮询点先把所有户号查一遍；失败的表放进 pending，之后只重试
+            # pending 里的表，绝不重跑已经成功的表。首次查询之外最多再重试
+            # meter_retry_rounds 轮（默认 10，可在 service.json 调整）。
             try:
-                max_retry_rounds = max(1, int(svc.get("meter_retry_rounds", 10)))
+                max_retry_rounds = max(0, int(svc.get("meter_retry_rounds", 10)))
             except (TypeError, ValueError):
                 max_retry_rounds = 10
             try:
@@ -805,12 +804,11 @@ class Engine:
                 interval = max(0.0, float(svc.get("request_interval_seconds", 1.5)))
             except (TypeError, ValueError):
                 interval = 1.5
-            round_retried = False
-            for attempt in range(1, max_retry_rounds + 1):
+            for attempt in range(0, max_retry_rounds + 1):
                 if not pending:
                     break
-                if attempt > 1:
-                    round_retried = True
+                if attempt > 0:
+                    time.sleep(retry_wait)
                 next_pending: list[str] = []
                 for idx, uid in enumerate(pending):
                     room_display = normalize_room(uid, room_map.get(uid, ""))[0]
@@ -821,8 +819,8 @@ class Engine:
                     try:
                         data = self._query_one(client, token, open_id, uid)
                     except PlatformError as e:
-                        log.warning("户号查询失败 %s（第 %d/%d 轮）：%s",
-                                    uid, attempt, max_retry_rounds, e)
+                        log.warning("户号查询失败 %s（第 %d/%d 次）：%s",
+                                    uid, attempt + 1, max_retry_rounds + 1, e)
                         next_pending.append(uid)
                         if idx < len(pending) - 1:
                             time.sleep(interval)
@@ -838,29 +836,33 @@ class Engine:
                     if idx < len(pending) - 1:
                         time.sleep(interval)
                 pending = next_pending
-                if pending and attempt < max_retry_rounds:
-                    time.sleep(retry_wait)
 
             if not pending and ok_count == len(targets):
-                was_failing = bool(ts.get("fail_alerted")) or int(ts.get("consecutive_failures", 0)) > 0
                 ts["consecutive_failures"] = 0
                 ts["fail_alerted"] = False
                 ts["last_error"] = ""
                 ts["last_ok_at"] = now_ts()
-                # 失败表在同一轮内重试后全部成功，不再补发“监控恢复”，避免
-                # 用户看到“异常”后马上又收到一条无意义的恢复通知。
-                # 只有上一轮确实失败、且本轮没有再走重试就恢复，才发恢复。
-                if was_failing and not round_retried:
-                    self._push_tenant(svc, tenant, "【电表监控恢复】", "电表查询已恢复正常。",
-                                      event_type="monitor")
+                # 用户 2026-12-01 拍板：不论首次全查成功，还是重试后补齐，
+                # 都不再发“电表监控恢复”；只在失败重试耗尽后发失败清单。
                 if startup and svc.get("startup_summary", True) and not ts.get("startup_sent"):
                     self._startup_summary(svc, tenant, ts, threshold)
                     ts["startup_sent"] = True
             else:
-                failed = "、".join(pending) if pending else "未知户号"
-                self._register_failure(
-                    svc, tenant, ts,
-                    f"本轮 {len(pending)}/{len(targets)} 个户号查询失败（已重试 {max_retry_rounds} 轮）：{failed}")
+                failed_uids = pending or list(targets)
+                labels = []
+                for uid in failed_uids:
+                    room = str((mstates.get(uid) or {}).get("room")
+                               or room_map.get(uid, ""))
+                    label = meter_label(uid, room)
+                    labels.append(uid if label == uid else f"{label}（{uid}）")
+                failed = "、".join(labels) or "未知户号"
+                error = (f"本轮 {len(failed_uids)}/{len(targets)} 个户号查询失败"
+                         f"（已重试 {max_retry_rounds} 轮）：{failed}")
+                ts["consecutive_failures"] = int(ts.get("consecutive_failures", 0)) + 1
+                ts["last_error"] = error
+                log.error("租户本轮查询失败：%s", error)
+                self._notify_failed_meters(svc, tenant, failed, len(failed_uids),
+                                           len(targets), max_retry_rounds)
         except PlatformError as e:
             self._register_failure(svc, tenant, ts, str(e)[:300])
 
@@ -884,6 +886,17 @@ class Engine:
             self._sessions.pop(token, None)
             wid = self._ensure_wechat(client, token, open_id)
             return client.query_with_retry(wid, uid)
+
+    def _notify_failed_meters(self, svc: dict[str, Any], tenant: dict[str, Any],
+                              failed: str, failed_count: int, total: int,
+                              retry_rounds: int) -> None:
+        """本轮重试耗尽仍有失败：只发一条失败清单，然后等下一个轮询点。"""
+        self._push_tenant(
+            svc, tenant, "【电表查询失败】",
+            f"本轮已重试 {retry_rounds} 轮，仍有 {failed_count}/{total} 块表查询失败："
+            f"{failed}。服务器会在下一个轮询点继续查询。",
+            event_type="monitor",
+        )
 
     def _register_failure(self, svc: dict[str, Any], tenant: dict[str, Any],
                           ts: dict[str, Any], error: str) -> None:

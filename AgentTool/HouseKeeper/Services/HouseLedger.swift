@@ -74,7 +74,7 @@ extension HouseLedgerEvent {
 }
 #endif
 
-/// 单套房账本文件（与 info.json 同目录：本地 media/<roomKey>/ledger.json，云端 h/<roomKey>/ledger.json）
+/// 单套房账本文件（与 info.json 同目录：本地 media/<roomKey>/ledger.json）
 struct HouseLedgerFile: Codable {
     var roomKey: String
     var revision: Int64
@@ -114,7 +114,6 @@ enum HouseLedgerStore {
     static func pendingURL(roomKey: String) -> URL {
         MediaStore.houseDirectory(roomKey: roomKey).appendingPathComponent(pendingFileName)
     }
-    static func cloudPath(roomKey: String) -> String { "h/\(roomKey)/\(fileName)" }
 
     // MARK: 待确认事件读写
 

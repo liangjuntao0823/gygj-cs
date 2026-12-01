@@ -4,7 +4,7 @@
 公寓管家 · 房源板块服务器权威存储（house_store）
 ================================================
 用户 2026-11-25 拍板：SQLite + 8082 内模块化扩展。本模块只负责结构化数据，
-媒体文件实体仍在腾讯云 COS，这里只存对象引用（object_key）。
+媒体文件实体全部落服务器本地磁盘（houses/<房号>/），这里只存相对引用（object_key）。
 
 设计要点：
 * 服务器为唯一权威：客户端不再做拉合并，所有写操作走本模块，单事务内完成
@@ -842,13 +842,6 @@ class HouseStore:
             key = str(m.get("objectKey") or "")
             if not key or key in seen:
                 continue
-            # 本地新增媒体必须已落服务器；历史 h/ 前缀继续兼容。
-            if key.startswith("houses/"):
-                prefix = f"houses/{ms.safe_room_key(room_key)}/"
-                if (not key.startswith(prefix)
-                        or self.media.house_media_path(
-                            room_key, key[len(prefix):]) is None):
-                    continue
             merged_media.append(m)
             seen.add(key)
         doc = self._update(conn, existing, room_key, merged, merged_media,
@@ -986,6 +979,24 @@ class HouseStore:
             raise FieldConflict(room_key, conflicts)
         return merged
 
+    def _validate_media_refs(self, room_key: str, media: list[dict[str, Any]]) -> None:
+        """只允许 houses/<roomKey>/<fileName>，拒绝越界引用。"""
+        prefix = f"houses/{ms.safe_room_key(room_key)}/"
+        for m in media:
+            if not isinstance(m, dict):
+                continue
+            key = str(m.get("objectKey") or "")
+            if not key:
+                continue
+            if not key.startswith(prefix):
+                raise ValueError(f"media not in room directory: {key}")
+            file_name = key[len(prefix):]
+            if (not file_name or "/" in file_name
+                    or file_name != ms.safe_file_name(file_name)):
+                raise ValueError(f"invalid media file: {key}")
+            if self.media.house_media_path(room_key, file_name) is None:
+                raise ValueError(f"media file not found: {key}")
+
     def _merge_media(self, conn, room_key: str, client_media: list[dict[str, Any]],
                      base_media: list[str] | None,
                      explicit_removed: set[str],
@@ -1034,9 +1045,9 @@ class HouseStore:
     def import_house(self, payload: dict[str, Any],
                      ledger_events: list[dict[str, Any]] | None = None,
                      operator: str = "迁移") -> dict[str, Any]:
-        """存量迁移专用落库（一次性从旧 COS 搬入）。
+        """存量迁移专用落库。
 
-        - 只落结构化数据 + 媒体引用，媒体实体仍在 COS；
+        - 只落结构化数据 + 媒体引用；媒体实体已在服务器本地 houses/<房号>/；
         - 保留原始 updatedAt/updatedBy（ISO 字符串，由迁移侧换算），不套用当前时间；
         - 写历史账本（migrated=1），但**不写 outbox、不触发广播**，避免存量 229 套
           各推一条「新增房源」轰炸在线设备；
@@ -1056,6 +1067,7 @@ class HouseStore:
             "status": str(payload.get("status") or "available"),
         }
         media = payload.get("media") or []
+        self._validate_media_refs(room_key, media)
         created_at = str(payload.get("createdAt") or "") or iso(now_local())
         updated_at = str(payload.get("updatedAt") or "") or created_at
         updated_by = str(payload.get("updatedBy") or operator)
@@ -1115,6 +1127,7 @@ class HouseStore:
     def _insert(self, conn, room_key, fields, media, operator,
                 origin_device_id, now, notify_scope="all",
                 notify_user_token="", house_uid: str = "") -> dict[str, Any]:
+        self._validate_media_refs(room_key, media)
         event_id = "ev_" + secrets.token_hex(10)
         # revision 为全局单调递增版本号（增量同步基准），新增取当前最大 +1
         top = self._top_revision(conn)
@@ -1150,6 +1163,7 @@ class HouseStore:
         old_rev = int(existing["revision"])
         if expected_revision is not None and expected_revision != old_rev:
             raise RevisionConflict(room_key, expected_revision, old_rev)
+        self._validate_media_refs(room_key, media)
         # 计算字段 diff
         old_values = {k: existing[self._column(k)] for k in fields}
         changes = []
@@ -1438,28 +1452,18 @@ class HouseStore:
             merged_media = self._merge_media(
                 conn, old_key, media, base_media, removed_media,
                 base_revision=base_revision, house_uid=existing_uid)
-            # 改号前媒体引用校验：新式 houses/ 前缀必须真实存在；
-            # 历史 h/<旧房号>/ 前缀兼容（旧 COS 对象键），有本地副本就迁到新目录，
-            # 没有本地副本则保留原 h/ 引用，至少不阻断改号。
+            # 改号前媒体引用只认旧房号的 houses/ 目录。
             media_for_move: list[dict[str, Any]] = []
+            old_prefix = f"houses/{ms.safe_room_key(old_key)}/"
             for m in merged_media:
                 key = str(m.get("objectKey") or "")
-                if key.startswith(f"houses/{ms.safe_room_key(old_key)}/"):
-                    if self.media.house_media_path(
-                            old_key, key.split("/", 2)[2]) is None:
-                        raise ValueError(f"media file not found: {key}")
-                    media_for_move.append(m)
-                    continue
-                if key.startswith(f"h/{old_key}/"):
-                    fn = key.split("/", 2)[2]
-                    local_ok = self.media.house_media_path(old_key, fn) is not None
-                    media_for_move.append({
-                        **m,
-                        "objectKey": (f"houses/{ms.safe_room_key(old_key)}/{fn}"
-                                      if local_ok else key),
-                    })
-                    continue
-                raise ValueError(f"media not in old room directory: {key}")
+                if not key.startswith(old_prefix):
+                    raise ValueError(f"media not in old room directory: {key}")
+                fn = key[len(old_prefix):]
+                if (not fn or "/" in fn
+                        or self.media.house_media_path(old_key, fn) is None):
+                    raise ValueError(f"media file not found: {key}")
+                media_for_move.append(m)
             merged_media = media_for_move
             try:
                 self.media.copy_house_dir(old_key, new_key)
@@ -1500,11 +1504,8 @@ class HouseStore:
                 conn.execute("DELETE FROM media_refs WHERE room_key=?", (old_key,))
                 for idx, m in enumerate(merged_media):
                     old_obj = str(m.get("objectKey") or "")
-                    fn = str(m.get("fileName") or old_obj.rsplit("/", 1)[-1])
-                    # 历史 h/ 引用没有本地文件时保持原键，避免伪造一个不存在的
-                    # houses/<新房号>/ 路径；有本地副本的已在上面改写成 houses/。
-                    new_obj = (old_obj if old_obj.startswith("h/")
-                               else f"houses/{ms.safe_room_key(new_key)}/{fn}")
+                    fn = old_obj.rsplit("/", 1)[-1]
+                    new_obj = f"houses/{ms.safe_room_key(new_key)}/{fn}"
                     conn.execute(
                         "INSERT INTO media_refs (room_key,object_key,file_name,kind,sort_order) "
                         "VALUES (?,?,?,?,?)",
@@ -1715,16 +1716,8 @@ class HouseStore:
         return True
 
     def _replace_media(self, conn, room_key: str, media: list[dict[str, Any]]) -> None:
-        # 落库前校验新目录引用：houses/<roomKey>/<file> 必须真实存在。
-        # 历史迁移数据里的 h/ 前缀（旧 COS 对象键）不在此列，保留兼容。
-        prefix = f"houses/{ms.safe_room_key(room_key)}/"
-        for m in media:
-            key = str(m.get("objectKey") or "")
-            if key.startswith("houses/"):
-                if (not key.startswith(prefix)
-                        or self.media.house_media_path(
-                            room_key, key[len(prefix):]) is None):
-                    raise ValueError(f"media file not found: {key}")
+        # 落库前只认 houses/<roomKey>/<file>。
+        self._validate_media_refs(room_key, media)
         conn.execute("DELETE FROM media_refs WHERE room_key=?", (room_key,))
         seen: set[str] = set()
         idx = 0

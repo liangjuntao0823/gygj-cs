@@ -901,7 +901,7 @@ struct HouseDetailView: View {
 
     // MARK: - v1.19 纯云端房源：下载到本地 / 操作前自动下载
 
-    /// 手动下载：把服务器/云端 h/<房号>/ 的媒体拉到本地（纯云端房源专用）
+    /// 手动下载：把服务器 houses/<房号>/ 的媒体拉到本地（纯云端房源专用）
     private func downloadHouseToLocal() {
         isDownloading = true
         let roomKey = house.mediaRoomKey
