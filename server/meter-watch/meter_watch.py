@@ -787,31 +787,58 @@ class Engine:
 
             mstates: dict[str, Any] = ts.setdefault("meters", {})
             ok_count = 0
-            for idx, uid in enumerate(targets):
-                room_display = normalize_room(uid, room_map.get(uid, ""))[0]
-                m = mstates.setdefault(uid, _new_meter_state(room_display))
-                if uid in room_map or room_display:
-                    # 房号统一写“显示值”（手填优先、否则自动识别），不要把户号原样写进 state。
-                    m["room"] = room_display
-                try:
-                    data = self._query_one(client, token, open_id, uid)
-                except PlatformError as e:
-                    log.warning("户号查询失败 %s：%s", uid, e)
-                    if idx < len(targets) - 1:
-                        time.sleep(float(svc.get("request_interval_seconds", 1.5)))
-                    continue
-                m["shengyu"] = to_float(data.get("shengyu"), m["shengyu"])
-                m["leiji"] = to_float(data.get("leiji"), m["leiji"])
-                m["zhuangtai"] = str(data.get("zhuangtai") or m["zhuangtai"] or "")
-                m["shijian"] = str(data.get("shijian") or m["shijian"] or "")
-                m["last_ok_ts"] = now_ts()
-                ok_count += 1
-                self.evaluate_meter(svc, tenant, uid, m, threshold, now_ts(),
-                                    period_seconds=float(self.tenant_poll_period(svc, tenant)))
-                if idx < len(targets) - 1:
-                    time.sleep(float(svc.get("request_interval_seconds", 1.5)))
+            pending = list(targets)
+            # 每个轮询点必须把“所有表”都查成功才算这一轮成功：单表失败不能
+            # 只 continue 等下一轮（30 分钟后），否则某块表离线时其余表成功会
+            # 把连续失败计数清零，故障被掩盖。失败表在同一轮内继续重试，
+            # 最多 meter_retry_rounds 轮（默认 5，可在 service.json 调整）。
+            try:
+                max_retry_rounds = max(1, int(svc.get("meter_retry_rounds", 5)))
+            except (TypeError, ValueError):
+                max_retry_rounds = 5
+            try:
+                retry_wait = max(0.0, float(svc.get("meter_retry_wait_seconds",
+                                                    svc.get("request_interval_seconds", 1.5))))
+            except (TypeError, ValueError):
+                retry_wait = 1.5
+            try:
+                interval = max(0.0, float(svc.get("request_interval_seconds", 1.5)))
+            except (TypeError, ValueError):
+                interval = 1.5
+            for attempt in range(1, max_retry_rounds + 1):
+                if not pending:
+                    break
+                next_pending: list[str] = []
+                for idx, uid in enumerate(pending):
+                    room_display = normalize_room(uid, room_map.get(uid, ""))[0]
+                    m = mstates.setdefault(uid, _new_meter_state(room_display))
+                    if uid in room_map or room_display:
+                        # 房号统一写“显示值”（手填优先、否则自动识别），不要把户号原样写进 state。
+                        m["room"] = room_display
+                    try:
+                        data = self._query_one(client, token, open_id, uid)
+                    except PlatformError as e:
+                        log.warning("户号查询失败 %s（第 %d/%d 轮）：%s",
+                                    uid, attempt, max_retry_rounds, e)
+                        next_pending.append(uid)
+                        if idx < len(pending) - 1:
+                            time.sleep(interval)
+                        continue
+                    m["shengyu"] = to_float(data.get("shengyu"), m["shengyu"])
+                    m["leiji"] = to_float(data.get("leiji"), m["leiji"])
+                    m["zhuangtai"] = str(data.get("zhuangtai") or m["zhuangtai"] or "")
+                    m["shijian"] = str(data.get("shijian") or m["shijian"] or "")
+                    m["last_ok_ts"] = now_ts()
+                    ok_count += 1
+                    self.evaluate_meter(svc, tenant, uid, m, threshold, now_ts(),
+                                        period_seconds=float(self.tenant_poll_period(svc, tenant)))
+                    if idx < len(pending) - 1:
+                        time.sleep(interval)
+                pending = next_pending
+                if pending and attempt < max_retry_rounds:
+                    time.sleep(retry_wait)
 
-            if ok_count > 0:
+            if not pending and ok_count == len(targets):
                 was_failing = bool(ts.get("fail_alerted")) or int(ts.get("consecutive_failures", 0)) > 0
                 ts["consecutive_failures"] = 0
                 ts["fail_alerted"] = False
@@ -824,7 +851,10 @@ class Engine:
                     self._startup_summary(svc, tenant, ts, threshold)
                     ts["startup_sent"] = True
             else:
-                self._register_failure(svc, tenant, ts, "本轮所有户号查询失败")
+                failed = "、".join(pending) if pending else "未知户号"
+                self._register_failure(
+                    svc, tenant, ts,
+                    f"本轮 {len(pending)}/{len(targets)} 个户号查询失败（已重试 {max_retry_rounds} 轮）：{failed}")
         except PlatformError as e:
             self._register_failure(svc, tenant, ts, str(e)[:300])
 

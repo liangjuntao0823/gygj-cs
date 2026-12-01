@@ -14,6 +14,8 @@ import Foundation
 
 struct RemoteHouse: Codable, Identifiable, Hashable {
     let roomKey: String
+    /// 不可变代际 ID：同一房号被删除后重录会换新 uid；旧页面拿旧 uid 写入必须被服务器拒绝。
+    let houseUid: String?
     let roomNo: String
     let tower: Int
     let landlord: String
@@ -55,6 +57,7 @@ struct MediaDownloadResult {
 
 struct RemoteTombstone: Codable, Hashable {
     let roomKey: String
+    let houseUid: String?
     let deletedRevision: Int
     let deletedAt: String?
     let reason: String?
@@ -75,6 +78,13 @@ struct RemoteHouseList: Codable {
     let deleted: [RemoteTombstone]?
     let deletedTotal: Int?
     let deletedHasMore: Bool?
+    /// 服务器此刻真实最高版本号；与 topRevision 不同说明翻页期间有人写入/删除，客户端不能 prune。
+    let currentTopRevision: Int?
+    /// keyset 分页游标；空字符串表示没有下一页。
+    let nextCursor: String?
+    let nextDeletedOffset: Int?
+    /// 本次清单是否完整翻完（页数上限/服务端异常时为 false）。
+    let complete: Bool?
     /// 304 命中：服务器内容与 If-None-Match 完全一致，本次无需应用。
     let notModified: Bool?
 
@@ -82,6 +92,8 @@ struct RemoteHouseList: Codable {
          houses: [RemoteHouse], total: Int?, page: Int?, pageSize: Int?,
          hasMore: Bool?, deleted: [RemoteTombstone]? = nil,
          deletedTotal: Int? = nil, deletedHasMore: Bool? = nil,
+         currentTopRevision: Int? = nil, nextCursor: String? = nil,
+         nextDeletedOffset: Int? = nil, complete: Bool? = nil,
          notModified: Bool? = nil) {
         self.ok = ok
         self.serverTime = serverTime
@@ -95,6 +107,10 @@ struct RemoteHouseList: Codable {
         self.deleted = deleted
         self.deletedTotal = deletedTotal
         self.deletedHasMore = deletedHasMore
+        self.currentTopRevision = currentTopRevision
+        self.nextCursor = nextCursor
+        self.nextDeletedOffset = nextDeletedOffset
+        self.complete = complete
         self.notModified = notModified
     }
 }
@@ -263,16 +279,22 @@ struct HouseAPIError: LocalizedError {
     /// 字段级合并冲突：服务器同一字段也被其他设备改成了不同值
     let fieldConflict: Bool
     let fieldConflicts: [HouseFieldConflict]
+    /// 代际过期：本机拿的是“同房号上一代”的旧页面/旧请求，服务器当前是另一条房源。
+    let staleHouse: Bool
+    let serverHouseUid: String?
 
     init(message: String, forbidden: Bool = false, revisionConflict: Bool = false,
          duplicateRoom: Bool = false, fieldConflict: Bool = false,
-         fieldConflicts: [HouseFieldConflict] = []) {
+         fieldConflicts: [HouseFieldConflict] = [],
+         staleHouse: Bool = false, serverHouseUid: String? = nil) {
         self.message = message
         self.forbidden = forbidden
         self.revisionConflict = revisionConflict
         self.duplicateRoom = duplicateRoom
         self.fieldConflict = fieldConflict
         self.fieldConflicts = fieldConflicts
+        self.staleHouse = staleHouse
+        self.serverHouseUid = serverHouseUid
     }
 
     var errorDescription: String? { message }
@@ -403,30 +425,43 @@ final class HouseRemoteClient {
     func listHouses(since: Int? = nil, ifNoneMatch: String? = nil) async throws -> RemoteHouseList {
         var all: [RemoteHouse] = []
         var allDeleted: [RemoteTombstone] = []
-        var top = 0
-        var total = 0
-        var page = 1
+        var snapshotTop = 0
+        var currentTop = 0
+        var declaredTotal = 0
         var firstServerTime: String?
         var fixedUntil: Int?
         var deletedTotal = 0
+        var complete = true
+        var cursor: String?
+        var page = 1
+        var firstPage = true
+        var initialDeletedHasMore = false
+        var initialDeletedCount = 0
         while true {
             var comps = URLComponents()
-            comps.queryItems = [URLQueryItem(name: "page", value: String(page)),
-                                URLQueryItem(name: "pageSize", value: "200")]
+            if let cursor, !cursor.isEmpty {
+                comps.queryItems = [URLQueryItem(name: "pageSize", value: "200"),
+                                    URLQueryItem(name: "cursor", value: cursor)]
+            } else {
+                comps.queryItems = [URLQueryItem(name: "page", value: String(page)),
+                                    URLQueryItem(name: "pageSize", value: "200")]
+            }
             if let since { comps.queryItems?.append(URLQueryItem(name: "since", value: String(since))) }
             if let fixedUntil { comps.queryItems?.append(URLQueryItem(name: "until", value: String(fixedUntil))) }
             let query = comps.percentEncodedQuery.map { "?" + $0 } ?? ""
             let path = "/api/house/houses" + query
-            let etag = page == 1 ? ifNoneMatch : nil
+            let etag = firstPage ? ifNoneMatch : nil
             let (data, http) = try await makeRequest(path, method: "GET", ifNoneMatch: etag)
-            if page == 1, let newTag = http.value(forHTTPHeaderField: "ETag"), !newTag.isEmpty {
+            if firstPage, let newTag = http.value(forHTTPHeaderField: "ETag"), !newTag.isEmpty {
                 lastListETag = newTag
             }
-            if http.statusCode == 304 && page == 1 {
+            if http.statusCode == 304 && firstPage {
                 return RemoteHouseList(ok: true, serverTime: nil,
                                        topRevision: since ?? 0, count: 0, houses: [],
                                        total: nil, page: 1, pageSize: 0, hasMore: false,
                                        deleted: [], deletedTotal: 0, deletedHasMore: false,
+                                       currentTopRevision: since ?? 0, nextCursor: "",
+                                       nextDeletedOffset: 0, complete: true,
                                        notModified: true)
             }
             guard http.statusCode == 200 else {
@@ -434,34 +469,53 @@ final class HouseRemoteClient {
             }
             let part = try decode(RemoteHouseList.self, data: data)
             if firstServerTime == nil { firstServerTime = part.serverTime }
-            if fixedUntil == nil { fixedUntil = part.topRevision }
-            top = max(top, part.topRevision)
-            total = part.total ?? part.count
+            if fixedUntil == nil {
+                fixedUntil = part.topRevision
+                snapshotTop = part.topRevision
+                declaredTotal = part.total ?? part.count
+                initialDeletedHasMore = part.deletedHasMore == true
+                initialDeletedCount = (part.deleted ?? []).count
+            }
+            currentTop = max(currentTop, part.currentTopRevision ?? part.topRevision)
             all.append(contentsOf: part.houses)
             allDeleted.append(contentsOf: part.deleted ?? [])
             deletedTotal = part.deletedTotal ?? allDeleted.count
-            if let dh = part.deletedHasMore, dh, !(part.deleted ?? []).isEmpty {
-                // 墓碑独立分页：避免和房源共用 offset 时重复。正常业务墓碑很少。
-                var dp = 1
-                while dp < 20 {
-                    dp += 1
-                    var dc = URLComponents()
-                    dc.queryItems = [URLQueryItem(name: "page", value: "1"),
-                                     URLQueryItem(name: "pageSize", value: "200"),
-                                     URLQueryItem(name: "deletedOnly", value: "1"),
-                                     URLQueryItem(name: "deletedOffset", value: String((dp - 1) * 200))]
-                    if let since { dc.queryItems?.append(URLQueryItem(name: "since", value: String(since))) }
-                    if let fixedUntil { dc.queryItems?.append(URLQueryItem(name: "until", value: String(fixedUntil))) }
-                    let dpath = "/api/house/houses" + (dc.percentEncodedQuery.map { "?" + $0 } ?? "")
-                    let (ddata, dhttp) = try await makeRequest(dpath, method: "GET")
-                    guard dhttp.statusCode == 200 else { break }
-                    let dpart = try decode(RemoteHouseList.self, data: ddata)
-                    allDeleted.append(contentsOf: dpart.deleted ?? [])
-                    if dpart.deletedHasMore != true { break }
+            firstPage = false
+            // keyset：只要服务器给了下一页游标就继续；没有游标但 hasMore=true
+            // 说明服务端仍是旧的 offset 分页，不能声称完整，交给上层跳过 prune。
+            if part.hasMore == true {
+                if let next = part.nextCursor, !next.isEmpty {
+                    cursor = next
+                    page += 1
+                    if page > 200 { complete = false; break }
+                    continue
                 }
+                complete = false
             }
-            guard part.hasMore == true, !part.houses.isEmpty, page < 20 else { break }
-            page += 1
+            break
+        }
+        // 墓碑独立分页：从第一页实际返回数继续，不再用 (dp-1)*200 导致固定跳过前 200 条。
+        if initialDeletedHasMore {
+            var offset = initialDeletedCount
+            while offset < 5000 {
+                var dc = URLComponents()
+                dc.queryItems = [URLQueryItem(name: "page", value: "1"),
+                                 URLQueryItem(name: "pageSize", value: "500"),
+                                 URLQueryItem(name: "deletedOnly", value: "1"),
+                                 URLQueryItem(name: "deletedOffset", value: String(offset))]
+                if let since { dc.queryItems?.append(URLQueryItem(name: "since", value: String(since))) }
+                if let fixedUntil { dc.queryItems?.append(URLQueryItem(name: "until", value: String(fixedUntil))) }
+                let dpath = "/api/house/houses" + (dc.percentEncodedQuery.map { "?" + $0 } ?? "")
+                let (ddata, dhttp) = try await makeRequest(dpath, method: "GET")
+                guard dhttp.statusCode == 200 else { complete = false; break }
+                let dpart = try decode(RemoteHouseList.self, data: ddata)
+                allDeleted.append(contentsOf: dpart.deleted ?? [])
+                deletedTotal = dpart.deletedTotal ?? deletedTotal
+                if dpart.deletedHasMore != true { break }
+                let got = (dpart.deleted ?? []).count
+                if got == 0 { complete = false; break }
+                offset += got
+            }
         }
         // 同一墓碑可能因分页重复，按 roomKey 去重；保留最高修订号。
         var tombByKey: [String: RemoteTombstone] = [:]
@@ -471,11 +525,14 @@ final class HouseRemoteClient {
         }
         let tombstones = Array(tombByKey.values).sorted { $0.deletedRevision < $1.deletedRevision }
         return RemoteHouseList(ok: true, serverTime: firstServerTime,
-                               topRevision: top, count: all.count, houses: all,
-                               total: total, page: 1, pageSize: all.count,
-                               hasMore: false, deleted: tombstones,
+                               topRevision: snapshotTop, count: all.count, houses: all,
+                               total: declaredTotal, page: 1, pageSize: all.count,
+                               hasMore: !complete, deleted: tombstones,
                                deletedTotal: deletedTotal,
-                               deletedHasMore: false, notModified: false)
+                               deletedHasMore: false,
+                               currentTopRevision: currentTop,
+                               nextCursor: "", nextDeletedOffset: 0,
+                               complete: complete, notModified: false)
     }
 
     func getHouse(_ roomKey: String) async throws -> RemoteHouse? {
@@ -498,12 +555,13 @@ final class HouseRemoteClient {
     }
 
     /// 上报一条账本事件（append-only，服务器按事件 id 幂等去重）；不进实时广播
-    func appendLedger(roomKey: String, event: HouseLedgerEvent) async throws {
+    func appendLedger(roomKey: String, event: HouseLedgerEvent,
+                      houseUid: String? = nil) async throws {
         let ts = ISO8601DateFormatter().string(from: event.date)
         let changes = event.fieldChanges.map { ch -> [String: String] in
             ["field": ch.field, "oldValue": ch.oldValue, "newValue": ch.newValue]
         }
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "id": event.id,
             "ts": ts,
             "operator": operatorName,
@@ -513,6 +571,7 @@ final class HouseRemoteClient {
             "migrated": event.migrated,
             "fieldChanges": changes,
         ]
+        if let houseUid, !houseUid.isEmpty { body["houseUid"] = houseUid }
         let path = "/api/house/houses/\(encodedRoomKey(roomKey))/ledger"
         let (data, http) = try await makeRequest(path, method: "POST", body: body)
         guard http.statusCode == 200 else {
@@ -582,7 +641,7 @@ final class HouseRemoteClient {
 
     /// 上传单个媒体文件到服务器；返回服务器相对引用 objectKey 与落盘文件名
     func uploadMedia(roomKey: String, fileName: String, kind: String,
-                     data: Data) async throws -> (objectKey: String, fileName: String) {
+                     data: Data, houseUid: String? = nil) async throws -> (objectKey: String, fileName: String) {
         let path = "/api/house/media/\(encodedRoomKey(roomKey))"
         guard let base = URL(string: endpoint),
               let url = URL(string: path, relativeTo: base) else {
@@ -616,6 +675,9 @@ final class HouseRemoteClient {
         req.timeoutInterval = 300
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         req.setValue(sha, forHTTPHeaderField: "X-Content-SHA256")
+        if let houseUid, !houseUid.isEmpty {
+            req.setValue(houseUid, forHTTPHeaderField: "X-House-UID")
+        }
         // HTTP 头只能是 ASCII：中文房号/文件名的原始值会被 URLSession 截断成 ASCII 前缀
         //（实测 1-1234测试-... → 服务端只收到 1-1234）。这里百分号编码，服务端 unquote 还原，
         // 保证落盘名与客户端账本引用一致。
@@ -653,7 +715,7 @@ final class HouseRemoteClient {
     /// 从本地文件流式上传：大视频不再先 Data(contentsOf:) 全读进内存。
     /// 只有确实需要转码的 QuickTime 原片、以及 >2.5MB 的 JPG 才回退到内存优化路径。
     func uploadMedia(fileURL: URL, roomKey: String, fileName: String,
-                     kind: String) async throws -> (objectKey: String, fileName: String) {
+                     kind: String, houseUid: String? = nil) async throws -> (objectKey: String, fileName: String) {
         var uploadURL = fileURL
         var uploadName = MediaNaming.remoteName(fileName: fileName, kind: kind)
         var tempURL: URL?
@@ -671,7 +733,8 @@ final class HouseRemoteClient {
                         from: data, compress: shareCompressionEnabled) else {
                     // 转码失败时退回旧路径，保证“能传上去”优先于内存优化。
                     return try await uploadMedia(roomKey: roomKey, fileName: fileName,
-                                                 kind: kind, data: Data(contentsOf: fileURL))
+                                                 kind: kind, data: Data(contentsOf: fileURL),
+                                                 houseUid: houseUid)
                 }
                 let tmp = FileManager.default.temporaryDirectory
                     .appendingPathComponent(UUID().uuidString + ".mp4")
@@ -683,7 +746,8 @@ final class HouseRemoteClient {
         } else if ["jpg", "jpeg"].contains(ext), size > 2_500_000 {
             // 大图需要压缩后再传，回退旧路径；普通照片全部流式。
             return try await uploadMedia(roomKey: roomKey, fileName: fileName,
-                                         kind: kind, data: Data(contentsOf: fileURL))
+                                         kind: kind, data: Data(contentsOf: fileURL),
+                                         houseUid: houseUid)
         }
 
         // 流式算 SHA-256，避免为算哈希再整文件读一遍。
@@ -712,6 +776,9 @@ final class HouseRemoteClient {
         req.setValue(sha, forHTTPHeaderField: "X-Content-SHA256")
         req.setValue(headerName, forHTTPHeaderField: "X-File-Name")
         req.setValue(kind, forHTTPHeaderField: "X-Kind")
+        if let houseUid, !houseUid.isEmpty {
+            req.setValue(houseUid, forHTTPHeaderField: "X-House-UID")
+        }
         if let t = token, !t.isEmpty {
             req.setValue("Bearer \(t)", forHTTPHeaderField: "Authorization")
         }
@@ -806,7 +873,8 @@ final class HouseRemoteClient {
     }
 
     /// 删除服务器上的单个媒体文件
-    func deleteMedia(roomKey: String, fileName: String) async throws {
+    func deleteMedia(roomKey: String, fileName: String,
+                     houseUid: String? = nil, expectedRevision: Int? = nil) async throws {
         // 优先用上传时记下的 objectKey ↔ 本地名映射；没有映射再按旧口径把 .mov 换算成 .mp4。
         let remoteName: String
         if let objectKey = HouseMediaNameMap.objectKey(roomKey: roomKey,
@@ -818,8 +886,23 @@ final class HouseRemoteClient {
             remoteName = MediaNaming.remoteName(fileName: fileName, kind: kind)
         }
         let path = "/api/house/media/\(encodedRoomKey(roomKey))/\(encodedRoomKey(remoteName))"
-        let (_, http) = try await makeRequest(path, method: "DELETE")
+        var body: [String: Any] = [:]
+        if let houseUid, !houseUid.isEmpty { body["houseUid"] = houseUid }
+        if let expectedRevision { body["expectedRevision"] = expectedRevision }
+        if !body.isEmpty {
+            body["operator"] = operatorName
+            body["originDeviceId"] = originDeviceId
+        }
+        let (data, http) = try await makeRequest(path, method: "DELETE",
+                                                 body: body.isEmpty ? nil : body)
         guard http.statusCode == 200 else {
+            if http.statusCode == 409 {
+                let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                if obj?["error"] as? String == "stale_house" {
+                    throw HouseAPIError(message: "这套房已被其他账号删除并重新收录，旧页面不能再删图",
+                                        staleHouse: true)
+                }
+            }
             throw HouseAPIError(message: "媒体删除失败（服务器 \(http.statusCode)）")
         }
     }
@@ -1240,12 +1323,13 @@ final class HouseRemoteClient {
     /// 新增或编辑；expectedRevision 为编辑前修订号（乐观锁），新增传 nil
     @discardableResult
     func upsert(_ payload: HouseSyncPayload, expectedRevision: Int?,
-                createOnly: Bool = false) async throws -> RemoteHouse {
+                createOnly: Bool = false, mergeDuplicate: Bool = false) async throws -> RemoteHouse {
         var body: [String: Any] = payload.json
         body["operator"] = operatorName
         body["originDeviceId"] = originDeviceId
         if let expectedRevision { body["expectedRevision"] = expectedRevision }
         if createOnly { body["createOnly"] = true }
+        if mergeDuplicate { body["mergeDuplicate"] = true }
         let (data, http) = try await makeRequest("/api/house/houses", method: "POST", body: body)
         if http.statusCode == 401 {
             throw HouseAPIError(message: "登录已失效，请重新接入服务器")
@@ -1255,6 +1339,10 @@ final class HouseRemoteClient {
             throw HouseAPIError(message: "服务器返回格式异常")
         }
         if r.ok == false {
+            if r.error == "stale_house" {
+                throw HouseAPIError(message: r.detail ?? "这套房已被其他账号删除并重新收录，旧页面不能再改",
+                                    staleHouse: true, serverHouseUid: r.house?.houseUid)
+            }
             if r.error == "revision_conflict" {
                 throw HouseAPIError(message: "该房源刚被其他人修改，请刷新后再编辑",
                                    revisionConflict: true)
@@ -1281,7 +1369,8 @@ final class HouseRemoteClient {
     /// 批量写入（一次 HTTP 提交多套）；返回每套的结果，单套失败不拖垮整批。
     func upsertBatch(_ payloads: [HouseSyncPayload],
                      expectedRevisions: [Int?],
-                     createOnly: [Bool]) async throws -> [HouseBatchWriteOutcome] {
+                     createOnly: [Bool],
+                     mergeDuplicate: Bool = false) async throws -> [HouseBatchWriteOutcome] {
         var houses: [[String: Any]] = []
         for (i, payload) in payloads.enumerated() {
             var body = payload.json
@@ -1290,7 +1379,10 @@ final class HouseRemoteClient {
             if i < expectedRevisions.count, let expected = expectedRevisions[i] {
                 body["expectedRevision"] = expected
             }
-            if i < createOnly.count, createOnly[i] { body["createOnly"] = true }
+            if i < createOnly.count, createOnly[i] {
+                body["createOnly"] = true
+                if mergeDuplicate { body["mergeDuplicate"] = true }
+            }
             houses.append(body)
         }
         let body: [String: Any] = ["operator": operatorName,
@@ -1317,6 +1409,9 @@ final class HouseRemoteClient {
                     let conflicts = item.conflicts ?? []
                     err = HouseAPIError(message: text, fieldConflict: true,
                                         fieldConflicts: conflicts)
+                } else if item.error == "stale_house" {
+                    err = HouseAPIError(message: text, staleHouse: true,
+                                        serverHouseUid: item.house?.houseUid)
                 } else if item.error == "revision_conflict" {
                     err = HouseAPIError(message: "该房源刚被其他人修改，请刷新后再编辑",
                                         revisionConflict: true)
@@ -1360,6 +1455,10 @@ final class HouseRemoteClient {
                     throw HouseAPIError(message: "同一字段已被其他设备修改",
                                         fieldConflict: true, fieldConflicts: conflicts)
                 }
+                if err == "stale_house" {
+                    throw HouseAPIError(message: obj?["detail"] as? String ?? "这套房已被其他账号删除并重新收录，旧页面不能再改",
+                                        staleHouse: true)
+                }
                 if err == "duplicate_room" {
                     throw HouseAPIError(message: obj?["detail"] as? String ?? "该房号已存在",
                                         duplicateRoom: true)
@@ -1379,22 +1478,42 @@ final class HouseRemoteClient {
     }
 
     /// 硬删房源（服务器库物理移除，不进回收站）；成功只校验状态码，不再解码房源体
-    func delete(_ roomKey: String) async throws {
-        let body: [String: Any] = ["operator": operatorName,
+    func delete(_ roomKey: String, houseUid: String? = nil,
+                expectedRevision: Int? = nil) async throws {
+        var body: [String: Any] = ["operator": operatorName,
                                    "originDeviceId": originDeviceId]
+        if let houseUid, !houseUid.isEmpty { body["houseUid"] = houseUid }
+        if let expectedRevision { body["expectedRevision"] = expectedRevision }
         let path = "/api/house/houses/\(encodedRoomKey(roomKey))"
-        let (_, http) = try await makeRequest(path, method: "DELETE", body: body)
+        let (data, http) = try await makeRequest(path, method: "DELETE", body: body)
         guard http.statusCode == 200 else {
+            if http.statusCode == 409 {
+                let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                if obj?["error"] as? String == "stale_house" {
+                    throw HouseAPIError(message: "这套房已被其他账号删除并重新收录，旧页面不能再删",
+                                        staleHouse: true)
+                }
+            }
             throw HouseAPIError(message: "删除失败（服务器 \(http.statusCode)）")
         }
     }
 
-    func restore(_ roomKey: String) async throws -> RemoteHouse {
-        let body: [String: Any] = ["operator": operatorName,
+    func restore(_ roomKey: String, houseUid: String? = nil,
+                 expectedRevision: Int? = nil) async throws -> RemoteHouse {
+        var body: [String: Any] = ["operator": operatorName,
                                    "originDeviceId": originDeviceId]
+        if let houseUid, !houseUid.isEmpty { body["houseUid"] = houseUid }
+        if let expectedRevision { body["expectedRevision"] = expectedRevision }
         let path = "/api/house/houses/\(encodedRoomKey(roomKey))/restore"
         let (data, http) = try await makeRequest(path, method: "POST", body: body)
         guard http.statusCode == 200 else {
+            if http.statusCode == 409 {
+                let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                if obj?["error"] as? String == "stale_house" {
+                    throw HouseAPIError(message: "这套房已被其他账号删除并重新收录，旧页面不能再恢复",
+                                        staleHouse: true)
+                }
+            }
             throw HouseAPIError(message: "恢复失败（服务器 \(http.statusCode)）")
         }
         return try decode(RemoteHouse.self, data: data)
@@ -1448,6 +1567,8 @@ private struct RemoteMediaUpload: Codable {
 
 struct HouseSyncPayload {
     let roomKey: String
+    /// 房源代际 UID；新增时客户端生成，编辑时沿用首次拉取/创建拿到的值。
+    var houseUid: String? = nil
     let roomNo: String
     let tower: Int
     let landlord: String
@@ -1468,12 +1589,16 @@ struct HouseSyncPayload {
     var changedFields: [String]? = nil
     /// b37：用户已看过字段冲突明细并选择“仍然覆盖”
     var force: Bool = false
+    /// 本次编辑所基于的服务器修订号；媒体墓碑用它判断“删图发生在我的 base 之后”。
+    var baseRevision: Int? = nil
 
     var json: [String: Any] {
         var d: [String: Any] = ["roomKey": roomKey, "roomNo": roomNo, "tower": tower,
                                 "landlord": landlord, "layout": layout, "price": price,
                                 "password": password, "remark": remark, "status": status,
                                 "media": media]
+        if let houseUid, !houseUid.isEmpty { d["houseUid"] = houseUid }
+        if let baseRevision { d["baseRevision"] = baseRevision }
         if let base { d["base"] = base }
         if let baseMedia { d["baseMedia"] = baseMedia }
         if let removedMedia, !removedMedia.isEmpty { d["removedMedia"] = removedMedia }

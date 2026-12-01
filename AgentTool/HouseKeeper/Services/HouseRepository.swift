@@ -80,6 +80,24 @@ final class HouseRepository {
         HousePendingUploader.shared.clearPending(roomKey)
     }
 
+    /// 字段冲突里用户选“放弃本机”：先清冲突锁，再按服务器当前值整房回写本机。
+    /// 返回 false 表示服务器已经没这套房（404），由调用方提示。
+    @discardableResult
+    func abandonLocalConflict(roomKey: String) async throws -> Bool {
+        guard let context = requireContext() else { return false }
+        HouseConflictStore.remove(roomKey)
+        HousePendingUploader.shared.clearPending(roomKey)
+        // 放弃本机后，这次没保存成功的新媒体也不该继续往服务器补传。
+        HouseMediaUploadQueue.removeRoom(roomKey)
+        guard let remote = try await HouseRemoteClient.shared.getHouse(roomKey) else {
+            HouseServerMissingStore.mark(roomKey)
+            return false
+        }
+        _ = try await HouseSyncEngine.shared.applyRemoteSingle(remote, context: context)
+        try? context.save()
+        return true
+    }
+
     func pendingChange(for roomKey: String) -> HousePendingChange? {
         HousePendingRegistry.change(for: roomKey)
     }
@@ -238,7 +256,13 @@ final class HouseRepository {
                 ?? (result.changed > 0 ? "已同步 \(result.changed) 套房源" : "已核对服务器")
             // 只有旧版暂停任务续跑才结算任务；普通自动同步不碰任务中心。
             if let taskID {
-                if result.mediaFailed > 0 {
+                if result.conflictCount > 0 {
+                    SyncTaskCenter.shared.finish(
+                        id: taskID, success: false,
+                        failure: "有 \(result.conflictCount) 套房源字段冲突，自动同步已暂停；请到房源编辑页选择“覆盖服务器”或“放弃本机”",
+                        note: "冲突未处理，本机内容没有被覆盖",
+                        detail: detailText)
+                } else if result.mediaFailed > 0 {
                     SyncTaskCenter.shared.finish(
                         id: taskID, success: false,
                         failure: "有 \(result.mediaFailed) 个媒体没下载成功，任务未完成，点重试",
@@ -254,7 +278,7 @@ final class HouseRepository {
                 }
             }
             // b55/b56：自动同步成功后写本机日志；横幅不依赖任务中心。
-            if result.mediaFailed == 0 {
+            if result.mediaFailed == 0 && result.conflictCount == 0 {
                 BackupLogStore.log(category: "房源", action: "自动同步服务器房源",
                                    result: "成功",
                                    detail: summary + (detailText.isEmpty ? "" : "；\(detailText)"),
@@ -382,19 +406,23 @@ final class HouseRepository {
     }
 
     func uploadMedia(roomKey: String, fileName: String, kind: String,
-                     data: Data) async throws -> (objectKey: String, fileName: String) {
+                     data: Data, houseUid: String? = nil) async throws -> (objectKey: String, fileName: String) {
         try await HouseRemoteClient.shared.uploadMedia(roomKey: roomKey, fileName: fileName,
-                                                       kind: kind, data: data)
+                                                       kind: kind, data: data, houseUid: houseUid)
     }
 
     func uploadMedia(roomKey: String, fileName: String, kind: String,
-                     fileURL: URL) async throws -> (objectKey: String, fileName: String) {
+                     fileURL: URL, houseUid: String? = nil) async throws -> (objectKey: String, fileName: String) {
         try await HouseRemoteClient.shared.uploadMedia(fileURL: fileURL, roomKey: roomKey,
-                                                       fileName: fileName, kind: kind)
+                                                       fileName: fileName, kind: kind,
+                                                       houseUid: houseUid)
     }
 
-    func deleteMedia(roomKey: String, fileName: String) async throws {
-        try await HouseRemoteClient.shared.deleteMedia(roomKey: roomKey, fileName: fileName)
+    func deleteMedia(roomKey: String, fileName: String,
+                     houseUid: String? = nil, expectedRevision: Int? = nil) async throws {
+        try await HouseRemoteClient.shared.deleteMedia(roomKey: roomKey, fileName: fileName,
+                                                       houseUid: houseUid,
+                                                       expectedRevision: expectedRevision)
     }
 
     func addShareRecord(roomKey: String, channel: String, summary: String) async throws {
@@ -405,8 +433,11 @@ final class HouseRepository {
         try await HouseRemoteClient.shared.ledger(roomKey)
     }
 
-    func appendLedger(roomKey: String, event: HouseLedgerEvent) async throws {
-        try await HouseRemoteClient.shared.appendLedger(roomKey: roomKey, event: event)
+    func appendLedger(roomKey: String, event: HouseLedgerEvent,
+                      houseUid: String? = nil) async throws {
+        let uid = houseUid ?? fetch(roomKey: roomKey)?.houseUid
+        try await HouseRemoteClient.shared.appendLedger(roomKey: roomKey, event: event,
+                                                        houseUid: uid)
     }
 
     func listOrphanMedia(minAge: Int = 3600) async throws -> RemoteOrphanList {

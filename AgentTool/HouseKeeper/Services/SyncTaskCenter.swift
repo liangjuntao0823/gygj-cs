@@ -1846,7 +1846,17 @@ struct TaskCenterView: View {
             _ = await HousePendingUploader.shared.flush(context: ctx, onlyKeys: [item.roomKey])
             let pendingLeft = HouseRepository.shared.pendingKeys().contains(item.roomKey)
             let mediaLeft = HouseMediaUploadQueue.pendingItems().contains { $0.roomKey == item.roomKey }
-            if pendingLeft || mediaLeft {
+            let conflictLeft = HouseConflictStore.has(item.roomKey)
+            if conflictLeft {
+                center.reportFailure(
+                    kind: .pushUp, title: "房源字段冲突待处理",
+                    roomKeys: [item.roomKey],
+                    failure: "\(item.roomKey) 有字段被其他账号改过；自动同步已暂停，请在房源编辑页选择“覆盖服务器”或“放弃本机”",
+                    files: item.missingFileNames)
+                BackupLogStore.log(category: "房源", action: action, result: "冲突",
+                                   detail: "\(item.detail)；字段冲突待用户选择，未自动覆盖",
+                                   room: item.roomKey, cloud: false)
+            } else if pendingLeft || mediaLeft {
                 HouseRepository.shared.markPending(
                     item.roomKey, action: action, detail: item.detail,
                     changedFields: item.kind == .mediaGap ? [] : nil)

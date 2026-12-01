@@ -263,6 +263,9 @@ final class HousePendingUploader {
         if let onlyKeys { items = items.filter { onlyKeys.contains($0.roomKey) } }
         guard !items.isEmpty else { return [] }
         var uploadedRooms = Set<String>()
+        let allHouses = (try? context.fetch(FetchDescriptor<House>())) ?? []
+        var uidByKey: [String: String] = [:]
+        for h in allHouses { if let uid = h.houseUid { uidByKey[h.mediaRoomKey] = uid } }
         for item in items {
             let localKey = item.localRoomKey ?? item.roomKey
             let localURL = MediaStore.url(for: item.fileName, roomKey: localKey)
@@ -273,7 +276,7 @@ final class HousePendingUploader {
             do {
                 let result = try await HouseRepository.shared.uploadMedia(
                     roomKey: item.roomKey, fileName: item.fileName, kind: item.kind,
-                    fileURL: localURL)
+                    fileURL: localURL, houseUid: uidByKey[item.roomKey])
                 // 服务器可能唯一化文件名 / 视频转 .mp4。本地文件与文件名保持原样不动，
                 // 由 objectKey ↔ 本地名映射承接；media_refs 取映射里的真实服务器名。
                 HouseMediaNameMap.set(roomKey: item.roomKey, objectKey: result.objectKey,

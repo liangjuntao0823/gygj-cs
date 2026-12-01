@@ -211,6 +211,79 @@ class _FakePlatform:
         return {"shengyu": "50", "leiji": "9.0", "zhuangtai": "合闸", "shijian": "2026-11-24 13:10:00"}
 
 
+class _FlakyPlatform:
+    """u2 前两次查询失败，第三次成功；用来证明同一轮会重试到全部成功。"""
+
+    def __init__(self):
+        self.attempts: dict[str, int] = {}
+
+    def index_open_id(self, open_id):
+        return "w1"
+
+    def query_with_retry(self, wechat_id, uid, retries=1):
+        self.attempts[uid] = self.attempts.get(uid, 0) + 1
+        if uid == "u2" and self.attempts[uid] < 3:
+            raise mw.PlatformError("模拟 u2 暂时离线")
+        return {"shengyu": "50", "leiji": "9.0", "zhuangtai": "合闸",
+                "shijian": "2026-11-24 13:10:00"}
+
+
+class _PermanentFailPlatform:
+    def index_open_id(self, open_id):
+        return "w1"
+
+    def query_with_retry(self, wechat_id, uid, retries=1):
+        if uid == "u2":
+            raise mw.PlatformError("u2 永久离线")
+        return {"shengyu": "50", "leiji": "9.0", "zhuangtai": "合闸",
+                "shijian": "2026-11-24 13:10:00"}
+
+
+class TestPartialRetryRound(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = mw.Store(self.tmp.name)
+        self.fake = FakePusher()
+        self.engine = mw.Engine(self.store, pusher=self.fake)  # type: ignore[arg-type]
+        self.hub = _FakeHub({"ok": True, "sent": 1, "total": 1})
+        self.engine.hub = self.hub
+        self.engine.make_client = lambda svc: self.platform  # type: ignore[method-assign]
+        self.store.svc.update({"meter_retry_rounds": 5, "meter_retry_wait_seconds": 0,
+                               "request_interval_seconds": 0,
+                               "failure_alert_rounds": 2})
+        self.tenant = {
+            "enabled": True,
+            "settings": {"openId": "ox", "lowThreshold": 30.0, "lowAlertEnabled": True},
+            "meters": [{"uid": "u1", "room": "1-2423"}, {"uid": "u2", "room": "1-2424"}],
+            "bark_keys": ["k1"],
+            "notify_user_token": "nt_test",
+        }
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_one_table_failure_is_retried_until_all_succeed(self):
+        self.platform = _FlakyPlatform()
+        ts = mw._new_tenant_state()
+        self.engine.run_tenant("tok", self.store.svc, self.tenant, ts, False)
+        self.assertEqual(self.platform.attempts["u1"], 1)
+        self.assertEqual(self.platform.attempts["u2"], 3)
+        self.assertEqual(ts["consecutive_failures"], 0)
+        self.assertEqual(ts.get("last_error"), "")
+        self.assertTrue(all(m.get("last_ok_ts") for m in ts["meters"].values()))
+
+    def test_partial_failure_does_not_reset_failure_round(self):
+        # 让 u2 永远失败：u1 成功也不能把本轮判成功/清零连续失败。
+        self.platform = _PermanentFailPlatform()
+        ts = mw._new_tenant_state()
+        self.engine.run_tenant("tok", self.store.svc, self.tenant, ts, False)
+        self.assertEqual(ts["consecutive_failures"], 1)
+        self.assertIn("1/2", ts["last_error"])
+        self.store.svc["failure_alert_rounds"] = 1
+        self.engine.run_tenant("tok", self.store.svc, self.tenant, ts, False)
+        self.assertTrue(any("监控异常" in t for t in self.hub.titles()))
+
+
 class TestFailureRound(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

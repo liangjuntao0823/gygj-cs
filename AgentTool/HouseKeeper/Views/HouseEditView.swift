@@ -63,6 +63,12 @@ struct HouseEditView: View {
 
     private var isEditing: Bool { house != nil }
 
+    /// 上次同步留下、还没选择的字段冲突：重开编辑页也要提示，不能静默。
+    private var hasPersistedConflict: Bool {
+        guard let key = house?.mediaRoomKey, !key.isEmpty else { return false }
+        return HouseConflictStore.has(key)
+    }
+
     // v2.7（P2⑭）：从全量房源取已知房东/户型去重，做输入辅助下拉（不强制，可手动输入新值）
     private var knownLandlords: [String] {
         let all = (try? HouseRepository.shared.fetchAll(includeTrashed: true)) ?? []
@@ -137,15 +143,16 @@ struct HouseEditView: View {
             // 用户选择仍然覆盖（force 重放）或放弃修改（按服务器值回滚本地）。
             .alert("有字段被其他设备改过", isPresented: Binding(
                 get: { !conflictFields.isEmpty },
-                set: { if !$0 { conflictFields = []; conflictRetry = nil } }
+                set: { if !$0 { conflictFields = []; conflictRetry = nil; conflictAbandon = nil } }
             )) {
-                Button("仍然覆盖", role: .destructive) {
+                Button("覆盖服务器（用本机）", role: .destructive) {
                     let retry = conflictRetry
                     conflictFields = []
                     conflictRetry = nil
+                    conflictAbandon = nil
                     retry?()
                 }
-                Button("放弃修改", role: .cancel) {
+                Button("放弃本机（以服务器为准）", role: .cancel) {
                     let abandon = conflictAbandon
                     conflictFields = []
                     conflictRetry = nil
@@ -195,6 +202,22 @@ struct HouseEditView: View {
     /// 拆分后 body 与各链的类型推断负担大幅下降。
     private var formContent: some View {
         Form {
+                if hasPersistedConflict {
+                    Section {
+                        Label {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("这套房上次同步有字段冲突，尚未处理")
+                                    .font(.footnote.weight(.semibold))
+                                Text("自动同步不会覆盖本机。重新点“保存”可再次选择“覆盖服务器”或“放弃本机”。")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        } icon: {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundColor(.orange)
+                        }
+                    }
+                }
                 // v2.40：新增房源时，剪贴板里有文字就直接给入口（只探测有无，不读取、不弹系统粘贴授权）
                 if showPasteBanner && !isEditing {
                     Section {
@@ -888,7 +911,10 @@ struct HouseEditView: View {
                         var failed: [(name: String, kind: String, error: String)] = []
                         for (idx, item) in removed.enumerated() {
                             do {
-                                try await HouseRepository.shared.deleteMedia(roomKey: rk, fileName: item.name)
+                                try await HouseRepository.shared.deleteMedia(
+                                    roomKey: rk, fileName: item.name,
+                                    houseUid: house.houseUid,
+                                    expectedRevision: HouseSyncEngine.shared.serverRevision(forKey: rk))
                                 succeeded.append(item)
                             } catch {
                                 failed.append((name: item.name, kind: item.kind, error: error.localizedDescription))
@@ -1157,7 +1183,8 @@ struct HouseEditView: View {
                 do {
                     uploadResult = try await uploadMedia(snapshots: mediaSnapshots,
                                                          writeSuccessLog: (kind != .newHouse),
-                                                         taskID: taskID)
+                                                         taskID: taskID,
+                                                         houseUid: target.houseUid)
                 } catch {
                     if Self.isCancellation(error) {
                         SyncTaskCenter.shared.cancel(id: taskID, note: "已取消上传，未改服务器")
@@ -1242,12 +1269,32 @@ struct HouseEditView: View {
                 }
             } catch {
                 let isFieldConflict = (error as? HouseAPIError)?.fieldConflict == true
+                let isStaleHouse = (error as? HouseAPIError)?.staleHouse == true
                 // b29：待同步日志必须写清“改了什么”。此前只写 error.localizedDescription，
                 // 用户只看到“已断开网络”，完全不知道哪一项没传上去。
                 let changeText = opDetail.isEmpty ? (opAction.isEmpty ? "房源改动" : opAction) : opDetail
                 let failureDetail = isFieldConflict
                     ? "\(changeText)；同字段冲突，本次未上传，本机内容保留"
-                    : "\(changeText)；已存本机，待补传（\(error.localizedDescription)）"
+                    : (isStaleHouse
+                       ? "\(changeText)；这套房已被另一个账号删除并重新收录，本次未上传"
+                       : "\(changeText)；已存本机，待补传（\(error.localizedDescription)）")
+                if isStaleHouse {
+                    // 代际过期不是网络失败：绝不能再挂 pending 反复覆盖新一代房源，
+                    // 只能提示用户刷新；本机旧记录保留，由详情页彻底删除。
+                    HousePendingUploader.shared.clearPending(logRoomKey)
+                    HouseServerMissingStore.mark(logRoomKey)
+                    BackupLogStore.log(category: "房源", action: opAction.isEmpty ? "房源同步" : opAction,
+                                       result: "冲突", detail: failureDetail,
+                                       room: logRoomKey, cloud: false)
+                    await MainActor.run {
+                        SyncTaskCenter.shared.finish(
+                            id: taskID, success: false, failure: failureDetail,
+                            result: "代际冲突；服务器已有新房源")
+                        errorMessage = "这套房已被其他账号删除并重新收录（同一房号现在是另一条房源）。为避免误删新房，本次改动没有上传。请返回列表单房刷新，确认旧记录后可彻底删除本机。"
+                        showError = true
+                    }
+                    return
+                }
                 // 失败只先写本机日志，不写云端；补传成功时把这条“待同步”就地改成“成功”，
                 // 这样云端不会出现“待同步 + 成功”两条并列记录。
                 BackupLogStore.log(category: "房源",
@@ -1281,13 +1328,26 @@ struct HouseEditView: View {
                                              force: true)
                         }
                         conflictAbandon = {
-                            guard let rollback else { return }
                             Task { @MainActor in
-                                _ = await SyncTaskCenter.shared.abandon(rollback: rollback)
-                                SyncTaskCenter.shared.purge(id: taskID)
-                                NotificationCenter.default.post(
-                                    name: HouseListView.houseStoreChanged, object: nil)
-                                abandonTip = "已撤回本次改动，本机恢复为服务器当前值，本次没有保存任何改动。\n如需继续修改，可先到房源详情页点右上角「单房刷新」，核对新旧值后再改。"
+                                do {
+                                    let applied = try await HouseRepository.shared
+                                        .abandonLocalConflict(roomKey: target.mediaRoomKey)
+                                    SyncTaskCenter.shared.purge(id: taskID)
+                                    NotificationCenter.default.post(
+                                        name: HouseListView.houseStoreChanged, object: nil)
+                                    if applied {
+                                        abandonTip = "已放弃本机改动，本机已按服务器当前值刷新；本次没有保存任何改动。"
+                                    } else {
+                                        abandonTip = "服务器已没有这套房，本机改动未保存；请在列表里单房刷新后确认。"
+                                    }
+                                } catch {
+                                    SyncTaskCenter.shared.finish(
+                                        id: taskID, success: false,
+                                        failure: "放弃本机失败：\(error.localizedDescription)",
+                                        result: "本机未回写")
+                                    errorMessage = "放弃本机失败：\(error.localizedDescription)"
+                                    showError = true
+                                }
                             }
                         }
                         HouseRepository.shared.clearPending(logRoomKey)
@@ -1319,7 +1379,7 @@ struct HouseEditView: View {
         return false
     }
 
-    private func uploadMedia(snapshots: [MediaUploadSnapshot], writeSuccessLog: Bool = true, taskID: UUID? = nil, isNewHouse: Bool = false) async throws -> (success: Int, failed: Int, failedFiles: [String], uploaded: [(old: String, new: String)], lastError: String) {
+    private func uploadMedia(snapshots: [MediaUploadSnapshot], writeSuccessLog: Bool = true, taskID: UUID? = nil, isNewHouse: Bool = false, houseUid: String? = nil) async throws -> (success: Int, failed: Int, failedFiles: [String], uploaded: [(old: String, new: String)], lastError: String) {
         guard !snapshots.isEmpty else { return (0, 0, [], [], "") }
         var success = 0, failed = 0, lastError = ""
         var failedFiles: [String] = []
@@ -1349,7 +1409,7 @@ struct HouseEditView: View {
                 // 流式上传：不再先 Data(contentsOf:) 把整个视频读进内存。
                 let result = try await HouseRepository.shared.uploadMedia(
                     roomKey: snap.roomKey, fileName: snap.fileName,
-                    kind: snap.kind, fileURL: url)
+                    kind: snap.kind, fileURL: url, houseUid: houseUid)
                 // 本地文件名/后缀保持不动（原名原后缀），服务器唯一化/转码后的真实名
                 // 已由 HouseRemoteClient 写入 HouseMediaNameMap；media_refs 照映射取。
                 // 这里不再改本地文件或模型文件名，避免磁盘与账本对不上。

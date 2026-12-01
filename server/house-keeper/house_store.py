@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import json
+import base64
 import secrets
 import shutil
 import sqlite3
@@ -50,6 +51,7 @@ CREATE TABLE IF NOT EXISTS meta (
 );
 CREATE TABLE IF NOT EXISTS houses (
   room_key TEXT PRIMARY KEY,
+  house_uid TEXT NOT NULL DEFAULT '',
   room_no TEXT NOT NULL,
   tower INTEGER NOT NULL,
   landlord TEXT NOT NULL DEFAULT '',
@@ -67,6 +69,7 @@ CREATE TABLE IF NOT EXISTS houses (
 );
 CREATE TABLE IF NOT EXISTS house_tombstones (
   room_key TEXT PRIMARY KEY,
+  house_uid TEXT NOT NULL DEFAULT '',
   deleted_revision INTEGER NOT NULL,
   deleted_at TEXT NOT NULL,
   reason TEXT NOT NULL DEFAULT 'delete',
@@ -82,6 +85,16 @@ CREATE TABLE IF NOT EXISTS media_refs (
   sort_order INTEGER NOT NULL DEFAULT 0,
   UNIQUE(room_key, object_key)
 );
+CREATE TABLE IF NOT EXISTS media_deletions (
+  room_key TEXT NOT NULL,
+  object_key TEXT NOT NULL,
+  house_uid TEXT NOT NULL DEFAULT '',
+  deleted_revision INTEGER NOT NULL,
+  deleted_at TEXT NOT NULL,
+  deleted_by TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY(room_key, object_key)
+);
+CREATE INDEX IF NOT EXISTS idx_media_deletions_rev ON media_deletions(deleted_revision);
 CREATE TABLE IF NOT EXISTS media_hashes (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   room_key TEXT NOT NULL,
@@ -233,11 +246,30 @@ class DuplicateHouse(Exception):
 class FieldConflict(Exception):
     """字段级合并失败：同一字段客户端与服务器都基于同一 base 改成了不同值。"""
 
+    __test__ = False  # 不是 unittest 测试类；避免 pytest 误收集
+
     def __init__(self, room_key: str, conflicts: list[dict[str, Any]]):
         super().__init__(f"field conflict {room_key}: "
                          + ",".join(c["field"] for c in conflicts))
         self.room_key = room_key
         self.conflicts = conflicts
+
+
+class StaleHouse(Exception):
+    """房源代际已变化：同一房号被删除后重录，旧页面/旧媒体操作必须失败。
+
+    room_key 只是“当前这一代”的主键；house_uid 才是不可变代际标识。
+    旧客户端不带 uid 时仍走 revision 校验，保持兼容。
+    """
+
+    def __init__(self, room_key: str, expected_uid: str, actual_uid: str,
+                 existing: dict[str, Any] | None = None):
+        super().__init__(f"stale house {room_key}: expect uid {expected_uid!r} "
+                         f"actual {actual_uid!r}")
+        self.room_key = room_key
+        self.expected_uid = expected_uid
+        self.actual_uid = actual_uid
+        self.existing = existing or {}
 
 
 def now_local() -> datetime:
@@ -282,6 +314,7 @@ class HouseStore:
         with self._lock:
             self._conn.executescript(_SCHEMA)
             self._migrate_share_schema()
+            self._migrate_house_schema()
             self._conn.commit()
         try:
             self.path.chmod(0o600)
@@ -291,6 +324,32 @@ class HouseStore:
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    def _migrate_house_schema(self) -> None:
+        """老库平滑升级：补不可变 house_uid 与媒体删除墓碑。
+
+        house_uid 只在“同一房号被硬删后重录”时变化；存量行补一个稳定随机值，
+        不能按 room_key 生成（否则删后重录拿到同一个 uid，旧页面又能写新房价）。
+        """
+        for table in ("houses", "house_tombstones"):
+            existing = {r["name"] for r in self._conn.execute(
+                f"PRAGMA table_info({table})").fetchall()}
+            if "house_uid" not in existing:
+                self._conn.execute(
+                    f"ALTER TABLE {table} ADD COLUMN house_uid TEXT NOT NULL DEFAULT ''")
+        # 存量房源与墓碑各自补随机代际；同房号的旧墓碑无法知道被谁重建，
+        # 留空即可，后续删除会写入真实 uid，旧墓碑只用于增量删除通知。
+        self._conn.execute(
+            "UPDATE houses SET house_uid=lower(hex(randomblob(16))) WHERE house_uid=''")
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS media_deletions ("
+            "room_key TEXT NOT NULL, object_key TEXT NOT NULL,"
+            "house_uid TEXT NOT NULL DEFAULT '', deleted_revision INTEGER NOT NULL,"
+            "deleted_at TEXT NOT NULL, deleted_by TEXT NOT NULL DEFAULT '',"
+            "PRIMARY KEY(room_key, object_key))")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_media_deletions_rev "
+            "ON media_deletions(deleted_revision)")
 
     def _migrate_share_schema(self) -> None:
         """老库平滑升级：share_records 补字段，不改已有记录。"""
@@ -345,6 +404,7 @@ class HouseStore:
     def _row_to_dict(self, row: sqlite3.Row) -> dict[str, Any]:
         return {
             "roomKey": row["room_key"],
+            "houseUid": row["house_uid"] if "house_uid" in row.keys() else "",
             "roomNo": row["room_no"],
             "tower": row["tower"],
             "landlord": row["landlord"],
@@ -360,6 +420,17 @@ class HouseStore:
             "updatedAt": row["updated_at"],
             "updatedBy": row["updated_by"],
         }
+
+    def _check_generation(self, room_key: str, existing: sqlite3.Row,
+                          expected_house_uid: str = "",
+                          expected_revision: int | None = None) -> None:
+        actual_uid = str(existing["house_uid"] or "") if "house_uid" in existing.keys() else ""
+        if expected_house_uid and actual_uid and expected_house_uid != actual_uid:
+            raise StaleHouse(room_key, expected_house_uid, actual_uid,
+                             self._row_to_dict(existing))
+        if expected_revision is not None and int(existing["revision"]) != int(expected_revision):
+            raise RevisionConflict(room_key, int(expected_revision),
+                                   int(existing["revision"]))
 
     def _media(self, conn: sqlite3.Connection, room_key: str) -> list[dict[str, Any]]:
         rows = conn.execute(
@@ -417,47 +488,96 @@ class HouseStore:
         with self._lock:
             return self._top_revision(self._conn)
 
+    @staticmethod
+    def _encode_cursor(tower: int, room_no: str, room_key: str) -> str:
+        raw = json.dumps([int(tower), str(room_no), str(room_key)],
+                         ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    @staticmethod
+    def _decode_cursor(cursor: str | None) -> tuple[int, str, str] | None:
+        raw = str(cursor or "").strip()
+        if not raw:
+            return None
+        try:
+            padded = raw + "=" * (-len(raw) % 4)
+            value = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
+            if (isinstance(value, list) and len(value) == 3):
+                return int(value[0]), str(value[1]), str(value[2])
+        except Exception:
+            pass
+        raise ValueError("bad cursor")
+
     def list_houses(self, since: int | None = None,
                     include_deleted: bool = False,
                     offset: int = 0, limit: int | None = None,
                     until: int | None = None, deleted_only: bool = False,
-                    deleted_offset: int = 0) -> dict[str, Any]:
+                    deleted_offset: int = 0,
+                    cursor: str | None = None) -> dict[str, Any]:
         """房源清单，支持增量 + 固定快照分页。
 
         since: 只返回 revision > since 的房源；同时返回 deleted 里的墓碑。
-        until: 服务器快照版本。首次分页时由客户端带回，后续只翻到该版本，
-              避免翻页过程中有人新增导致 offset 漂移、漏掉中间房源。
-        topRevision: 本次快照最高版本号（不受 since 过滤），客户端追平用。
+        until: 服务器快照版本。首次分页时由客户端带回，后续只翻到该版本。
+        cursor: keyset 游标（tower/room_no/room_key），用于替换 offset 分页。
+                keyset 在翻页期间删除已读行不会让后页前移漏房；旧 page/offset
+                参数仍保留给旧客户端。
+        topRevision: 本次快照最高版本号（固定 until）。
+        currentTopRevision: 服务器此刻真实最高版本号；翻页期间发生变化说明
+                快照可能被并发改过，客户端必须放弃 pruneLocalOrphans。
         """
         offset = max(0, int(offset or 0))
         deleted_offset = max(0, int(deleted_offset or 0))
         if limit is not None:
             limit = max(1, min(500, int(limit)))
+        cursor_value = self._decode_cursor(cursor)
         with self._lock:
+            current_top = self._top_revision(self._conn)
+            # 分页请求必须固定快照，否则第一页之后新增行会让 offset/keyset 含义漂移。
+            effective_until = int(until) if until is not None else (
+                current_top if limit is not None else None)
             cond, params = [], []
             if since is not None:
                 cond.append("revision > ?")
                 params.append(int(since))
-            if until is not None:
+            if effective_until is not None:
                 cond.append("revision <= ?")
-                params.append(int(until))
+                params.append(int(effective_until))
             if not include_deleted:
                 cond.append("is_deleted = 0")
+            # total 必须是“整个快照”的套数，不能把 keyset 游标条件算进去；
+            # 否则第二页 total 只剩剩余几套，客户端会误判清单不完整、永远不敢清孤儿。
+            snapshot_cond, snapshot_params = list(cond), list(params)
+            if cursor_value is not None:
+                ct, cn, ck = cursor_value
+                cond.append("(tower > ? OR (tower=? AND room_no > ?) "
+                            "OR (tower=? AND room_no=? AND room_key > ?))")
+                params.extend([ct, ct, cn, ct, cn, ck])
             base = "SELECT * FROM houses"
             if cond:
                 base += " WHERE " + " AND ".join(cond)
             total = 0 if deleted_only else int(self._conn.execute(
-                base.replace("SELECT *", "SELECT COUNT(*) AS c", 1),
-                params).fetchone()["c"])
+                "SELECT COUNT(*) AS c FROM houses"
+                + ((" WHERE " + " AND ".join(snapshot_cond)) if snapshot_cond else ""),
+                snapshot_params).fetchone()["c"])
+            next_cursor = ""
             if deleted_only:
                 rows = []
             else:
-                sql = base + " ORDER BY tower, room_no"
+                sql = base + " ORDER BY tower, room_no, room_key"
                 page_params = list(params)
                 if limit is not None:
-                    sql += " LIMIT ? OFFSET ?"
-                    page_params.extend([limit, offset])
-                rows = self._conn.execute(sql, page_params).fetchall()
+                    # 多取一条判断 hasMore；keyset 与 offset 都适用。
+                    sql += " LIMIT ?" if cursor_value is not None else " LIMIT ? OFFSET ?"
+                    page_params.append(limit + 1)
+                    if cursor_value is None:
+                        page_params.append(offset)
+                fetched = self._conn.execute(sql, page_params).fetchall()
+                has_extra = bool(limit is not None and len(fetched) > limit)
+                rows = fetched[:limit] if limit is not None else fetched
+                if has_extra and rows:
+                    last = rows[-1]
+                    next_cursor = self._encode_cursor(
+                        int(last["tower"]), str(last["room_no"]), str(last["room_key"]))
             media_map = self._media_map(self._conn, [r["room_key"] for r in rows])
             houses = []
             for row in rows:
@@ -469,39 +589,43 @@ class HouseStore:
             deleted_total = 0
             if since is not None or deleted_only:
                 dcond, dparams = (["deleted_revision > ?"], [int(since)]) if since is not None else ([], [])
-                if until is not None:
+                if effective_until is not None:
                     dcond.append("deleted_revision <= ?")
-                    dparams.append(int(until))
+                    dparams.append(int(effective_until))
                 dwhere = (" WHERE " + " AND ".join(dcond)) if dcond else ""
                 deleted_total = int(self._conn.execute(
                     "SELECT COUNT(*) AS c FROM house_tombstones" + dwhere,
                     dparams).fetchone()["c"])
                 dsql = ("SELECT * FROM house_tombstones" + dwhere
                         + " ORDER BY deleted_revision, room_key")
-                # 墓碑通常很少；为防极端情况一次拉爆，最多回 500 条，并在下一页继续
-                # （deleted 与 houses 共用 offset 会导致复杂；这里用独立 deletedOffset）。
+                # 墓碑通常很少；最多回 500 条，客户端按 deletedOffset/nextDeletedOffset 续读。
                 dparams2 = list(dparams) + [500, deleted_offset]
                 dsql += " LIMIT ? OFFSET ?"
                 for r in self._conn.execute(dsql, dparams2).fetchall():
                     deleted.append({
                         "roomKey": r["room_key"],
+                        "houseUid": r["house_uid"] if "house_uid" in r.keys() else "",
                         "deletedRevision": int(r["deleted_revision"]),
                         "deletedAt": r["deleted_at"],
                         "reason": r["reason"],
                         "movedTo": r["moved_to"],
                     })
 
-            # 快照版本：未指定 until 时，取当前全库最高；分页期间客户端固定 until。
-            top = int(until) if until is not None else self._top_revision(self._conn)
-            page = (offset // limit) if limit else 0
-            has_more = bool(limit is not None and offset + len(houses) < total)
+            top = int(effective_until) if effective_until is not None else current_top
+            page = (offset // limit) if (limit and cursor_value is None) else 0
+            has_more = bool(next_cursor) if cursor_value is not None else bool(
+                limit is not None and offset + len(houses) < total)
             deleted_has_more = deleted_total > deleted_offset + len(deleted)
             return {"serverTime": iso(now_local()), "topRevision": top,
+                    "currentTopRevision": current_top,
                     "total": total, "count": len(houses), "houses": houses,
                     "deleted": deleted, "deletedTotal": deleted_total,
                     "deletedHasMore": deleted_has_more,
+                    "nextDeletedOffset": (deleted_offset + len(deleted)
+                                          if deleted_has_more else 0),
                     "page": page, "pageSize": limit or total,
-                    "offset": offset, "hasMore": has_more}
+                    "offset": offset, "hasMore": has_more,
+                    "nextCursor": next_cursor}
 
     def audit_log(self, room_key: str = "", limit: int = 100) -> list[dict[str, Any]]:
         """字段级审计：独立于账本保留，硬删后仍可查。"""
@@ -542,7 +666,8 @@ class HouseStore:
             return out
 
     def append_ledger_event(self, room_key: str, event: dict[str, Any],
-                            operator: str = "") -> dict[str, Any]:
+                            operator: str = "",
+                            expected_house_uid: str = "") -> dict[str, Any]:
         """追加一条真实账本事件（append-only，按事件 id 幂等去重）。
         账本事件只作操作留痕，不进 outbox、不触发实时广播。"""
         room_key = str(room_key or "").strip()
@@ -551,9 +676,11 @@ class HouseStore:
         event_id = str(event.get("id") or "").strip() or secrets.token_hex(8)
         with self._lock:
             conn = self._conn
-            if conn.execute("SELECT 1 FROM houses WHERE room_key=?",
-                            (room_key,)).fetchone() is None:
+            existing = conn.execute("SELECT * FROM houses WHERE room_key=?",
+                                    (room_key,)).fetchone()
+            if existing is None:
                 raise HouseNotFound(room_key)
+            self._check_generation(room_key, existing, expected_house_uid)
             already = conn.execute(
                 "SELECT 1 FROM ledger_events WHERE id=?", (event_id,)).fetchone()
             if already:
@@ -585,7 +712,8 @@ class HouseStore:
                      expected_revision: int | None = None,
                      notify_scope: str = "all",
                      notify_user_token: str = "",
-                     create_only: bool = False, force: bool = False) -> dict[str, Any]:
+                     create_only: bool = False, force: bool = False,
+                     merge_duplicate: bool = False) -> dict[str, Any]:
         """新增或更新一套房源。payload 字段用客户端命名（roomNo/tower/...）。
 
         2026-11-27 字段级合并：
@@ -599,6 +727,7 @@ class HouseStore:
         room_key = str(payload.get("roomKey") or "").strip()
         if not room_key:
             raise ValueError("roomKey required")
+        client_uid = str(payload.get("houseUid") or payload.get("house_uid") or "").strip()
         fields = {
             "roomNo": str(payload.get("roomNo") or room_key),
             "tower": int(payload.get("tower") or 1),
@@ -622,6 +751,11 @@ class HouseStore:
                        "password", "remark", "status"}
             changed_set = {str(x) for x in changed_fields if str(x) in allowed}
         base_media = payload.get("baseMedia") if isinstance(payload.get("baseMedia"), list) else None
+        base_revision: int | None = None
+        if isinstance(payload.get("baseRevision"), int):
+            base_revision = int(payload["baseRevision"])
+        elif base is not None and isinstance(base.get("revision"), int):
+            base_revision = int(base["revision"])
         removed_media = {
             str(x) for x in (payload.get("removedMedia") or []) if str(x or "")
         }
@@ -631,6 +765,17 @@ class HouseStore:
                 "SELECT * FROM houses WHERE room_key=?", (room_key,)).fetchone()
             now = now_local()
             if existing is not None and create_only:
+                # 两个账号同时新增同一房号：默认合并到服务器已有房源。
+                # 服务器已有值优先，本机只补服务器为空的字段并合并媒体；
+                # 这样不会把 B 刚录的租金/房东覆盖成 A 的旧值。
+                if merge_duplicate:
+                    actual_uid = str(existing["house_uid"] or "")
+                    if client_uid and actual_uid and client_uid != actual_uid:
+                        raise StaleHouse(room_key, client_uid, actual_uid,
+                                         self._row_to_dict(existing))
+                    return self._merge_duplicate(
+                        conn, existing, room_key, fields, media, operator,
+                        origin_device_id, now, notify_scope, notify_user_token)
                 doc = self._row_to_dict(existing)
                 raise DuplicateHouse(room_key, doc)
             if existing is None:
@@ -640,7 +785,13 @@ class HouseStore:
                 if expected_revision is not None:
                     raise RevisionConflict(room_key, expected_revision, 0)
                 return self._insert(conn, room_key, fields, media, operator,
-                                    origin_device_id, now, notify_scope, notify_user_token)
+                                    origin_device_id, now, notify_scope,
+                                    notify_user_token, house_uid=client_uid)
+            # 代际校验：A 旧页面拿旧 houseUid 编辑 B 删后重录的新房，必须 409。
+            actual_uid = str(existing["house_uid"] or "")
+            if client_uid and actual_uid and client_uid != actual_uid:
+                raise StaleHouse(room_key, client_uid, actual_uid,
+                                 self._row_to_dict(existing))
             if base is not None:
                 if changed_set is not None:
                     # b31 字段级：只覆盖本次改动字段，其余保留服务器当前值。
@@ -653,7 +804,8 @@ class HouseStore:
                     fields = self._merge_fields(
                         conn, room_key, existing, fields, base, force)
                 merged_media = self._merge_media(
-                    conn, room_key, media, base_media, removed_media)
+                    conn, room_key, media, base_media, removed_media,
+                    base_revision=base_revision, house_uid=actual_uid)
                 return self._update(conn, existing, room_key, fields, merged_media,
                                     operator, origin_device_id, now, None,
                                     notify_scope, notify_user_token)
@@ -663,6 +815,48 @@ class HouseStore:
             return self._update(conn, existing, room_key, fields, media, operator,
                                 origin_device_id, now, expected_revision,
                                 notify_scope, notify_user_token)
+
+    def _merge_duplicate(self, conn, existing, room_key, fields, media,
+                         operator, origin_device_id, now, notify_scope,
+                         notify_user_token) -> dict[str, Any]:
+        """同房号并发新增的默认合并：服务器已有值优先，本机只补空字段。
+
+        这是“默认合并”而不是“本机覆盖”：两个账号都填了不同租金时，服务器
+        已有租金保留；本机只在服务器字段为空/0 时补齐。媒体做并集，不删对方图。
+        """
+        merged: dict[str, Any] = {}
+        for key in ("roomNo", "tower", "landlord", "layout", "price",
+                    "password", "remark", "status"):
+            server_val = existing[HouseStore._column(key)]
+            local_val = fields[key]
+            if server_val in ("", 0, None) and local_val not in ("", 0, None):
+                merged[key] = local_val
+            else:
+                merged[key] = server_val
+        current = self._media(conn, room_key)
+        merged_media = list(current)
+        seen = {str(m.get("objectKey") or "") for m in merged_media}
+        for m in media:
+            if not isinstance(m, dict):
+                continue
+            key = str(m.get("objectKey") or "")
+            if not key or key in seen:
+                continue
+            # 本地新增媒体必须已落服务器；历史 h/ 前缀继续兼容。
+            if key.startswith("houses/"):
+                prefix = f"houses/{ms.safe_room_key(room_key)}/"
+                if (not key.startswith(prefix)
+                        or self.media.house_media_path(
+                            room_key, key[len(prefix):]) is None):
+                    continue
+            merged_media.append(m)
+            seen.add(key)
+        doc = self._update(conn, existing, room_key, merged, merged_media,
+                           operator, origin_device_id, now, None,
+                           notify_scope, notify_user_token,
+                           action="合并同房号新增")
+        doc["mergedDuplicate"] = True
+        return doc
 
     @staticmethod
     def _validate_fields(room_key: str, fields: dict[str, Any]) -> None:
@@ -794,11 +988,15 @@ class HouseStore:
 
     def _merge_media(self, conn, room_key: str, client_media: list[dict[str, Any]],
                      base_media: list[str] | None,
-                     explicit_removed: set[str]) -> list[dict[str, Any]]:
-        """媒体并集合并：服务器现有 ∪ 本次清单 − 显式删除。
+                     explicit_removed: set[str],
+                     base_revision: int | None = None,
+                     house_uid: str = "") -> list[dict[str, Any]]:
+        """媒体并集合并：服务器现有 ∪ 本次清单 − 显式删除 − 删除墓碑。
 
         baseMedia 缺失时按「客户端清单就是全部」处理（旧行为，不误删服务器媒体）；
         有 baseMedia 时，base 有、本次没有 = 客户端删除，即使没显式 removedMedia 也删。
+        删除墓碑只屏蔽“本代房源、且删除发生在本机 base 之后”的媒体，
+        防止 A 删图后 B 拿旧快照把图又并回来；新代房源的旧图墓碑不参与。
         """
         current = self._media(conn, room_key)
         desired = [m for m in client_media if isinstance(m, dict)]
@@ -807,6 +1005,12 @@ class HouseStore:
         removed = set(explicit_removed)
         if base_media is not None:
             removed |= (base_keys - desired_keys)
+        if base_revision is not None and house_uid:
+            for row in conn.execute(
+                    "SELECT object_key FROM media_deletions "
+                    "WHERE room_key=? AND house_uid=? AND deleted_revision>?",
+                    (room_key, house_uid, int(base_revision))).fetchall():
+                removed.add(str(row["object_key"] or ""))
         merged: list[dict[str, Any]] = []
         seen: set[str] = set()
         # 保留服务器顺序；客户端新增追加在后，避免两端顺序抖动导致 revision 空转
@@ -855,6 +1059,7 @@ class HouseStore:
         created_at = str(payload.get("createdAt") or "") or iso(now_local())
         updated_at = str(payload.get("updatedAt") or "") or created_at
         updated_by = str(payload.get("updatedBy") or operator)
+        import_uid = str(payload.get("houseUid") or payload.get("house_uid") or "").strip()
         with self._lock:
             conn = self._conn
             existing = conn.execute(
@@ -862,11 +1067,13 @@ class HouseStore:
             if existing is None:
                 top = self._top_revision(conn)
                 new_rev = int(top) + 1
+                if not import_uid:
+                    import_uid = secrets.token_hex(16)
                 conn.execute(
-                    "INSERT INTO houses (room_key,room_no,tower,landlord,layout,price,"
+                    "INSERT INTO houses (room_key,house_uid,room_no,tower,landlord,layout,price,"
                     "password,remark,status,revision,is_deleted,created_at,updated_at,"
-                    "updated_by) VALUES (?,?,?,?,?,?,?,?,?,?,0,?,?,?)",
-                    (room_key, fields["roomNo"], fields["tower"], fields["landlord"],
+                    "updated_by) VALUES (?,?,?,?,?,?,?,?,?,?,?,0,?,?,?)",
+                    (room_key, import_uid, fields["roomNo"], fields["tower"], fields["landlord"],
                      fields["layout"], fields["price"], fields["password"],
                      fields["remark"], fields["status"], new_rev,
                      created_at, updated_at, updated_by))
@@ -907,17 +1114,20 @@ class HouseStore:
 
     def _insert(self, conn, room_key, fields, media, operator,
                 origin_device_id, now, notify_scope="all",
-                notify_user_token="") -> dict[str, Any]:
+                notify_user_token="", house_uid: str = "") -> dict[str, Any]:
         event_id = "ev_" + secrets.token_hex(10)
         # revision 为全局单调递增版本号（增量同步基准），新增取当前最大 +1
         top = self._top_revision(conn)
         new_rev = int(top) + 1
+        uid = str(house_uid or "").strip() or secrets.token_hex(16)
         conn.execute("DELETE FROM house_tombstones WHERE room_key=?", (room_key,))
+        # 新房代际与旧代际的媒体删除墓碑无关；清掉旧代际条目，避免同房号重录后越积越多。
+        conn.execute("DELETE FROM media_deletions WHERE room_key=?", (room_key,))
         conn.execute(
-            "INSERT INTO houses (room_key,room_no,tower,landlord,layout,price,password,"
+            "INSERT INTO houses (room_key,house_uid,room_no,tower,landlord,layout,price,password,"
             "remark,status,revision,is_deleted,created_at,updated_at,updated_by) "
-            "VALUES (?,?,?,?,?,?,?,?,?,? ,0,?,?,?)",
-            (room_key, fields["roomNo"], fields["tower"], fields["landlord"],
+            "VALUES (?,?,?,?,?,?,?,?,?,?,? ,0,?,?,?)",
+            (room_key, uid, fields["roomNo"], fields["tower"], fields["landlord"],
              fields["layout"], fields["price"], fields["password"], fields["remark"],
              fields["status"], new_rev, iso(now), iso(now), operator))
         self._replace_media(conn, room_key, media)
@@ -936,7 +1146,7 @@ class HouseStore:
 
     def _update(self, conn, existing, room_key, fields, media, operator,
                 origin_device_id, now, expected_revision, notify_scope="all",
-                notify_user_token="") -> dict[str, Any]:
+                notify_user_token="", action: str = "编辑保存") -> dict[str, Any]:
         old_rev = int(existing["revision"])
         if expected_revision is not None and expected_revision != old_rev:
             raise RevisionConflict(room_key, expected_revision, old_rev)
@@ -961,7 +1171,6 @@ class HouseStore:
              fields["price"], fields["password"], fields["remark"], fields["status"],
              new_rev, iso(now), operator, room_key))
         self._replace_media(conn, room_key, media)
-        action = "编辑保存"
         conn.execute(
             "INSERT INTO ledger_events (id,room_key,ts,operator,action,detail,migrated) "
             "VALUES (?,?,?,?,?,?,0)",
@@ -1003,13 +1212,17 @@ class HouseStore:
     # ------------------------------------------------------------------
     def set_deleted(self, room_key: str, deleted: bool, operator: str,
                     origin_device_id: str = "", notify_scope: str = "all",
-                    notify_user_token: str = "") -> dict[str, Any]:
+                    notify_user_token: str = "",
+                    expected_house_uid: str = "",
+                    expected_revision: int | None = None) -> dict[str, Any]:
         with self._lock:
             conn = self._conn
             existing = conn.execute(
                 "SELECT * FROM houses WHERE room_key=?", (room_key,)).fetchone()
             if existing is None:
                 raise HouseNotFound(room_key)
+            self._check_generation(room_key, existing, expected_house_uid,
+                                   expected_revision)
             already = bool(existing["is_deleted"])
             if already == deleted:
                 return self.get_house(room_key)  # type: ignore[return-value]
@@ -1041,7 +1254,9 @@ class HouseStore:
     # ------------------------------------------------------------------
     def hard_delete(self, room_key: str, operator: str,
                     origin_device_id: str = "", notify_scope: str = "all",
-                    notify_user_token: str = "") -> dict[str, Any]:
+                    notify_user_token: str = "",
+                    expected_house_uid: str = "",
+                    expected_revision: int | None = None) -> dict[str, Any]:
         """彻底删除房源：级联清掉账本事件、字段变更、媒体引用/哈希、审计、
         分享记录与访问统计、房源行和媒体目录；outbox 仍写一条删除事件，
         供其他接入设备同步本地删除。删房后重录同一房号视为全新房源。"""
@@ -1054,12 +1269,16 @@ class HouseStore:
                 # 客户端照常清本地，不会因 500 留在“删不掉”的状态。
                 return {"ok": True, "roomKey": room_key, "hardDelete": True,
                         "alreadyDeleted": True}
+            self._check_generation(room_key, existing, expected_house_uid,
+                                   expected_revision)
+            existing_uid = str(existing["house_uid"] or "")
             now = now_local()
             delete_rev = self._top_revision(conn) + 1
             conn.execute(
                 "INSERT OR REPLACE INTO house_tombstones "
-                "(room_key,deleted_revision,deleted_at,reason,moved_to) "
-                "VALUES (?,?,?,?,?)", (room_key, delete_rev, iso(now), "delete", ""))
+                "(room_key,house_uid,deleted_revision,deleted_at,reason,moved_to) "
+                "VALUES (?,?,?,?,?,?)",
+                (room_key, existing_uid, delete_rev, iso(now), "delete", ""))
             event_id = "ev_" + secrets.token_hex(10)
             action = "删除房源"
             title = f"房源删除 · {room_key}"
@@ -1072,6 +1291,9 @@ class HouseStore:
             conn.execute("DELETE FROM ledger_events WHERE room_key=?", (room_key,))
             conn.execute("DELETE FROM media_refs WHERE room_key=?", (room_key,))
             conn.execute("DELETE FROM media_hashes WHERE room_key=?", (room_key,))
+            # 只清本代房源的媒体删除墓碑；别误删同房号下一代刚写入的墓碑。
+            conn.execute("DELETE FROM media_deletions WHERE room_key=? AND house_uid=?",
+                         (room_key, existing_uid))
             # 审计、分享记录与访问统计也一并清掉：删房后重录是全新房源，
             # 不能把旧房的分享/访问/审计痕迹挂到新记录上。
             conn.execute("DELETE FROM house_audit_log WHERE room_key=?", (room_key,))
@@ -1151,7 +1373,8 @@ class HouseStore:
                    origin_device_id: str = "", force: bool = False,
                    expected_revision: int | None = None,
                    notify_scope: str = "all",
-                   notify_user_token: str = "") -> dict[str, Any]:
+                   notify_user_token: str = "",
+                   expected_house_uid: str = "") -> dict[str, Any]:
         """原子改房号：同一房源行换 key，历史/媒体/哈希一起迁移，不新建再删旧。
 
         文件系统先复制到新目录，数据库事务提交成功后再删旧目录；任一步失败都
@@ -1183,6 +1406,11 @@ class HouseStore:
                        "password", "remark", "status"}
             changed_set = {str(x) for x in changed_fields if str(x) in allowed}
         base_media = payload.get("baseMedia") if isinstance(payload.get("baseMedia"), list) else None
+        base_revision: int | None = None
+        if isinstance(payload.get("baseRevision"), int):
+            base_revision = int(payload["baseRevision"])
+        elif base is not None and isinstance(base.get("revision"), int):
+            base_revision = int(base["revision"])
         removed_media = {
             str(x) for x in (payload.get("removedMedia") or []) if str(x or "")
         }
@@ -1194,8 +1422,9 @@ class HouseStore:
                 raise HouseNotFound(old_key)
             if bool(existing["is_deleted"]):
                 raise ValueError("cannot rename a deleted house")
-            if expected_revision is not None and int(existing["revision"]) != int(expected_revision):
-                raise RevisionConflict(old_key, int(expected_revision), int(existing["revision"]))
+            self._check_generation(old_key, existing, expected_house_uid,
+                                   expected_revision)
+            existing_uid = str(existing["house_uid"] or "")
             target = conn.execute(
                 "SELECT * FROM houses WHERE room_key=?", (new_key,)).fetchone()
             if target is not None:
@@ -1207,15 +1436,31 @@ class HouseStore:
                 fields = self._merge_fields(
                     conn, old_key, existing, fields, base, force)
             merged_media = self._merge_media(
-                conn, old_key, media, base_media, removed_media)
-            # 改号前所有媒体引用必须仍在旧目录里，避免把半上传文件搬过去。
+                conn, old_key, media, base_media, removed_media,
+                base_revision=base_revision, house_uid=existing_uid)
+            # 改号前媒体引用校验：新式 houses/ 前缀必须真实存在；
+            # 历史 h/<旧房号>/ 前缀兼容（旧 COS 对象键），有本地副本就迁到新目录，
+            # 没有本地副本则保留原 h/ 引用，至少不阻断改号。
+            media_for_move: list[dict[str, Any]] = []
             for m in merged_media:
                 key = str(m.get("objectKey") or "")
-                if not key.startswith(f"houses/{ms.safe_room_key(old_key)}/"):
-                    raise ValueError(f"media not in old room directory: {key}")
-                if self.media.house_media_path(
-                        old_key, key.split("/", 2)[2]) is None:
-                    raise ValueError(f"media file not found: {key}")
+                if key.startswith(f"houses/{ms.safe_room_key(old_key)}/"):
+                    if self.media.house_media_path(
+                            old_key, key.split("/", 2)[2]) is None:
+                        raise ValueError(f"media file not found: {key}")
+                    media_for_move.append(m)
+                    continue
+                if key.startswith(f"h/{old_key}/"):
+                    fn = key.split("/", 2)[2]
+                    local_ok = self.media.house_media_path(old_key, fn) is not None
+                    media_for_move.append({
+                        **m,
+                        "objectKey": (f"houses/{ms.safe_room_key(old_key)}/{fn}"
+                                      if local_ok else key),
+                    })
+                    continue
+                raise ValueError(f"media not in old room directory: {key}")
+            merged_media = media_for_move
             try:
                 self.media.copy_house_dir(old_key, new_key)
             except ValueError:
@@ -1256,17 +1501,51 @@ class HouseStore:
                 for idx, m in enumerate(merged_media):
                     old_obj = str(m.get("objectKey") or "")
                     fn = str(m.get("fileName") or old_obj.rsplit("/", 1)[-1])
-                    new_obj = f"houses/{ms.safe_room_key(new_key)}/{fn}"
+                    # 历史 h/ 引用没有本地文件时保持原键，避免伪造一个不存在的
+                    # houses/<新房号>/ 路径；有本地副本的已在上面改写成 houses/。
+                    new_obj = (old_obj if old_obj.startswith("h/")
+                               else f"houses/{ms.safe_room_key(new_key)}/{fn}")
                     conn.execute(
                         "INSERT INTO media_refs (room_key,object_key,file_name,kind,sort_order) "
                         "VALUES (?,?,?,?,?)",
                         (new_key, new_obj, fn, str(m.get("kind") or "image"), idx))
+                # 3.6) 改号后旧分享主动失效（用户 2026-12-01 拍板）：
+                # 单房分享整条撤销，旧 token / 旧名片地址统一 410；
+                # 合集分享只摘掉旧房号，其他房源继续可用；摘空则整条撤销。
+                share_rows = conn.execute(
+                    "SELECT id,room_key,room_keys,kind FROM share_records "
+                    "WHERE room_key=? OR room_keys LIKE ?",
+                    (old_key, f'%"{old_key}"%')).fetchall()
+                for sr in share_rows:
+                    sid = int(sr["id"])
+                    if str(sr["kind"] or "single") == "single":
+                        conn.execute(
+                            "UPDATE share_records SET revoked=1 WHERE id=?", (sid,))
+                        conn.execute("DELETE FROM share_assets WHERE share_id=?", (sid,))
+                        continue
+                    try:
+                        keys = [str(k) for k in (json.loads(sr["room_keys"] or "[]") or [])]
+                    except Exception:
+                        keys = []
+                    remaining = [k for k in keys if k != old_key]
+                    conn.execute("DELETE FROM share_visits WHERE share_id=? AND room_key=?",
+                                 (sid, old_key))
+                    if remaining:
+                        conn.execute(
+                            "UPDATE share_records SET room_keys=? WHERE id=?",
+                            (json.dumps(remaining, ensure_ascii=False), sid))
+                    else:
+                        conn.execute(
+                            "UPDATE share_records SET revoked=1, room_keys='[]' WHERE id=?",
+                            (sid,))
+                        conn.execute("DELETE FROM share_assets WHERE share_id=?", (sid,))
                 # 3.5) 旧房号墓碑：增量同步必须收到“旧号已删除”，否则客户端
                 # 会一直保留旧房号，形成僵尸。墓碑与新房源同修订号。
                 conn.execute(
                     "INSERT OR REPLACE INTO house_tombstones "
-                    "(room_key,deleted_revision,deleted_at,reason,moved_to) "
-                    "VALUES (?,?,?,?,?)", (old_key, new_rev, iso(now), "rename", new_key))
+                    "(room_key,house_uid,deleted_revision,deleted_at,reason,moved_to) "
+                    "VALUES (?,?,?,?,?,?)",
+                    (old_key, existing_uid, new_rev, iso(now), "rename", new_key))
                 conn.execute("DELETE FROM house_tombstones WHERE room_key=?", (new_key,))
                 # 4) 字段 diff + 审计 + 账本事件
                 old_values = {
@@ -1328,7 +1607,8 @@ class HouseStore:
 
     def save_media_upload(self, room_key: str, file_name: str, src, length: int,
                           kind: str = "image", sha256: str = "",
-                          allow_unknown_ext: bool = True) -> dict[str, Any]:
+                          allow_unknown_ext: bool = True,
+                          expected_house_uid: str = "") -> dict[str, Any]:
         """上传并登记媒体哈希：同房源同内容幂等去重，返回既有引用。
 
         上传仍会完整接收 body（保证 HTTP keep-alive 正常），但落盘后会比对
@@ -1340,6 +1620,10 @@ class HouseStore:
             expected_sha256=sha256)
         actual = str(outcome["sha256"])
         with self._lock:
+            existing = self._conn.execute(
+                "SELECT * FROM houses WHERE room_key=?", (room_key,)).fetchone()
+            if existing is not None:
+                self._check_generation(room_key, existing, expected_house_uid)
             row = self._conn.execute(
                 "SELECT file_name, object_key FROM media_hashes "
                 "WHERE room_key=? AND sha256=?", (room_key, actual)).fetchone()
@@ -1364,9 +1648,15 @@ class HouseStore:
             self._conn.commit()
         return {**outcome, "deduplicated": False}
 
-    def delete_media_ref_and_file(self, room_key: str, file_name: str) -> bool:
+    def delete_media_ref_and_file(self, room_key: str, file_name: str,
+                                  house_uid: str = "",
+                                  expected_revision: int | None = None,
+                                  operator: str = "未知用户",
+                                  origin_device_id: str = "") -> bool:
         """删除媒体：先提交 DB 引用/哈希删除，再删磁盘文件，避免坏引用。
 
+        删除时写入 media_deletions 墓碑并推进房源 revision；B 拿旧 base 再提交
+        同一张图时，_merge_media 会按墓碑过滤，不会把 A 已删的图并回来。
         返回是否真的删了磁盘文件（幂等：文件不存在也算成功）。
         """
         name = self.media.safe_file_name(file_name)
@@ -1374,17 +1664,49 @@ class HouseStore:
             return False
         rel = self.media.rel_house(room_key, name)
         with self._lock:
-            row = self._conn.execute(
+            conn = self._conn
+            existing = conn.execute(
+                "SELECT * FROM houses WHERE room_key=?", (room_key,)).fetchone()
+            if existing is not None:
+                self._check_generation(room_key, existing, house_uid,
+                                       expected_revision)
+            row = conn.execute(
                 "SELECT object_key FROM media_refs WHERE room_key=? AND file_name=?",
                 (room_key, name)).fetchone()
-            if row is not None:
-                self._conn.execute(
+            if row is not None and existing is not None:
+                current = self._media(conn, room_key)
+                object_key = str(row["object_key"] or "")
+                remaining = [m for m in current
+                             if str(m.get("objectKey") or "") != object_key]
+                fields = {k: existing[self._column(k)] for k in
+                          ("roomNo", "tower", "landlord", "layout", "price",
+                           "password", "remark", "status")}
+                doc = self._update(
+                    conn, existing, room_key, fields, remaining, operator,
+                    origin_device_id, now_local(), None,
+                    action="删除媒体")
+                uid = str(existing["house_uid"] or "")
+                conn.execute(
+                    "INSERT INTO media_deletions "
+                    "(room_key,object_key,house_uid,deleted_revision,deleted_at,deleted_by) "
+                    "VALUES (?,?,?,?,?,?) ON CONFLICT(room_key,object_key) DO UPDATE SET "
+                    "house_uid=excluded.house_uid, deleted_revision=excluded.deleted_revision, "
+                    "deleted_at=excluded.deleted_at, deleted_by=excluded.deleted_by",
+                    (room_key, object_key, uid, int(doc["revision"]),
+                     iso(now_local()), operator))
+                conn.execute(
+                    "DELETE FROM media_hashes WHERE room_key=? AND (file_name=? OR object_key=?)",
+                    (room_key, name, object_key))
+                conn.commit()
+            elif row is not None:
+                # 房源已不存在：只清残留引用，无法写代际墓碑。
+                conn.execute(
                     "DELETE FROM media_refs WHERE room_key=? AND object_key=?",
                     (room_key, row["object_key"]))
-            self._conn.execute(
-                "DELETE FROM media_hashes WHERE room_key=? AND (file_name=? OR object_key=?)",
-                (room_key, name, rel))
-            self._conn.commit()
+                conn.execute(
+                    "DELETE FROM media_hashes WHERE room_key=? AND (file_name=? OR object_key=?)",
+                    (room_key, name, rel))
+                conn.commit()
         # DB 已经不再引用该文件；删盘失败只会留下孤儿，由孤儿清理兜底。
         try:
             self.media.delete_house_media(room_key, name)

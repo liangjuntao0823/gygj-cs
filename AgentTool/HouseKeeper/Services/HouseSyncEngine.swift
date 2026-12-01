@@ -25,6 +25,8 @@ struct HousePullResult {
     var completedKeys: [String] = []
     var done: Int = 0
     var total: Int = 0
+    /// 本次拉取里有多少套因字段冲突被跳过；>0 时任务中心必须记失败，不能算同步成功。
+    var conflictCount: Int = 0
 
     var didChangeStore: Bool {
         changed > 0 || mediaDownloaded > 0
@@ -203,6 +205,8 @@ final class HouseSyncEngine: ObservableObject {
         var remoteHouses = list.houses
         var tombstones = list.deleted ?? []
         var topRevision = list.topRevision
+        var snapshotStable = (list.complete != false)
+            && ((list.currentTopRevision ?? list.topRevision) == list.topRevision)
         if deep {
             // b32：长按深度刷新 = 逐套再取一次权威详情，不用清单里的摘要直接落库。
             // 房源数量级很小，逐套 GET 能抓到“清单生成后又被别的设备改过”的竞态；
@@ -211,13 +215,22 @@ final class HouseSyncEngine: ObservableObject {
             for item in list.houses {
                 if let latest = try await HouseRemoteClient.shared.getHouse(item.roomKey) {
                     verified.append(latest)
-                    topRevision = max(topRevision, latest.revision)
+                    // 不要把 topRevision 推到单房最新 revision：否则会跳过清单快照之后
+                    // 其他房源落在 (top, latest] 区间的变化。下一次 since=top 会补齐。
+                    if latest.revision > list.topRevision { snapshotStable = false }
+                } else {
+                    // 清单生成后这套被删：本次不是稳定快照，禁止按 remoteHouses 做孤儿 prune。
+                    snapshotStable = false
                 }
             }
             remoteHouses = verified
             tombstones = []  // 全量逐套 GET 已覆盖删除：404 的房不在 verified 里
         }
         let fullSnapshot = needFull || deep
+        if fullSnapshot, let total = list.total, remoteHouses.count != total {
+            // 翻页期间有人新增/删除，或服务端返回不完整；本轮不 prune，下一轮会按 revision 补齐。
+            snapshotStable = false
+        }
         // b54：一套房一套房地跑——当前房元数据落库后，立刻补齐这套房缺的媒体，
         // 再进入下一套。任务中心只在“这套房的账本+媒体都处理完”时 +1，
         // 所以任务 100% 一定等于本次清单里的房全部完成；房源卡片只显示当前这套房的媒体进度。
@@ -230,6 +243,7 @@ final class HouseSyncEngine: ObservableObject {
         var mediaTotal = 0
         var mediaDownloaded = 0
         var mediaFailed = 0
+        var conflictCount = 0
         var firstMediaTaskID: UUID?
         func pauseRequested() -> Bool {
             guard let taskID else { return false }
@@ -240,7 +254,7 @@ final class HouseSyncEngine: ObservableObject {
                             mediaDownloaded: mediaDownloaded, mediaFailed: mediaFailed,
                             mediaTaskID: firstMediaTaskID, details: details,
                             paused: true, completedKeys: Array(completedKeys).sorted(),
-                            done: done, total: total)
+                            done: done, total: total, conflictCount: conflictCount)
         }
         // 墓碑先逐条处理，每处理一条也算完成一套（没有卡片进度）。
         for t in tombstones {
@@ -260,6 +274,14 @@ final class HouseSyncEngine: ObservableObject {
         }
         for r in remoteHouses {
             if completedKeys.contains(r.roomKey) {
+                onHouseProgress?(done, total, r.roomKey)
+                continue
+            }
+            if HouseConflictStore.has(r.roomKey) {
+                // 用户还没选“覆盖/放弃”，本机内容不能被服务器值盖掉；
+                // 这套不算完成，任务中心最后按 conflictCount 报失败。
+                conflictCount += 1
+                details.append("\(r.roomKey)：字段冲突待处理，本次未覆盖本机")
                 onHouseProgress?(done, total, r.roomKey)
                 continue
             }
@@ -307,8 +329,12 @@ final class HouseSyncEngine: ObservableObject {
         }
         if pauseRequested() { return pausedResult() }
         if fullSnapshot {
-            changed += try pruneLocalOrphans(remoteKeys: Set(remoteHouses.map { $0.roomKey }),
-                                             context: context)
+            if snapshotStable {
+                changed += try pruneLocalOrphans(remoteKeys: Set(remoteHouses.map { $0.roomKey }),
+                                                 context: context)
+            } else {
+                details.append("服务器快照在同步期间发生变化或未翻完，本轮跳过本机孤儿清理")
+            }
         }
         setTop(topRevision)
         defaults.set(true, forKey: incrementalReadyKey)
@@ -320,12 +346,16 @@ final class HouseSyncEngine: ObservableObject {
                                mediaFailed: mediaFailed,
                                mediaTaskID: firstMediaTaskID, details: details,
                                paused: false, completedKeys: Array(completedKeys).sorted(),
-                               done: done, total: total)
+                               done: done, total: total, conflictCount: conflictCount)
     }
 
     /// 手动总刷新前先算服务器变化，供确认框列出“新增/修改/删除”套数。
     func preview(context: ModelContext) async throws -> HouseChangePreview {
         let list = try await HouseRemoteClient.shared.listHouses(since: nil)
+        guard list.complete != false,
+              (list.currentTopRevision ?? list.topRevision) == list.topRevision else {
+            throw HouseAPIError(message: "服务器清单在读取期间发生变化或未翻完，请稍后重试")
+        }
         let locals = (try? context.fetch(FetchDescriptor<House>())) ?? []
         var localByKey: [String: House] = [:]
         for h in locals { localByKey[h.mediaRoomKey] = h }
@@ -502,6 +532,8 @@ final class HouseSyncEngine: ObservableObject {
         // 本机有还没推上去的改动：服务器清单不能直接盖回来，否则弱网/冲突时
         // 用户刚改的租金、状态、媒体会被下一次自动对账静默回滚。
         let pendingKeys = HousePendingRegistry.keys()
+        // 字段冲突破用户明确选择前，自动同步不能把服务器值盖回本机。
+        let conflictKeys = HouseConflictStore.keys()
         // 改号冲突未处理：本机是 newKey，服务器仍返回 oldKey。若再按 oldKey 建一条，
         // 就是两套重复房源；这里只跳过“本机确实存在对应新记录”的旧 key。
         let pendingRenameOlds = Set(HousePendingRenameStore.all().compactMap { entry in
@@ -531,6 +563,12 @@ final class HouseSyncEngine: ObservableObject {
             // 不能把用户刚改的新房也删掉；保留待处理状态，由冲突弹窗决定。
             if pendingRenameOlds.contains(oldKey) { continue }
             if let local = byKey[oldKey] {
+                // 墓碑也带代际：旧代际的删除墓碑不能删掉同房号重录后的新房源。
+                if let tombUid = t.houseUid, !tombUid.isEmpty,
+                   let localUid = local.houseUid, !localUid.isEmpty,
+                   tombUid != localUid {
+                    continue
+                }
                 if pendingKeys.contains(oldKey) {
                     // 本机还有未上传改动：服务器已删，保留本地并标记“服务器已删除”，
                     // 交由详情页让用户决定彻底删除/重新上传，不能静默丢改动。
@@ -557,6 +595,7 @@ final class HouseSyncEngine: ObservableObject {
             // 仅对真正会落到本机的房启动卡片进度；跳过本机隐藏/待补传的房。
             let shouldApply = !HouseLocalDeletionStore.contains(r.roomKey)
                 && !pendingKeys.contains(r.roomKey)
+                && !conflictKeys.contains(r.roomKey)
                 && !pendingRenameOlds.contains(r.roomKey)
             let cardToken: Int? = (showCardProgress && shouldApply)
                 ? HouseSyncProgress.shared.begin(
@@ -576,7 +615,8 @@ final class HouseSyncEngine: ObservableObject {
             }
             // 服务器又出现了这套房：清除“服务器已删除”标记。
             HouseServerMissingStore.remove(r.roomKey)
-            if pendingKeys.contains(r.roomKey) || pendingRenameOlds.contains(r.roomKey) {
+            if pendingKeys.contains(r.roomKey) || conflictKeys.contains(r.roomKey)
+                || pendingRenameOlds.contains(r.roomKey) {
                 await settleProgress(token: cardToken, key: r.roomKey, applied: false)
                 continue
             }
@@ -589,6 +629,7 @@ final class HouseSyncEngine: ObservableObject {
             // 房号：去掉座号前缀存纯房号，座号由 tower 决定
             target.roomNo = pureRoomNo(r.roomNo, tower: r.tower)
             target.tower = r.tower
+            if let uid = r.houseUid, !uid.isEmpty { target.houseUid = uid }
             target.landlord = r.landlord
             target.layout = r.layout
             target.price = r.price
@@ -624,11 +665,8 @@ final class HouseSyncEngine: ObservableObject {
         if !unreadKeys.isEmpty {
             UnreadCloudHouseStore.mark(unreadKeys)
         }
-        // 服务器已硬删的本地孤儿：曾同步过（revMap 有记录）但全量清单已不含 → 物理删除本地记录。
-        let remoteKeys = Set(remoteHouses.map { $0.roomKey })
-        if fullSnapshot {
-            changed += try pruneLocalOrphans(remoteKeys: remoteKeys, context: context)
-        }
+        // 全量孤儿清理由 pull 在确认“快照完整且未漂移”后统一做；
+        // applyRemote 不再自己 prune，避免绕过 snapshot 完整性保护。
         try context.save()
         return changed
     }
@@ -644,12 +682,13 @@ final class HouseSyncEngine: ObservableObject {
             if remoteKeys.isEmpty {
                 throw HouseAPIError(message: "服务器返回空房源清单，已保护本机房源，请稍后重试")
             }
-            if syncedHouses.count >= 5 && remoteKeys.count * 2 < syncedHouses.count {
+            if syncedHouses.count >= 5 && remoteKeys.count * 10 < syncedHouses.count * 7 {
                 throw HouseAPIError(message: "服务器清单仅 \(remoteKeys.count)/\(syncedHouses.count) 套，疑似不完整，已停止清理本机")
             }
         }
         var changed = 0
         let pendingKeys = HousePendingRegistry.keys()
+        let conflictKeys = HouseConflictStore.keys()
         // 服务器已经不存在这套房（被其他设备双端删除）时，清掉本地“隐藏”墓碑；
         // 否则以后服务器重新收录同房号，会被旧墓碑永久挡住。
         for key in HouseLocalDeletionStore.keys() where !remoteKeys.contains(key) {
@@ -664,6 +703,7 @@ final class HouseSyncEngine: ObservableObject {
                 if revMap[key] != nil { HouseServerMissingStore.mark(key) }
                 continue
             }
+            if conflictKeys.contains(key) { continue }
             if revMap[key] != nil {
                 context.delete(h)
                 removeServerRevision(forKey: key)
@@ -735,17 +775,24 @@ final class HouseSyncEngine: ObservableObject {
         }()
         let mediaPayload = mediaArray(house, roomKey: uploadRoomKey, onlyNames: effectiveNames)
         let base = HouseBaseSnapshotStore.load(uploadRoomKey)
+        // 代际 UID：新房由 House.init 生成；老库/老快照没有就沿用 base 的 uid。
+        // 绝不能在这里给“老库已有服务器 revision、却没 uid”的记录临时编一个 uid：
+        // 服务器会把它当成上一代旧页面直接 409。没有 uid 时先不带，用 revision CAS
+        // 或同房号合并迁移一次，成功后服务器回写的 uid 再落本地。
+        let houseUid = house.houseUid ?? base?.houseUid
+        if let houseUid { house.houseUid = houseUid }
         let currentKeys = Set(mediaPayload.compactMap { $0["objectKey"] as? String })
         let removedKeys = (base?.mediaKeys ?? []).filter { !currentKeys.contains($0) }
         let payload = HouseSyncPayload(
-            roomKey: newRoomKey, roomNo: house.roomNo, tower: house.tower,
+            roomKey: newRoomKey, houseUid: houseUid,
+            roomNo: house.roomNo, tower: house.tower,
             landlord: house.landlord, layout: house.layout, price: house.price,
             password: house.password, remark: house.remark,
             status: house.statusRaw, media: mediaPayload,
             base: base?.fields, baseMedia: base?.mediaKeys,
             removedMedia: removedKeys,
             changedFields: changedFields.map { Array($0).sorted() },
-            force: force)
+            force: force, baseRevision: base?.revision ?? revMap[uploadRoomKey])
         let expected = revMap[uploadRoomKey]
         // 新增/本机从未拿到服务器修订号：按“创建”提交，服务器已同房号时直接拒绝，
         // 不能把别人的房源当成本机旧版本覆盖掉。
@@ -758,7 +805,8 @@ final class HouseSyncEngine: ObservableObject {
                     expectedRevision: expected)
             } else {
                 remote = try await HouseRemoteClient.shared.upsert(
-                    payload, expectedRevision: expected, createOnly: createOnly)
+                    payload, expectedRevision: expected, createOnly: createOnly,
+                    mergeDuplicate: createOnly)
             }
         } catch let error as HouseAPIError where error.fieldConflict {
             if uploadRoomKey != newRoomKey {
@@ -777,6 +825,20 @@ final class HouseSyncEngine: ObservableObject {
                 title: "有字段被其他设备改过",
                 body: "\(newRoomKey) 本次未上传：\(lines.isEmpty ? "同字段冲突" : lines)",
                 silent: true)
+            // 冲突落盘：在用户选“仍然覆盖”或“放弃本机”之前，自动同步必须跳过这套房；
+            // 不能只 clearPending 后让下一次拉取把服务器值静默盖掉本机内容。
+            HouseConflictStore.save(roomKey: newRoomKey, houseUid: houseUid,
+                                    conflicts: error.fieldConflicts,
+                                    changedFields: Array(changedFields ?? []).sorted())
+            HousePendingUploader.shared.clearPending(newRoomKey)
+            throw error
+        } catch let error as HouseAPIError where error.staleHouse {
+            // 旧页面（同一房号的上一代）不能再改当前新房源。保留本机旧记录，
+            // 标记当前服务器已有另一条，交由详情页刷新/彻底删除本机，绝不误删新房。
+            HousePendingUploader.shared.clearPending(newRoomKey)
+            HouseServerMissingStore.mark(newRoomKey)
+            BackupLogStore.log(category: "房源", action: "代际冲突", result: "冲突",
+                               detail: error.message, room: newRoomKey, cloud: true)
             throw error
         } catch let error as HouseAPIError where error.revisionConflict {
             // 冲突后先拉一次服务器当前 revision 更新本地基线；本次仍抛给调用方提示/保留本机改动。
@@ -811,6 +873,7 @@ final class HouseSyncEngine: ObservableObject {
             HouseMediaUploadQueue.moveRoom(from: uploadRoomKey, to: newRoomKey)
             HouseMediaNameMap.moveRoom(from: uploadRoomKey, to: newRoomKey)
             HousePendingRegistry.moveRoom(from: uploadRoomKey, to: newRoomKey)
+            HouseConflictStore.moveRoom(from: uploadRoomKey, to: newRoomKey)
             HouseLocalDeletionStore.remove(uploadRoomKey)
             UnreadCloudHouseStore.clear(uploadRoomKey)
             removeServerRevision(forKey: uploadRoomKey)
@@ -820,7 +883,9 @@ final class HouseSyncEngine: ObservableObject {
         }
         setServerRevision(remote.revision, forKey: newRoomKey)
         setTop(max(topRevision, remote.revision))
+        house.houseUid = remote.houseUid ?? house.houseUid
         HouseBaseSnapshotStore.save(remote)
+        HouseConflictStore.remove(newRoomKey)
         HouseServerMissingStore.remove(newRoomKey)
         return remote
     }
@@ -841,7 +906,7 @@ final class HouseSyncEngine: ObservableObject {
                 : Set(house.mediaItems.map { $0.fileName }).subtracting(pendingNames)
             let mediaPayload = mediaArray(house, roomKey: roomKey, onlyNames: allowed)
             payloads.append(HouseSyncPayload(
-                roomKey: roomKey, roomNo: house.roomNo, tower: house.tower,
+                roomKey: roomKey, houseUid: house.houseUid, roomNo: house.roomNo, tower: house.tower,
                 landlord: house.landlord, layout: house.layout, price: house.price,
                 password: house.password, remark: house.remark,
                 status: house.statusRaw, media: mediaPayload,
@@ -850,10 +915,14 @@ final class HouseSyncEngine: ObservableObject {
         let outcomes = try await HouseRemoteClient.shared.upsertBatch(
             payloads,
             expectedRevisions: Array(repeating: nil, count: payloads.count),
-            createOnly: Array(repeating: true, count: payloads.count))
+            createOnly: Array(repeating: true, count: payloads.count),
+            mergeDuplicate: true)
         var failures: [String: Error] = [:]
         for outcome in outcomes {
             if let remote = outcome.house {
+                if let source = houses.first(where: { $0.mediaRoomKey == outcome.roomKey }) {
+                    source.houseUid = remote.houseUid ?? source.houseUid
+                }
                 setServerRevision(remote.revision, forKey: outcome.roomKey)
                 setTop(max(topRevision, remote.revision))
                 HouseBaseSnapshotStore.save(remote)
@@ -910,15 +979,28 @@ final class HouseSyncEngine: ObservableObject {
         let roomKey = house.mediaRoomKey
         // 改号冲突未处理时服务器还是旧 key；删本机新房号必须删掉真正的服务端记录。
         let remoteKey = HousePendingRenameStore.alias(for: roomKey) ?? roomKey
-        try await HouseRemoteClient.shared.delete(remoteKey)
+        let uid = house.houseUid ?? HouseBaseSnapshotStore.load(remoteKey)?.houseUid
+        let revision = revMap[remoteKey]
+        do {
+            try await HouseRemoteClient.shared.delete(remoteKey, houseUid: uid,
+                                                      expectedRevision: revision)
+        } catch let error as HouseAPIError where error.staleHouse {
+            // 同房号已经重录成新一代：旧页面删不得，清掉本机待删状态但保留记录。
+            HousePendingUploader.shared.clearPending(roomKey)
+            HouseServerMissingStore.mark(roomKey)
+            throw error
+        }
         HousePendingRenameStore.clear(newKey: roomKey)
+        HouseConflictStore.remove(roomKey)
     }
 
     func pushRestore(_ house: House) async throws {
         let roomKey = house.mediaRoomKey
-        let remote = try await HouseRemoteClient.shared.restore(roomKey)
+        let remote = try await HouseRemoteClient.shared.restore(
+            roomKey, houseUid: house.houseUid, expectedRevision: revMap[roomKey])
         house.isDeleted = false
         house.deletedAt = nil
+        house.houseUid = remote.houseUid ?? house.houseUid
         setServerRevision(remote.revision, forKey: roomKey)
         setTop(max(topRevision, remote.revision))
     }

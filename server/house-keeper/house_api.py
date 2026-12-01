@@ -1017,7 +1017,8 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
                     # SHA-256 用于同房源幂等/去重；客户端重试不会产生第二份实体。
                     saved = store.save_media_upload(
                         room_key, file_name, handler.rfile, length,
-                        kind=kind, sha256=sha_header, allow_unknown_ext=True)
+                        kind=kind, sha256=sha_header, allow_unknown_ext=True,
+                        expected_house_uid=(handler.headers.get("X-House-UID") or ""))
                 except ValueError as e:
                     print(f"[media] fail room={room_key!r} file={file_name!r} kind={kind!r} length={length} error={e!r}", flush=True)
                     # 出错时请求体可能仍未读完，关闭连接，避免 Bad request version 噪声
@@ -1038,7 +1039,21 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
             if len(segs) == 2 and method == "DELETE":
                 room_key, file_name = segs[0], segs[1]
                 # 先删 DB 引用/哈希，再删磁盘文件；中间失败也不会留下“账本指向已删文件”。
-                store.delete_media_ref_and_file(room_key, file_name)
+                body = handler._read_json() or {}
+                try:
+                    store.delete_media_ref_and_file(
+                        room_key, file_name,
+                        house_uid=str(body.get("houseUid") or ""),
+                        expected_revision=(int(body["expectedRevision"])
+                                           if isinstance(body.get("expectedRevision"), int) else None),
+                        operator=str(body.get("operator") or "未知用户"),
+                        origin_device_id=str(body.get("originDeviceId") or ""))
+                except Exception as e:
+                    if "StaleHouse" in type(e).__name__:
+                        return send(409, {"ok": False, "error": "stale_house",
+                                          "detail": "房源已被重新收录，旧媒体删除请求已拒绝",
+                                          "house": getattr(e, "existing", None) or None})
+                    raise
                 return send(200, {"ok": True, "deleted": file_name})
             return send(405, {"ok": False, "error": "method_not_allowed"})
 
@@ -1165,10 +1180,16 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
                 page_size = 0
             page_size = max(1, min(500, page_size or 200))
             offset = (page - 1) * page_size
-            payload = store.list_houses(since=since, include_deleted=include_deleted,
-                                        offset=offset, limit=page_size, until=until,
-                                        deleted_only=deleted_only,
-                                        deleted_offset=deleted_offset)
+            try:
+                payload = store.list_houses(since=since, include_deleted=include_deleted,
+                                            offset=offset, limit=page_size, until=until,
+                                            deleted_only=deleted_only,
+                                            deleted_offset=deleted_offset,
+                                            cursor=q.get("cursor") or None)
+            except ValueError:
+                # 坏游标/坏参数是客户端问题，不能冒成 500；让客户端清游标重拉第一页。
+                return send(400, {"ok": False, "error": "bad_cursor",
+                                  "detail": "分页游标无效，请重新从第一页拉取"})
             envelope = {"ok": True, **payload}
             # ETag 必须基于稳定内容；serverTime 每次请求都变，不能参与摘要。
             canonical = {k: v for k, v in envelope.items() if k != "serverTime"}
@@ -1208,13 +1229,23 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
                         it, operator=operator, origin_device_id=origin,
                         expected_revision=expected,
                         create_only=bool(it.get("createOnly") or body.get("createOnly")),
-                        force=bool(it.get("force") or body.get("force")))
+                        force=bool(it.get("force") or body.get("force")),
+                        merge_duplicate=bool(it.get("mergeDuplicate", body.get("mergeDuplicate"))))
                     # 带回完整权威 doc，客户端一次请求即拿到服务器回写的 revision/
                     # 时间戳/媒体，无需再 getObject，单条与 batch 结构一致
                     results.append({"ok": True, "roomKey": doc["roomKey"],
-                                    "revision": doc["revision"], "house": doc})
+                                    "revision": doc["revision"], "house": doc,
+                                    "mergedDuplicate": bool(doc.get("mergedDuplicate"))})
                 except Exception as e:  # 冲突等回传错误码，客户端刷新重试
                     name = type(e).__name__
+                    if "StaleHouse" in name:
+                        code = "stale_house"
+                        detail = "这条房源已在其他设备删除并重新收录，旧页面不能覆盖新房"
+                        results.append({"ok": False, "error": code, "detail": detail,
+                                        "house": getattr(e, "existing", None) or None,
+                                        "expectedHouseUid": getattr(e, "expected_uid", ""),
+                                        "actualHouseUid": getattr(e, "actual_uid", "")})
+                        continue
                     if "DuplicateHouse" in name:
                         code = "duplicate_room"
                         detail = f"房号 {it.get('roomKey') or ''} 已存在，同一座同一房号不能重复添加"
@@ -1256,12 +1287,17 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
                     expected_revision=(int(body["expectedRevision"])
                                        if isinstance(body.get("expectedRevision"), int) else None),
                     notify_scope=str(body.get("notifyScope") or "all"),
-                    notify_user_token=str(body.get("notifyUserToken") or ""))
+                    notify_user_token=str(body.get("notifyUserToken") or ""),
+                    expected_house_uid=str(body.get("houseUid") or ""))
                 _spawn_deliver(store, hub)
                 return send(200, {"ok": True, "roomKey": doc["roomKey"],
                                   "revision": doc["revision"], "house": doc})
             except Exception as e:
                 name = type(e).__name__
+                if "StaleHouse" in name:
+                    return send(409, {"ok": False, "error": "stale_house",
+                                      "detail": "房源已在其他设备删除并重新收录",
+                                      "house": getattr(e, "existing", None) or None})
                 if "DuplicateHouse" in name:
                     return send(409, {"ok": False, "error": "duplicate_room",
                                       "detail": f"房号 {body.get('roomKey') or ''} 已存在"})
@@ -1290,7 +1326,18 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
             operator = str(body.get("operator") or "未知用户")
             origin = str(body.get("originDeviceId") or "")
             # 硬删：服务器库与本地一并移除，不进回收站；COS 媒体实体本轮保留不动
-            doc = store.hard_delete(segs[0], operator, origin)
+            try:
+                doc = store.hard_delete(
+                    segs[0], operator, origin,
+                    expected_house_uid=str(body.get("houseUid") or ""),
+                    expected_revision=(int(body["expectedRevision"])
+                                       if isinstance(body.get("expectedRevision"), int) else None))
+            except Exception as e:
+                if "StaleHouse" in type(e).__name__:
+                    return send(409, {"ok": False, "error": "stale_house",
+                                      "detail": "房源已在其他设备删除并重新收录，旧删除请求已拒绝",
+                                      "house": getattr(e, "existing", None) or None})
+                raise
             _spawn_deliver(store, hub)
             return send(200, {"ok": True, **doc})
 
@@ -1300,7 +1347,18 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
             body = handler._read_json() or {}
             operator = str(body.get("operator") or "未知用户")
             origin = str(body.get("originDeviceId") or "")
-            doc = store.set_deleted(segs[0], False, operator, origin)
+            try:
+                doc = store.set_deleted(
+                    segs[0], False, operator, origin,
+                    expected_house_uid=str(body.get("houseUid") or ""),
+                    expected_revision=(int(body["expectedRevision"])
+                                       if isinstance(body.get("expectedRevision"), int) else None))
+            except Exception as e:
+                if "StaleHouse" in type(e).__name__:
+                    return send(409, {"ok": False, "error": "stale_house",
+                                      "detail": "房源已被重新收录，旧恢复请求已拒绝",
+                                      "house": getattr(e, "existing", None) or None})
+                raise
             _spawn_deliver(store, hub)
             return send(200, {"ok": True, **doc})
 
@@ -1321,7 +1379,9 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
                 if not isinstance(ev, dict):
                     continue
                 try:
-                    res = store.append_ledger_event(segs[0], ev, operator=operator)
+                    res = store.append_ledger_event(
+                        segs[0], ev, operator=operator,
+                        expected_house_uid=str(body.get("houseUid") or ""))
                     results.append({"ok": True, **res})
                 except Exception as e:
                     results.append({"ok": False, "error": "bad_request",

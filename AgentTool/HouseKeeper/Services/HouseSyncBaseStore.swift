@@ -24,6 +24,8 @@ struct HouseBaseSnapshot: Codable {
     var status: String
     var mediaKeys: [String]
     var revision: Int
+    /// 这份 base 对应的服务器房源代际；旧快照没有此字段 → nil。
+    var houseUid: String?
 
     #if !APP_EXTENSION
     init(remote: RemoteHouse) {
@@ -37,6 +39,7 @@ struct HouseBaseSnapshot: Codable {
         status = remote.status
         mediaKeys = (remote.media ?? []).map { $0.objectKey }
         revision = remote.revision
+        houseUid = remote.houseUid
     }
     #endif
 
@@ -74,6 +77,79 @@ enum HouseBaseSnapshotStore {
         SharedBridge.defaults.removeObject(forKey: key(roomKey))
     }
 }
+
+// MARK: - 字段冲突持久状态（v2.66 双账号同步修复）
+
+#if !APP_EXTENSION
+/// 字段冲突不能只弹一次窗、然后 clearPending：下一次自动拉取会用服务器值
+/// 把本机内容静默盖掉，用户以为“已保留”，实际已经丢了。这里把冲突落盘，
+/// 在用户明确选择“仍然覆盖”或“放弃本机”之前，自动同步必须跳过这套房。
+struct HouseConflictRecord: Codable {
+    let roomKey: String
+    let houseUid: String?
+    let conflicts: [HouseFieldConflict]
+    let changedFields: [String]
+    let createdAt: TimeInterval
+}
+
+enum HouseConflictStore {
+    static let didChange = Notification.Name("house.conflictStore.didChange")
+
+    private static var defaults: UserDefaults { SharedBridge.defaults }
+    private static var userKey: String { CloudUser.safeName }
+    private static func key(_ roomKey: String) -> String {
+        "house.fieldConflict.v1.\(userKey).\(roomKey)"
+    }
+
+    static func save(roomKey: String, houseUid: String?,
+                     conflicts: [HouseFieldConflict],
+                     changedFields: [String]) {
+        guard !roomKey.isEmpty, !conflicts.isEmpty else { return }
+        let record = HouseConflictRecord(roomKey: roomKey, houseUid: houseUid,
+                                         conflicts: conflicts,
+                                         changedFields: changedFields,
+                                         createdAt: Date().timeIntervalSince1970)
+        if let data = try? JSONEncoder().encode(record) {
+            defaults.set(data, forKey: key(roomKey))
+            NotificationCenter.default.post(name: didChange, object: roomKey)
+        }
+    }
+
+    static func load(_ roomKey: String) -> HouseConflictRecord? {
+        guard let data = defaults.data(forKey: key(roomKey)) else { return nil }
+        return try? JSONDecoder().decode(HouseConflictRecord.self, from: data)
+    }
+
+    static func has(_ roomKey: String) -> Bool { load(roomKey) != nil }
+
+    static func keys() -> Set<String> {
+        var out = Set<String>()
+        let prefix = "house.fieldConflict.v1.\(userKey)."
+        for k in defaults.dictionaryRepresentation().keys where k.hasPrefix(prefix) {
+            out.insert(String(k.dropFirst(prefix.count)))
+        }
+        return out
+    }
+
+    static func remove(_ roomKey: String) {
+        defaults.removeObject(forKey: key(roomKey))
+        NotificationCenter.default.post(name: didChange, object: roomKey)
+    }
+
+    static func moveRoom(from oldKey: String, to newKey: String) {
+        guard oldKey != newKey, let rec = load(oldKey) else { return }
+        let moved = HouseConflictRecord(roomKey: newKey, houseUid: rec.houseUid,
+                                        conflicts: rec.conflicts,
+                                        changedFields: rec.changedFields,
+                                        createdAt: rec.createdAt)
+        if let data = try? JSONEncoder().encode(moved) {
+            defaults.set(data, forKey: key(newKey))
+        }
+        defaults.removeObject(forKey: key(oldKey))
+        NotificationCenter.default.post(name: didChange, object: newKey)
+    }
+}
+#endif
 
 // MARK: - 服务器媒体名 ↔ 本地文件名映射
 
