@@ -91,6 +91,8 @@ struct HouseListView: View {
     @State private var deleteDone = 0
     @State private var deleteTotal = 0
     @State private var deleteCurrentRoom = ""
+    // b68：列表左滑改状态也走同一条「修改房源」任务，期间提示不要退出
+    @State private var isUpdatingStatus = false
     /// v2.24：只看无媒体 = 沙盒 media/<房号>/ 目录里实际没有媒体文件（与卡片「无实拍图」同口径）
     @State private var noMediaKeys: Set<String> = []
     @State private var showShareModeAlert = false
@@ -1097,6 +1099,21 @@ struct HouseListView: View {
         }
         // v2.24：云端删除进度 / 失败重试浮层（居中，成功自动消失）
         .overlay { deleteOverlayCard }
+        .overlay {
+            if isUpdatingStatus {
+                ZStack {
+                    Color.black.opacity(0.28).ignoresSafeArea()
+                    VStack(spacing: 10) {
+                        ProgressView().tint(.white)
+                        Text("正在保存状态…").font(.footnote).foregroundColor(.white)
+                        Text("请勿退出 App").font(.caption2.weight(.medium)).foregroundColor(.orange)
+                    }
+                    .padding(20)
+                    .background(Color.black.opacity(0.72))
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                }
+            }
+        }
         // v2.17：轻提示（底部胶囊，2.6 秒自动消失，不挡列表、不需要点「好」）
         .overlay(alignment: .bottom) {
             if let t = saveToast {
@@ -1358,19 +1375,103 @@ struct HouseListView: View {
     /// 默认列表筛选口径为「待租」，切换为已租后该房源从当前列表消失；已租筛选下左滑可一键改回待租。
     /// v1.19：切换时刷新最后更新时间，并把新状态同步到云端账本（共享房源）。
     private func toggleHouseStatus(_ house: House) {
+        Task { await guardedToggleHouseStatus(house) }
+    }
+
+    /// b68：列表左滑改状态与详情页/编辑页同一口径：
+    /// 服务端模式先实测带宽，弱网/断网不落本机；改完只挂一条「修改房源」任务，账本并入同一条。
+    @MainActor
+    private func guardedToggleHouseStatus(_ house: House) async {
         let oldStatus = house.status
+        let newStatus: HouseStatus = oldStatus == .rented ? .available : .rented
+        if HouseServerMode.ready {
+            guard let sample = await HouseRemoteClient.shared.probeNetworkSpeed() else {
+                infoMessage = "网络连不通或服务器没响应。等网络恢复后再改状态，本次不会存本机。"
+                showInfoAlert = true
+                return
+            }
+            let kb = max(1, UserDefaults.standard.object(forKey: "house.weakBandwidthKBps.v1") as? Double ?? 10)
+            let limit = kb * 1024
+            if sample.downBytesPerSecond < limit && sample.upBytesPerSecond < limit {
+                let down = String(format: "%.0f", sample.downBytesPerSecond / 1024)
+                let up = String(format: "%.0f", sample.upBytesPerSecond / 1024)
+                infoMessage = "当前网速太慢（下行约 \(down) KB/s，上行约 \(up) KB/s）。等网络恢复后再改状态，本次不会存本机。"
+                showInfoAlert = true
+                return
+            }
+        }
         let roomKey = house.mediaRoomKey
-        house.status = (house.status == .rented) ? .available : .rented
+        isUpdatingStatus = true
+        house.status = newStatus
         house.lastUpdatedAt = Date()
         try? HouseRepository.shared.save()
-        // v2.45：账本事件
-        HouseLedgerStore.append(
+        LocalHouseLedger.save(house)
+        let ev = HouseLedgerStore.append(
             roomKey: roomKey,
             action: "切换状态",
-            fieldChanges: [HouseLedgerFieldChange(field: "状态", oldValue: oldStatus.label, newValue: house.status.label)],
-            writeOpLog: false)
-        pushHouseToCloud(house, action: "切换状态", changeText: "状态：\(oldStatus.label) → \(house.status.label)")
+            fieldChanges: [HouseLedgerFieldChange(field: "状态", oldValue: oldStatus.label, newValue: newStatus.label)],
+            writeOpLog: false,
+            syncNow: false)
         NotificationCenter.default.post(name: Self.houseStoreChanged, object: nil)
+        let statusDetail = "状态改为\(newStatus.label)"
+        guard HouseServerMode.ready else {
+            isUpdatingStatus = false
+            return
+        }
+        let taskID = SyncTaskCenter.shared.begin(
+            kind: .pushUp,
+            title: "修改房源",
+            roomKeys: [roomKey],
+            total: 1,
+            note: "准备保存",
+            subject: "\(house.layout) · \(house.price)元 · \(house.landlord)",
+            detail: statusDetail,
+            isHouseUpload: true,
+            rollback: HouseUploadRollback(
+                scene: .plainEdit,
+                roomKey: roomKey,
+                before: HouseUploadBeforeSnapshot(
+                    roomNo: house.roomNo, tower: house.tower,
+                    landlord: house.landlord, layout: house.layout,
+                    price: house.price, password: house.password,
+                    remark: house.remark,
+                    statusRaw: oldStatus == .rented ? "rented" : "available"),
+                added: [], removed: [], ledgerEventIds: [ev.id],
+                stashID: nil),
+            source: "本机房源状态")
+        do {
+            _ = try await HouseRepository.shared.push(house, changedFields: ["status"])
+            let ledger = await HouseLedgerStore.syncPending(
+                roomKey: roomKey, existingTaskID: taskID, reportProgress: false)
+            isUpdatingStatus = false
+            if !ledger.success {
+                SyncTaskCenter.shared.finish(
+                    id: taskID, success: false,
+                    failure: "状态已保存，账本没传完，点重试继续",
+                    result: "本机已保存；服务器账本未更新")
+                return
+            }
+            SyncTaskCenter.shared.finish(
+                id: taskID, success: true,
+                note: "已保存到服务器", result: statusDetail)
+            BackupLogStore.log(category: "房源", action: "修改房源", result: "成功",
+                               detail: statusDetail, room: roomKey, cloud: true)
+            HouseActionNotifier.shared.send(
+                key: "status.\(roomKey)",
+                title: "状态已同步",
+                body: "\(house.displayRoomNo) 已改为\(newStatus.label)，服务器已更新")
+        } catch {
+            isUpdatingStatus = false
+            SyncTaskCenter.shared.finish(
+                id: taskID, success: false,
+                failure: "状态没同步上：\(error.localizedDescription)，点重试继续",
+                result: "本机已保存；服务器未更新")
+            HouseActionNotifier.shared.send(
+                key: "statusfail.\(roomKey)",
+                title: "状态同步失败",
+                body: "\(house.displayRoomNo) 已改本机，服务器没同步上：\(error.localizedDescription)",
+                silent: true)
+        }
     }
 
     // MARK: - v1.19 云端房源同步（共享房源）

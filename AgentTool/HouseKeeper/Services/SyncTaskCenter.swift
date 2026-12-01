@@ -1233,7 +1233,9 @@ final class TaskRetryPerformer {
                 return
             }
             // 文件全传上后，按本地记录重推服务器房源（带上媒体引用数组），清单与旧账本镜像不再补写
-            var note = "已补传 \(files.count) 个媒体"
+            var note = (files.isEmpty && removedRefs.isEmpty)
+                ? "已保存到服务器"
+                : "已补传 \(files.count) 个媒体"
             if deleted > 0 { note += "，清理旧媒体 \(deleted) 个" }
             var ledgerWritten = false
             if let ctx = houseContext {
@@ -1257,10 +1259,14 @@ final class TaskRetryPerformer {
                     }
                 }
             }
-            // v2.60：重试成功只写一条最终日志
+            // v2.60：重试成功只写一条最终日志；纯字段/状态任务没有媒体，沿用原任务内容，
+            // 不写“补传 0 个媒体”这种内部话术。
             let action = retryLogAction(for: item)
+            let logDetail = (files.isEmpty && removedRefs.isEmpty)
+                ? (item.detail ?? note)
+                : HouseMediaLogFormat.retryDetail(fileCount: files.count, ledgerWritten: ledgerWritten)
             BackupLogStore.log(category: "房源", action: action, result: "成功",
-                              detail: HouseMediaLogFormat.retryDetail(fileCount: files.count, ledgerWritten: ledgerWritten),
+                              detail: logDetail,
                               room: roomKey, cloud: true)
             completion(.success(note: note))
         } else {
@@ -1365,6 +1371,14 @@ final class TaskRetryPerformer {
             do {
                 let remote = try await HouseRepository.shared.push(house)
                 house.cloudStatus = .both
+                // b68：纯字段/状态任务也可能带账本（syncNow:false 并入本任务），
+                // 重试上行后必须把同一任务里的待传账本一起补上，不能只推房源就报成功。
+                let ledger = await HouseLedgerStore.syncPending(
+                    roomKey: remote.roomKey, existingTaskID: item.id, reportProgress: false)
+                if !ledger.success {
+                    failures.append("\(key)（账本未传完）")
+                    continue
+                }
                 // b29：把原“待同步”日志就地收口成成功，并带上具体改动；
                 // 任务中心不再另写一条通用成功日志。
                 HouseRepository.shared.completePending(key, remoteKey: remote.roomKey)
