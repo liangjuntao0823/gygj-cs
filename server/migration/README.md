@@ -178,15 +178,21 @@ sqlite3 /opt/meter-watch/house_v2.db \
 两个方案：
 
 - **保留旧机反代/301**（推荐，最稳）：旧机 80/8082 保留最小服务，把 `/s/`、`/api/public/h5` 转到新机；旧分享继续可用，App 也可以继续用旧地址过渡。
-- **批量重写**：确认 `share_records.url` 只是 Host 变化、签名不绑 Host 后：
+- **批量重写**：确认 `share_records.url` 只是 Host 变化、签名不绑 Host 后，优先用脚本预览再执行：
 
-```sql
-UPDATE share_records
-SET url = replace(url, 'http://114.132.93.85', 'http://NEW_HOST')
-WHERE url LIKE '%114.132.93.85%';
+```bash
+python3 server/migration/rewrite_share_origin.py \
+  --db /opt/meter-watch/house_v2.db \
+  --old http://114.132.93.85 \
+  --new http://NEW_HOST
+# 确认条数和样例后
+python3 server/migration/rewrite_share_origin.py \
+  --db /opt/meter-watch/house_v2.db \
+  --old http://114.132.93.85 \
+  --new http://NEW_HOST --apply
 ```
 
-重写前先备份 DB；重写后用旧 token 实测 3 条。
+脚本默认只预览，`--apply` 前会自动做一份 `house_v2.db.pre-origin-<时间>` 快照。重写后用旧 token 实测 3 条。
 
 ## 6. App 端切换
 
