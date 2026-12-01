@@ -212,17 +212,18 @@ class _FakePlatform:
 
 
 class _FlakyPlatform:
-    """u2 前两次查询失败，第三次成功；用来证明同一轮会重试到全部成功。"""
+    """u2 前 N 次查询失败，之后成功；用来证明同一轮会重试到全部成功。"""
 
-    def __init__(self):
+    def __init__(self, fail_times: int = 2):
         self.attempts: dict[str, int] = {}
+        self.fail_times = fail_times
 
     def index_open_id(self, open_id):
         return "w1"
 
     def query_with_retry(self, wechat_id, uid, retries=1):
         self.attempts[uid] = self.attempts.get(uid, 0) + 1
-        if uid == "u2" and self.attempts[uid] < 3:
+        if uid == "u2" and self.attempts[uid] <= self.fail_times:
             raise mw.PlatformError("模拟 u2 暂时离线")
         return {"shengyu": "50", "leiji": "9.0", "zhuangtai": "合闸",
                 "shijian": "2026-11-24 13:10:00"}
@@ -248,7 +249,7 @@ class TestPartialRetryRound(unittest.TestCase):
         self.hub = _FakeHub({"ok": True, "sent": 1, "total": 1})
         self.engine.hub = self.hub
         self.engine.make_client = lambda svc: self.platform  # type: ignore[method-assign]
-        self.store.svc.update({"meter_retry_rounds": 5, "meter_retry_wait_seconds": 0,
+        self.store.svc.update({"meter_retry_rounds": 10, "meter_retry_wait_seconds": 0,
                                "request_interval_seconds": 0,
                                "failure_alert_rounds": 2})
         self.tenant = {
@@ -271,6 +272,25 @@ class TestPartialRetryRound(unittest.TestCase):
         self.assertEqual(ts["consecutive_failures"], 0)
         self.assertEqual(ts.get("last_error"), "")
         self.assertTrue(all(m.get("last_ok_ts") for m in ts["meters"].values()))
+
+    def test_default_retry_rounds_is_ten(self):
+        # 不显式配置 meter_retry_rounds，默认应该允许 u2 失败 9 次、第 10 次成功。
+        self.store.svc.pop("meter_retry_rounds", None)
+        self.platform = _FlakyPlatform(fail_times=9)
+        ts = mw._new_tenant_state()
+        self.engine.run_tenant("tok", self.store.svc, self.tenant, ts, False)
+        self.assertEqual(self.platform.attempts["u2"], 10)
+        self.assertEqual(ts["consecutive_failures"], 0)
+
+    def test_retry_success_does_not_send_recovery_notice(self):
+        # 上一轮失败过，但本轮靠重试救回来：不再补发“电表监控恢复”。
+        self.platform = _FlakyPlatform()
+        ts = mw._new_tenant_state()
+        ts["consecutive_failures"] = 1
+        ts["fail_alerted"] = True
+        self.engine.run_tenant("tok", self.store.svc, self.tenant, ts, False)
+        self.assertEqual(ts["consecutive_failures"], 0)
+        self.assertFalse(any("监控恢复" in t for t in self.hub.titles()))
 
     def test_partial_failure_does_not_reset_failure_round(self):
         # 让 u2 永远失败：u1 成功也不能把本轮判成功/清零连续失败。

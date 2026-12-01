@@ -6,6 +6,8 @@
   "poll_interval_seconds": 1800,
   "request_interval_seconds": 1.5,
   "request_timeout_seconds": 12,
+  "meter_retry_rounds": 10,
+  "meter_retry_wait_seconds": 1.5,
   "failure_alert_rounds": 3,
   "low_remind_hours": 24,
   "off_remind_hours": 24,

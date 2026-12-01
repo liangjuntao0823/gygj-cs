@@ -791,11 +791,11 @@ class Engine:
             # 每个轮询点必须把“所有表”都查成功才算这一轮成功：单表失败不能
             # 只 continue 等下一轮（30 分钟后），否则某块表离线时其余表成功会
             # 把连续失败计数清零，故障被掩盖。失败表在同一轮内继续重试，
-            # 最多 meter_retry_rounds 轮（默认 5，可在 service.json 调整）。
+            # 最多 meter_retry_rounds 轮（默认 10，可在 service.json 调整）。
             try:
-                max_retry_rounds = max(1, int(svc.get("meter_retry_rounds", 5)))
+                max_retry_rounds = max(1, int(svc.get("meter_retry_rounds", 10)))
             except (TypeError, ValueError):
-                max_retry_rounds = 5
+                max_retry_rounds = 10
             try:
                 retry_wait = max(0.0, float(svc.get("meter_retry_wait_seconds",
                                                     svc.get("request_interval_seconds", 1.5))))
@@ -805,9 +805,12 @@ class Engine:
                 interval = max(0.0, float(svc.get("request_interval_seconds", 1.5)))
             except (TypeError, ValueError):
                 interval = 1.5
+            round_retried = False
             for attempt in range(1, max_retry_rounds + 1):
                 if not pending:
                     break
+                if attempt > 1:
+                    round_retried = True
                 next_pending: list[str] = []
                 for idx, uid in enumerate(pending):
                     room_display = normalize_room(uid, room_map.get(uid, ""))[0]
@@ -844,7 +847,10 @@ class Engine:
                 ts["fail_alerted"] = False
                 ts["last_error"] = ""
                 ts["last_ok_at"] = now_ts()
-                if was_failing:
+                # 失败表在同一轮内重试后全部成功，不再补发“监控恢复”，避免
+                # 用户看到“异常”后马上又收到一条无意义的恢复通知。
+                # 只有上一轮确实失败、且本轮没有再走重试就恢复，才发恢复。
+                if was_failing and not round_retried:
                     self._push_tenant(svc, tenant, "【电表监控恢复】", "电表查询已恢复正常。",
                                       event_type="monitor")
                 if startup and svc.get("startup_summary", True) and not ts.get("startup_sent"):
