@@ -37,7 +37,7 @@ struct HouseOrphanMediaView: View {
                     Task { await scan() }
                 } label: {
                     HStack {
-                        Label(loading ? "正在扫描…" : (scanned ? "重新扫描" : "扫描服务器孤儿媒体"),
+                        Label(loading ? "正在扫描…（请勿退出 App）" : (scanned ? "重新扫描" : "扫描服务器孤儿媒体"),
                               systemImage: "magnifyingglass")
                         Spacer()
                         if loading { ProgressView() }
@@ -82,7 +82,7 @@ struct HouseOrphanMediaView: View {
                             showDeleteConfirm = true
                         } label: {
                             HStack {
-                                Label(deleting ? "正在删除…" : "删除以上 \(files.count) 个孤儿文件",
+                                Label(deleting ? "正在删除…（请勿退出 App）" : "删除以上 \(files.count) 个孤儿文件",
                                       systemImage: "trash")
                                 Spacer()
                                 if deleting { ProgressView() }

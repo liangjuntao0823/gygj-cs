@@ -369,6 +369,9 @@ struct HouseDetailView: View {
                         Text("正在同步删除服务器副本…")
                             .font(.footnote)
                             .foregroundColor(.white)
+                        Text("请勿退出 App")
+                            .font(.caption2.weight(.medium))
+                            .foregroundColor(.orange)
                     }
                     .padding(20)
                     .background(Color.black.opacity(0.6))
