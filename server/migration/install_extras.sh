@@ -54,8 +54,9 @@ def sha256(path: pathlib.Path) -> str:
     return h.hexdigest()
 
 checked = 0
+dir_map = {"jianli": "jianli-majiang", "bark": "bark-server", "wecom": "wecom-push"}
 for app, meta in manifest.get("apps", {}).items():
-    root = pkg / "apps" / ("jianli-majiang" if app == "jianli" else app)
+    root = pkg / "apps" / dir_map.get(app, app)
     for rel, info in (meta.get("sha256") or {}).items():
         if not info:
             continue
