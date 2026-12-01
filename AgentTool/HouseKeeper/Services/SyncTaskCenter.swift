@@ -1764,7 +1764,11 @@ struct TaskCenterView: View {
                                 ),
                                 presenting: revokeTarget) { target in
                 Button("删除", role: .destructive) {
-                    if target.rollback != nil {
+                    if target.kind == .cloudDelete {
+                        // 删除房源失败的任务：按删除方向把服务器/本机残留清干净后再移除任务，
+                        // 绝不走撤回把房源复活。
+                        center.retry(id: target.id)
+                    } else if target.rollback != nil {
                         center.revoke(id: target.id, houseContext: houseModelContext)
                     } else {
                         center.purge(id: target.id)
@@ -1773,9 +1777,11 @@ struct TaskCenterView: View {
                 }
                 Button("取消", role: .cancel) { revokeTarget = nil }
             } message: { target in
-                Text(target.rollback != nil
-                     ? "会删除这条任务，并把本次动作在本地和服务器上的改动一起撤回。"
-                     : "这条旧任务没有回滚快照，只删除任务记录，不会改房源数据。")
+                Text(target.kind == .cloudDelete
+                     ? "会按删除方向把服务器和本机残留清干净，再把任务移除；不会恢复房源。"
+                     : (target.rollback != nil
+                        ? "会删除这条任务，并把本次动作在本地和服务器上的改动一起撤回。"
+                        : "这条旧任务没有回滚快照，只删除任务记录，不会改房源数据。"))
             }
         }
     }
@@ -1942,6 +1948,13 @@ struct TaskRowView: View {
         if record.kind == .pushUp, let key = record.roomKeys.first,
            let change = HousePendingRegistry.change(for: key), !change.detail.isEmpty {
             return change.detail
+        }
+        if record.rollback?.scene == .newHouse {
+            if record.failure.contains("账本") { return "新房已建，账本待重试" }
+            if record.failure.contains("媒体") || record.failure.contains("没传完") {
+                return "新房已建，媒体待重试"
+            }
+            return "新房未建成，点重试继续"
         }
         return record.failure
     }
