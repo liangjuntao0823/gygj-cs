@@ -824,7 +824,7 @@ async function loadPush(){
   renderWechatUsers(d.users||[]);
 }
 function renderBarkUsers(users){
-  const rows=users.flatMap((u)=>{
+  const rows=users.flatMap((u,ui)=>{
     const token=esc(u.userToken||'');
     const devs=u.devices||[];
     const userCell=`<td rowspan="${Math.max(1,devs.length)}">
@@ -840,9 +840,12 @@ function renderBarkUsers(users){
       const err=dv.lastError?`<div class="subtitle" style="color:var(--red)">${esc(dv.lastError)}</div>`:'';
       return `<tr>${di===0?userCell:''}
         <td><div class="device-name">${esc(dv.name||'未命名设备')}</div><div class="subtitle">${esc(dv.platform||'—')} · ${esc(dv.deviceId||'')}</div></td>
-        <td><span class="tag ${dv.enabled?'g':'r'}">${dv.enabled?'设备开':'设备关'}</span>${esc(dv.keyMasked||'')?`<div class="subtitle">${esc(dv.keyMasked)}</div>`:''}</td>
+        <td><label class="chk" style="padding:3px 7px;margin:0;font-weight:600" title="关闭后这台设备的全部推送停止">
+          <input type="checkbox" ${dv.enabled?'checked':''} onchange="toggleBarkDevice(${ui},${di},this.checked)">${dv.enabled?'设备开':'设备关'}
+        </label>${esc(dv.keyMasked||'')?`<div class="subtitle">${esc(dv.keyMasked)}</div>`:''}</td>
         <td>${esc(last)}${err}</td>
-        <td><button class="ghost" style="color:var(--red)" onclick="removeBarkDevice('${token}','${esc(dv.deviceId||'')}')">移除设备</button>
+        <td><button class="ghost" onclick="pushDeviceSettings(${ui},${di})">设备设置</button>
+          <button class="ghost" style="color:var(--red)" onclick="removeBarkDevice('${token}','${esc(dv.deviceId||'')}')">移除设备</button>
           ${di===0?`<button class="ghost" style="color:var(--red)" onclick="removeBarkUser('${token}')">移除全部</button>`:''}</td></tr>`;
     });
   }).join('');
@@ -1036,6 +1039,14 @@ function pushUserSettings(ui){
         {method:'POST',body:JSON.stringify({enabled:$('pu-enabled').value==='1',modules:readChecks('pu-mod')})});
       closeModal();if(r.ok){loadPush()}else{alert('失败：'+(r.detail||r.error))}
     });
+}
+async function toggleBarkDevice(ui,di,checked){
+  const u=STATE.push.users[ui],dv=u.devices[di];
+  if(!checked && !confirm(`关闭设备「${dv.name||dv.deviceId}」的全部推送？`)){ loadPush(); return; }
+  const r=await api(`/admin/api/push/users/${encodeURIComponent(u.userToken)}/devices/${encodeURIComponent(dv.deviceId)}`,
+    {method:'POST',body:JSON.stringify({enabled:checked})});
+  if(r.ok){toast(checked?'设备推送已开启':'设备推送已关闭');loadPush()}
+  else{alert('失败：'+(r.detail||r.error||'未知错误'));loadPush()}
 }
 function pushDeviceSettings(ui,di){
   const u=STATE.push.users[ui],dv=u.devices[di];
