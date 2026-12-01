@@ -39,6 +39,7 @@ def main() -> int:
     parser.add_argument("--version", default="1.0")
     parser.add_argument("--build", type=int, required=True)
     parser.add_argument("--notes", default="")
+    parser.add_argument("--no-changelog", action="store_true", help="测试构建不写入版本更新记录")
     args = parser.parse_args()
 
     db_path = pathlib.Path(args.db)
@@ -83,16 +84,17 @@ def main() -> int:
             "downloadURL": download,
             "notes": [args.notes] if args.notes else [],
         }
-        changelog = cfg.get("changelog")
-        if not isinstance(changelog, list):
-            changelog = []
-        changelog = [x for x in changelog if not (isinstance(x, dict) and x.get("version") == f"v{args.version}-b{args.build}")]
-        changelog.insert(0, {
-            "version": f"v{args.version}-b{args.build}",
-            "date": now[:10],
-            "changes": [args.notes] if args.notes else [],
-        })
-        cfg["changelog"] = changelog
+        if not args.no_changelog:
+            changelog = cfg.get("changelog")
+            if not isinstance(changelog, list):
+                changelog = []
+            changelog = [x for x in changelog if not (isinstance(x, dict) and x.get("version") == f"v{args.version}-b{args.build}")]
+            changelog.insert(0, {
+                "version": f"v{args.version}-b{args.build}",
+                "date": now[:10],
+                "changes": [args.notes] if args.notes else [],
+            })
+            cfg["changelog"] = changelog
 
         backup = db_path.with_name(db_path.name + f".pre-release-{datetime.now().strftime('%Y%m%d-%H%M%S')}")
         dst = sqlite3.connect(backup)
