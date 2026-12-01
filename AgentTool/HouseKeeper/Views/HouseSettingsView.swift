@@ -127,6 +127,12 @@ struct ServerConfigView: View {
         return sync.hasToken && hasConfiguredEndpoint
     }
 
+    /// 已连接状态下地址栏是否被改成另一个地址；地址相同不显示“保存新地址”。
+    private var endpointDirty: Bool {
+        EndpointSanitizer.clean(endpointInput)
+            != EndpointSanitizer.clean(meterStore.settings.cloudEndpoint)
+    }
+
     init() {
         _username = State(initialValue: CloudUser.username)
         _endpointInput = State(initialValue: MeterStore.shared.settings.cloudEndpointRaw ?? "")
@@ -149,7 +155,7 @@ struct ServerConfigView: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .keyboardType(.URL)
-                    .disabled(bound || busy)
+                    .disabled(busy)
                 if let serverTip {
                     Text(serverTip)
                         .font(.footnote)
@@ -167,6 +173,23 @@ struct ServerConfigView: View {
                         }
                         .font(.footnote)
                         .disabled(busy)
+                    }
+                    if endpointDirty {
+                        Button {
+                            switchEndpointKeepingToken()
+                        } label: {
+                            HStack(spacing: 6) {
+                                if busy { ProgressView().controlSize(.small) }
+                                Label("保存新地址（保留授权）", systemImage: "arrow.triangle.2.circlepath")
+                            }
+                            .font(.subheadline)
+                            .fontWeight(.medium)
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Color(red: 31/255, green: 58/255, blue: 95/255))
+                        .disabled(busy
+                                  || endpointInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 } else {
                     TextField("服务器授权码", text: $authCode)
@@ -198,7 +221,7 @@ struct ServerConfigView: View {
             } header: {
                 Text("房源服务器（台账权威库）")
             } footer: {
-                Text("填服务器地址和授权码，点一次「连接」完成地址验证和账号授权；连接成功后如需换服务器，点「断开连接并清除令牌」，会同时清空本机保存的地址和授权令牌。")
+                Text("填服务器地址和授权码，点一次「连接」完成地址验证和账号授权。连接成功后地址栏仍可修改：点「保存新地址（保留授权）」会先验证新服务器，失败自动恢复原地址，授权令牌不变。只有换账号或彻底解绑才点「断开连接并清除令牌」。")
             }
 
             Section {
@@ -296,6 +319,67 @@ struct ServerConfigView: View {
                 authTip = error.localizedDescription
                 authPositive = false
             }
+        }
+    }
+
+    /// 已绑定状态下只换地址：先试新地址，成功才保留；失败自动恢复原地址和原令牌。
+    /// 适用于服务器迁移，不需要让用户重新输入授权码，也不会生成新租户令牌。
+    private func switchEndpointKeepingToken() {
+        guard !busy, bound else { return }
+        let oldRaw = meterStore.settings.cloudEndpointRaw
+        let oldEndpoint = meterStore.settings.cloudEndpoint
+        let oldBarkRaw = meterStore.settings.barkEndpointRaw
+        let newEndpoint = EndpointSanitizer.clean(endpointInput)
+        guard !newEndpoint.isEmpty else {
+            serverTip = "地址不能为空"
+            tipPositive = false
+            return
+        }
+        guard newEndpoint != EndpointSanitizer.clean(oldEndpoint) else {
+            serverTip = "新地址和当前地址相同，无需切换"
+            tipPositive = false
+            return
+        }
+
+        endpointInput = newEndpoint
+        busy = true
+        serverTip = "正在验证新服务器地址…"
+        tipPositive = true
+
+        Task {
+            var next = meterStore.settings
+            next.cloudEndpoint = newEndpoint
+            // BARK 专用地址如果原本显式指向旧服务器，跟着一起改；独立的 BARK 地址不动。
+            if let oldBarkRaw,
+               EndpointSanitizer.clean(oldBarkRaw) == EndpointSanitizer.clean(oldEndpoint) {
+                next.barkEndpointRaw = newEndpoint
+            }
+            meterStore.settings = next
+            meterStore.saveSettings()
+            SharedBridge.writeMirrors()
+
+            let check = await HouseRepository.shared.testConnection()
+            if case .connectedWithAuth = check {
+                _ = await RemoteConfig.refresh()
+                tokenVersion += 1
+                busy = false
+                serverTip = "服务器地址已切换，授权令牌保持不变"
+                tipPositive = true
+                return
+            }
+
+            // 新地址不可达或令牌不认：回滚地址与 BARK 镜像，用户仍能继续用旧服务器。
+            var rollback = meterStore.settings
+            rollback.cloudEndpointRaw = oldRaw
+            rollback.barkEndpointRaw = oldBarkRaw
+            meterStore.settings = rollback
+            meterStore.saveSettings()
+            SharedBridge.writeMirrors()
+            tokenVersion += 1
+            busy = false
+            endpointInput = oldRaw ?? oldEndpoint
+            serverTip = "新地址验证失败，已恢复原地址：\(check.summary)"
+            tipPositive = false
         }
     }
 
