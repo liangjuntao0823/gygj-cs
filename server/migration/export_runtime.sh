@@ -282,11 +282,11 @@ if [[ "$HASH_MEDIA" == "1" ]]; then
 fi
 
 log "生成 SHA256SUMS"
-(
-  cd "$OUT"
+$SUDO bash -c '
+  cd "$1"
   find code data systemd -type f -print0 | sort -z | xargs -0 sha256sum
   [[ -f media_sha256.txt ]] && sha256sum media_sha256.txt
-) > "$OUT/SHA256SUMS"
+' _ "$OUT" > "$OUT/SHA256SUMS"
 $SUDO chown -R "$OWNER:$GROUP" "$OUT"
 
 if [[ "$STOP_SERVICE" == "1" ]]; then
