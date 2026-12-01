@@ -1018,6 +1018,9 @@ final class HouseSyncEngine: ObservableObject {
         }
         HousePendingRenameStore.clear(newKey: roomKey)
         HouseConflictStore.remove(roomKey)
+        // 服务器硬删成功后，本机这套房的旧代际状态一律作废：
+        // 同房号重建必须按全新房源 createOnly 提交，不能带旧 revision/UID/base/mediaNameMap。
+        clearGenerationState(roomKey: roomKey)
     }
 
     func pushRestore(_ house: House) async throws {
