@@ -1418,7 +1418,9 @@ struct HouseListView: View {
             isUpdatingStatus = false
             return
         }
-        let taskID = SyncTaskCenter.shared.begin(
+        let taskID = UUID()
+        SyncTaskCenter.shared.begin(
+            id: taskID,
             kind: .pushUp,
             title: "修改房源",
             roomKeys: [roomKey],
