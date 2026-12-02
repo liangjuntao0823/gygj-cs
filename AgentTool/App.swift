@@ -44,6 +44,8 @@ struct AgentToolApp: App {
 
         // v1.40 第9点：本地根目录重建——启动时把 备份/Media 整体迁移到 Documents/media/（幂等，不丢数据）
         MediaStore.migrateLegacyMediaIfNeeded()
+        // v2.70：清掉历史版本删除房源后留下的空房号目录（只删空目录，不动媒体文件）
+        MediaStore.cleanupEmptyHouseDirectories()
 
         // 启动时执行一次性目录迁移——旧分区备份 JSON 迁入 备份/旧版备份/
         DataBackupManager.migrateLegacyDirectories()

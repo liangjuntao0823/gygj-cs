@@ -68,9 +68,12 @@ enum MediaStore {
     }
 
     /// 某套房源对应的媒体目录（Documents/media/<房号>/）
-    static func houseDirectory(roomKey: String) -> URL {
+    /// - Parameter createIfNeeded: 读路径传 false，避免删除房源后界面再读一次缩略图又把空目录建回来。
+    static func houseDirectory(roomKey: String, createIfNeeded: Bool = true) -> URL {
         let dir = mediaDirectory().appendingPathComponent(roomKey, isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if createIfNeeded {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
         return dir
     }
 
@@ -113,7 +116,7 @@ enum MediaStore {
 
     /// 获取文件完整路径；优先按新目录读取，兼容旧版目录结构（备份/Media/<房号>/）与旧版平铺目录（备份/Media/<文件名>）
     static func url(for fileName: String, roomKey: String) -> URL {
-        let newURL = houseDirectory(roomKey: roomKey).appendingPathComponent(fileName)
+        let newURL = houseDirectory(roomKey: roomKey, createIfNeeded: false).appendingPathComponent(fileName)
         if FileManager.default.fileExists(atPath: newURL.path) {
             return newURL
         }
@@ -132,7 +135,7 @@ enum MediaStore {
         let ext = (fileName as NSString).pathExtension.lowercased()
         if ext == "mov" || ext == "mp4" {
             let swapped = ((fileName as NSString).deletingPathExtension) + (ext == "mov" ? ".mp4" : ".mov")
-            let swappedNew = houseDirectory(roomKey: roomKey).appendingPathComponent(swapped)
+            let swappedNew = houseDirectory(roomKey: roomKey, createIfNeeded: false).appendingPathComponent(swapped)
             if FileManager.default.fileExists(atPath: swappedNew.path) {
                 return swappedNew
             }
@@ -154,7 +157,7 @@ enum MediaStore {
     /// 防御：fileName 为空时绝不执行——否则 appendingPathComponent("") 会指向目录本身，removeItem 会误删整个房号目录
     static func delete(fileName: String, roomKey: String) {
         guard !fileName.isEmpty else { return }
-        let newURL = houseDirectory(roomKey: roomKey).appendingPathComponent(fileName)
+        let newURL = houseDirectory(roomKey: roomKey, createIfNeeded: false).appendingPathComponent(fileName)
         try? FileManager.default.removeItem(at: newURL)
         // v1.40：旧目录结构与平铺路径一并清理
         let legacyHouseURL = legacyMediaDirectory.appendingPathComponent(roomKey, isDirectory: true).appendingPathComponent(fileName)
@@ -174,13 +177,17 @@ enum MediaStore {
         }
     }
 
-    /// v1.35：删除整套房源的全部本地文件——整个房号目录 + 旧版平铺文件 + 分享缓存一并清除
+    /// v1.35：删除整套房源的全部本地文件——整个房号目录 + 旧版目录 + 分享缓存一并清除
     /// （删除房源时调用，保证磁盘不留任何残留）
     static func deleteHouseDirectory(roomKey: String) {
         guard !roomKey.isEmpty else { return }
-        // 1) 删除 Documents/备份/Media/<房号>/ 整个目录
+        // 1) 删除 Documents/media/<房号>/ 整个目录
         let dir = mediaDirectory().appendingPathComponent(roomKey, isDirectory: true)
         try? FileManager.default.removeItem(at: dir)
+        // v1.40 兼容：旧版 Documents/备份/Media/<房号>/ 也一起删；此前只删了新目录，
+        // 升级前的旧空目录会一直留在「文件」里。
+        let legacyDir = legacyMediaDirectory.appendingPathComponent(roomKey, isDirectory: true)
+        try? FileManager.default.removeItem(at: legacyDir)
         // v2.68：共享容器里该房号目录一并删除
         if let sharedDir = sharedMediaDirectory?.appendingPathComponent(roomKey, isDirectory: true) {
             try? FileManager.default.removeItem(at: sharedDir)
@@ -191,12 +198,55 @@ enum MediaStore {
             let cache = cacheDir.appendingPathComponent(roomKey + suffix)
             try? FileManager.default.removeItem(at: cache)
         }
+        // v2.70：删除动作完成后界面可能还会重绘缩略图；读路径已经改成不建目录，
+        // 这里再延迟兜底扫一次，确保旧版本留下的空房号目录也能被清掉。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+            removeEmptyHouseDirectory(roomKey: roomKey)
+        }
+    }
+
+    /// 删除某房号目录，但只在它确实为空时删除；不碰有内容的目录。
+    static func removeEmptyHouseDirectory(roomKey: String) {
+        guard !roomKey.isEmpty else { return }
+        let fm = FileManager.default
+        var roots = [mediaDirectory(), legacyMediaDirectory]
+        if let shared = sharedMediaDirectory { roots.append(shared) }
+        for root in roots {
+            let dir = root.appendingPathComponent(roomKey, isDirectory: true)
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else { continue }
+            let contents = (try? fm.contentsOfDirectory(atPath: dir.path)) ?? []
+            let meaningful = contents.filter { $0 != ".DS_Store" }
+            if meaningful.isEmpty {
+                try? fm.removeItem(at: dir)
+            }
+        }
+    }
+
+    /// 启动时清理历史版本遗留的空房号目录（只删空目录，不动任何媒体文件）
+    static func cleanupEmptyHouseDirectories() {
+        let fm = FileManager.default
+        var roots = [mediaDirectory(), legacyMediaDirectory]
+        if let shared = sharedMediaDirectory { roots.append(shared) }
+        for root in roots {
+            guard let names = try? fm.contentsOfDirectory(atPath: root.path) else { continue }
+            for name in names where !name.hasPrefix(".") && name != "__MACOSX" {
+                let dir = root.appendingPathComponent(name, isDirectory: true)
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else { continue }
+                let contents = (try? fm.contentsOfDirectory(atPath: dir.path)) ?? []
+                let meaningful = contents.filter { $0 != ".DS_Store" }
+                if meaningful.isEmpty {
+                    try? fm.removeItem(at: dir)
+                }
+            }
+        }
     }
 
     /// v1.37：列出某房号目录下实际存在的媒体文件名（用于检测本地媒体是否缺失、是否需要从云端回补）
     /// v1.63：带前缀目录（media/1-<房号>/）为空时回退 v1.62 时期遗留的无前缀目录
     static func existingFileNames(roomKey: String) -> Set<String> {
-        let dir = houseDirectory(roomKey: roomKey)
+        let dir = houseDirectory(roomKey: roomKey, createIfNeeded: false)
         // v1.69：目录名强制带前缀，不再回退 v1.62 无前缀目录
         let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
         // v1.75：排除本地账本镜像 info.json（v1.72 起每套一份）与系统杂项——
