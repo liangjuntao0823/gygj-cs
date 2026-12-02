@@ -241,7 +241,9 @@ final class HouseRepository {
                                        mediaFailed: 0, mediaTaskID: nil)
             }
             previewData = p
-            forceFull = !p.newKeys.isEmpty
+            // 只要预览有变化就全量核对。不能只认“新增”：本机回收站旧记录、
+            // 字段变更在预览里属于“修改”，增量 since 可能已经越过它们。
+            forceFull = true
             // 关键：这里不 begin 任务，自动检查只做静默拉取 + 横幅 + 本机日志。
         }
         do {

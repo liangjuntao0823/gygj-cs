@@ -1637,8 +1637,10 @@ struct HouseListView: View {
                                    note: "正在拉取服务器房源",
                                    detail: "准备应用服务器变化")
             }
-            // 预览有“本机没有的房号”时强制全量：只靠增量 since 会把这些房当成已看过。
-            let forceFull = !(preview?.newKeys.isEmpty ?? true)
+            // 手动同步一律全量核对：预览只负责告诉用户“有哪些变化”，不能拿它决定拉取方式。
+            // 本机若留着回收站旧记录/旧字段，预览会算“修改”而不是“新增”，
+            // 只靠增量 since 仍然会把这些房当成已看过，出现“提示有变化、点同步不回来”。
+            let forceFull = true
             let resumeKeys = Set(syncCenter.task(id: taskID)?.checkpoint?.completedKeys ?? [])
             let result = try await HouseRepository.shared.pull(
                 reportMediaTask: true, deep: deep, forceFull: forceFull, taskID: taskID,
