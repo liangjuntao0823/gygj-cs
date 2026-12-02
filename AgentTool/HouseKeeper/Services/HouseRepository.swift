@@ -124,6 +124,7 @@ final class HouseRepository {
     }
 
     func pull(reportMediaTask: Bool = false, deep: Bool = false,
+              forceFull: Bool = false,
               taskID: UUID? = nil, resumeKeys: Set<String> = [],
               onHouseProgress: ((_ done: Int, _ total: Int, _ roomKey: String) -> Void)? = nil) async throws -> HousePullResult {
         guard let context = requireContext() else {
@@ -131,7 +132,8 @@ final class HouseRepository {
                                    mediaFailed: 0, mediaTaskID: nil)
         }
         return try await HouseSyncEngine.shared.pull(context: context, reportMediaTask: reportMediaTask,
-                                                     deep: deep, taskID: taskID,
+                                                     deep: deep, forceFull: forceFull,
+                                                     taskID: taskID,
                                                      resumeKeys: resumeKeys,
                                                      onHouseProgress: onHouseProgress)
     }
@@ -213,6 +215,9 @@ final class HouseRepository {
         var taskID: UUID?
         var previewData: HouseChangePreview?
         var resumeKeys: Set<String> = []
+        // 预览发现“服务器有、本机没有”的房号时，本次必须走全量清单；
+        // 否则增量 since 可能已经越过这些房的 revision，永远只提示、不落库。
+        var forceFull = false
         if let resumeTaskID {
             guard let task = SyncTaskCenter.shared.task(id: resumeTaskID) else {
                 return HousePullResult(changed: 0, mediaTotal: 0, mediaDownloaded: 0,
@@ -236,10 +241,11 @@ final class HouseRepository {
                                        mediaFailed: 0, mediaTaskID: nil)
             }
             previewData = p
+            forceFull = !p.newKeys.isEmpty
             // 关键：这里不 begin 任务，自动检查只做静默拉取 + 横幅 + 本机日志。
         }
         do {
-            let result = try await pull(taskID: taskID, resumeKeys: resumeKeys) { done, total, roomKey in
+            let result = try await pull(forceFull: forceFull, taskID: taskID, resumeKeys: resumeKeys) { done, total, roomKey in
                 guard let taskID else { return }
                 SyncTaskCenter.shared.advance(id: taskID, done: done, total: total,
                                               note: self.resultPausedLabel(done: done, total: total, roomKey: roomKey),

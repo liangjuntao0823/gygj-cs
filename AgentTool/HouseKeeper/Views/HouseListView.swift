@@ -1637,9 +1637,11 @@ struct HouseListView: View {
                                    note: "正在拉取服务器房源",
                                    detail: "准备应用服务器变化")
             }
+            // 预览有“本机没有的房号”时强制全量：只靠增量 since 会把这些房当成已看过。
+            let forceFull = !(preview?.newKeys.isEmpty ?? true)
             let resumeKeys = Set(syncCenter.task(id: taskID)?.checkpoint?.completedKeys ?? [])
             let result = try await HouseRepository.shared.pull(
-                reportMediaTask: true, deep: deep, taskID: taskID,
+                reportMediaTask: true, deep: deep, forceFull: forceFull, taskID: taskID,
                 resumeKeys: resumeKeys
             ) { done, total, roomKey in
                 syncCenter.advance(id: taskID, done: done, total: total,
