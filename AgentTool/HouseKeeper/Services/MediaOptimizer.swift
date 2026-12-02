@@ -51,15 +51,15 @@ enum MediaOptimizer {
         let durationSeconds = CMTimeGetSeconds(duration)
         let safeDuration = durationSeconds.isFinite && durationSeconds > 0 ? durationSeconds : 1
         let nominalFPS = (try? await videoTrack.load(.nominalFrameRate)) ?? 30
-        // 用视频轨道自己的时间范围估总帧数；资产 duration 可能包含更长的音轨尾巴，
+        // 用视频轨道自己的时间范围做进度基准；资产 duration 可能包含更长的音轨尾巴，
         // 直接拿 PTS / 资产时长会出现“永远停在 97%”的假进度。
         let videoTimeRange = (try? await videoTrack.load(.timeRange)) ?? CMTimeRange(start: .zero, duration: duration)
         let trackStart = CMTimeGetSeconds(videoTimeRange.start)
         let trackDuration = CMTimeGetSeconds(videoTimeRange.duration)
         let safeTrackDuration = trackDuration.isFinite && trackDuration > 0 ? trackDuration : safeDuration
         let safeTrackStart = trackStart.isFinite ? max(0, trackStart) : 0
-        let fpsForEstimate = nominalFPS > 1 ? nominalFPS : 30
-        let estimatedFrames = max(1, Int((safeTrackDuration * Double(fpsForEstimate)).rounded()))
+        let fpsForProgress = nominalFPS > 1 ? nominalFPS : 30
+        let oneFrame = 1.0 / Double(fpsForProgress)
         let audioTrack = (try? await asset.loadTracks(withMediaType: .audio))?.first
 
         let longSide = max(naturalSize.width, naturalSize.height)
@@ -163,7 +163,6 @@ enum MediaOptimizer {
             DispatchQueue(label: "media.video.compress").async {
                 var ok = true
                 var lastProgressAt = Date.distantPast
-                var processedFrames = 0
 
                 func drainAudio() {
                     guard let input = audioInput, let output = audioOutput else { return }
@@ -186,11 +185,12 @@ enum MediaOptimizer {
                         continue
                     }
                     guard let sample = videoOutput.copyNextSampleBuffer() else { break }
-                    // 按“已读视频帧 / 轨道估算总帧数”推进，而不是按 PTS / 资产时长：
-                    // 音轨比视频长、或轨道起点不在 0 时，PTS 口径会永远停在 97%。
+                    // 按视频轨道时间轴推进：PTS 减去轨道起点，再补一帧时长，
+                    // 这样最后一帧也能到 100%；不拿音轨更长的资产时长做分母。
                     // 每 100ms 最多回调一次，避免主线程被刷屏。
-                    processedFrames += 1
-                    let fraction = min(Double(processedFrames) / Double(estimatedFrames), 0.99)
+                    let pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample))
+                    let elapsed = (pts.isFinite ? pts : 0) - safeTrackStart + oneFrame
+                    let fraction = min(max(elapsed / safeTrackDuration, 0), 0.99)
                     let now = Date()
                     if now.timeIntervalSince(lastProgressAt) >= 0.1 {
                         lastProgressAt = now
