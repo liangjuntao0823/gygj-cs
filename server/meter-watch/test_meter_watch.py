@@ -483,6 +483,30 @@ class TestTenantPollSchedule(unittest.TestCase):
         self.engine.run_all(startup=False, only_due=True)
         self.assertEqual(ran, [token])
 
+    def test_fixed_mode_does_not_run_at_midnight(self):
+        """固定 11:00 的租户，凌晨启动/保存设置不能补跑昨天的任务。"""
+        tenant = {"settings": {"pollMode": "fixed", "fixedPollTime": "11:00"}}
+        midnight = time.mktime((2026, 12, 2, 0, 36, 0, 0, 0, -1))
+        yesterday_noon = time.mktime((2026, 12, 1, 11, 5, 0, 0, 0, -1))
+        self.assertFalse(mw.Engine.tenant_poll_due({}, tenant, 0, midnight))
+        self.assertFalse(mw.Engine.tenant_poll_due({}, tenant, yesterday_noon, midnight))
+
+    def test_fixed_mode_runs_within_grace_only(self):
+        """固定 11:00：11:00～13:00 内可补跑；13:00 之后等下一次。"""
+        tenant = {"settings": {"pollMode": "fixed", "fixedPollTime": "11:00"}}
+        at_1105 = time.mktime((2026, 12, 2, 11, 5, 0, 0, 0, -1))
+        at_1305 = time.mktime((2026, 12, 2, 13, 5, 0, 0, 0, -1))
+        yesterday_noon = time.mktime((2026, 12, 1, 11, 5, 0, 0, 0, -1))
+        self.assertTrue(mw.Engine.tenant_poll_due({}, tenant, 0, at_1105))
+        self.assertTrue(mw.Engine.tenant_poll_due({}, tenant, yesterday_noon, at_1105))
+        self.assertFalse(mw.Engine.tenant_poll_due({}, tenant, 0, at_1305))
+
+    def test_fixed_mode_does_not_repeat_after_today_run(self):
+        tenant = {"settings": {"pollMode": "fixed", "fixedPollTime": "11:00"}}
+        at_1105 = time.mktime((2026, 12, 2, 11, 5, 0, 0, 0, -1))
+        today_1102 = time.mktime((2026, 12, 2, 11, 2, 0, 0, 0, -1))
+        self.assertFalse(mw.Engine.tenant_poll_due({}, tenant, today_1102, at_1105))
+
     def test_run_all_only_due_skips_disabled(self):
         token, _ = self._enroll_enabled(poll=3600)
         self.store.upsert_config(token, {"enabled": False})
@@ -879,8 +903,8 @@ class FixedPollScheduleTests(unittest.TestCase):
         now = self._ts(2026, 12, 1, 7, 0)
         # 今天还没到点；昨天 09:00 跑过 → 不到期，干等到今天 08:00
         self.assertFalse(mw.Engine.tenant_poll_due({}, t, self._ts(2026, 11, 30, 9, 0), now))
-        # 昨天 07:00 跑过，昨天 08:00 那一轮漏了 → 补跑一次
-        self.assertTrue(mw.Engine.tenant_poll_due({}, t, self._ts(2026, 11, 30, 7, 0), now))
+        # 昨天 07:00 跑过、昨天 08:00 漏了，也不能在今天 07:00 提前补跑
+        self.assertFalse(mw.Engine.tenant_poll_due({}, t, self._ts(2026, 11, 30, 7, 0), now))
 
     def test_interval_mode_unchanged(self):
         t = {"settings": {"pollMode": "interval", "pollIntervalSeconds": 3600}}

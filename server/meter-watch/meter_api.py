@@ -463,7 +463,10 @@ class CloudHandler(BaseHTTPRequestHandler):
             return
         wake = getattr(self.ctx, "wake", None)
         if wake is not None and tenant.get("enabled"):
-            wake.set()   # 打开开关/同步后尽快跑一轮（worker 内有 3s 合并防抖）
+            # 只唤醒调度器重新判断“是否到期”，不在这里强制跑一轮。
+            # 否则用户半夜保存一次设置就会立刻触发一次电表查询和推送，
+            # 固定 11:00 的租户也会在保存时被提前跑掉。
+            wake.set()
         self._send({"ok": True, "enabled": bool(tenant.get("enabled")),
                     "meters": len(tenant.get("meters") or []),
                     "updated_at": tenant.get("updated_at", "")})
@@ -626,10 +629,12 @@ def serve(store: mw.Store, engine: mw.Engine) -> int:
     signal.signal(signal.SIGINT, _handle_stop)
 
     # 常驻 worker 以固定细粒度 tick 唤醒：定时分支只跑“按各自间隔到期”的租户（间隔由 App 下发并随
-    # tenants.json 每轮热加载，改间隔无需重启服务）；App 保存配置触发的 wake 仍立即全量跑一轮（3s 合并防抖）。
+    # tenants.json 每轮热加载，改间隔无需重启服务）；App 保存配置只唤醒“到期检查”，不再强制跑一轮；
+    # 只有 App 的“立即轮询”会通过 kick_tokens 定向强制跑。
     tick_seconds = max(15, min(300, int(svc.get("scheduler_tick_seconds") or 30)))
     try:
-        engine.run_all(startup=True)
+        # 启动也只跑到期的租户：固定 11:00 的租户在凌晨重启时不能补跑。
+        engine.run_all(startup=True, only_due=True)
     except Exception:
         mw.log.exception("启动首轮值守异常（不影响同步 API）")
     try:
@@ -662,7 +667,8 @@ def serve(store: mw.Store, engine: mw.Engine) -> int:
                     for kick_token in kick_tokens:
                         engine.run_all(startup=False, only_token=kick_token)
                 else:
-                    engine.run_all(startup=False)
+                    # 普通配置保存/同步只触发“到期检查”，不再强制全量跑。
+                    engine.run_all(startup=False, only_due=True)
             except Exception:
                 mw.log.exception("唤醒值守轮询异常，下一轮重试")
             try:

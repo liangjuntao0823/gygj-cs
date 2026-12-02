@@ -92,6 +92,10 @@ MAX_TENANT_POLL_SECONDS = 43200
 POLL_MODE_INTERVAL = "interval"
 POLL_MODE_FIXED = "fixed"
 
+# 固定时刻模式的补跑宽限：只在计划时间后 2 小时内补跑。
+# 超过宽限就等下一次计划时间，避免服务器半夜启动/保存设置时补跑昨天的任务。
+FIXED_POLL_GRACE_SECONDS = 2 * 60 * 60
+
 
 def parse_fixed_time(raw: Any) -> tuple[int, int] | None:
     """解析 HH:mm / H:mm；非法返回 None。"""
@@ -702,7 +706,7 @@ class Engine:
     @classmethod
     def tenant_poll_due(cls, svc: dict[str, Any], tenant: dict[str, Any],
                         last_round: float, now: float | None = None) -> bool:
-        """固定模式按服务器本地时间每天一次；间隔模式沿用 last_round + interval。"""
+        """固定模式只在每天 HH:mm 后 2 小时宽限内跑一次；间隔模式沿用 last_round + interval。"""
         now = float(now if now is not None else now_ts())
         if cls.tenant_poll_mode(tenant) != POLL_MODE_FIXED:
             interval = cls.tenant_poll_interval(svc, tenant)
@@ -710,12 +714,12 @@ class Engine:
         h, m = cls.tenant_fixed_time(tenant)
         lt = time.localtime(now)
         scheduled_today = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, h, m, 0, 0, 0, -1))
-        if now >= scheduled_today:
-            # 今天固定点已过：今天还没跑过就到期。
-            return last_round < scheduled_today
-        # 今天固定点还没到：只有昨天那一轮也漏了才补跑一次，避免重启后干等到明天。
-        scheduled_yesterday = scheduled_today - 86400
-        return last_round < scheduled_yesterday
+        # 重要：固定时刻不能“什么时候发现漏了就什么时候补跑”。
+        # 凌晨启动/保存设置时如果发现昨天 11:00 没跑，不能在 00:36 补跑；
+        # 只允许计划时间后 2 小时内补跑，超过就等下一次计划时间。
+        if now < scheduled_today or now > scheduled_today + FIXED_POLL_GRACE_SECONDS:
+            return False
+        return last_round < scheduled_today
 
     def run_all(self, startup: bool = False, only_token: str | None = None,
                 only_due: bool = False) -> None:
