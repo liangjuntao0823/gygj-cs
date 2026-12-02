@@ -260,6 +260,14 @@ final class HouseSyncProgress: ObservableObject {
             self.roomKey = roomKey
             self.direction = direction
             self.progress = max(0, min(1, progress.isFinite ? progress : 0))
+            // 负数是约定信号：视频帧已经读完，AVAssetWriter 正在 finishWriting。
+            // 系统没有这个阶段的进度回调，不能继续假装 97% 在走，改成不确定进度条。
+            if fraction < 0 {
+                self.label = "视频转码收尾中…"
+                self.indeterminate = true
+                self.bytesPerSecond = 0
+                return
+            }
             let pct = Int(max(0, min(1, fraction.isFinite ? fraction : 0)) * 100)
             self.label = "视频转码中 \(pct)%"
             self.indeterminate = false

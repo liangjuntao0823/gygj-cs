@@ -1164,13 +1164,18 @@ final class TaskRetryPerformer {
                     roomKey: roomKey, fileName: fileName, kind: kind, fileURL: localURL,
                     onTranscodeProgress: { fraction in
                         Task { @MainActor in
-                            let overall = (Double(index) + fraction) / Double(totalFiles)
+                            let finalizing = fraction < 0
+                            let safeFraction = finalizing ? 1.0 : max(0, min(1, fraction))
+                            let overall = (Double(index) + safeFraction) / Double(totalFiles)
                             progress.updateTranscodeProgress(roomKey: roomKey, direction: .upload,
-                                                             progress: overall, fraction: fraction)
+                                                             progress: overall,
+                                                             fraction: finalizing ? -1 : safeFraction)
                             SyncTaskCenter.shared.advance(id: item.id, done: index,
                                                           total: totalFiles,
-                                                          note: "视频转码中 \(Int(fraction * 100))%",
-                                                          currentFileFraction: fraction)
+                                                          note: finalizing
+                                                            ? "视频转码收尾中…"
+                                                            : "视频转码中 \(Int(safeFraction * 100))%",
+                                                          currentFileFraction: finalizing ? 0.99 : safeFraction)
                         }
                     },
                     onUploadProgress: { sent, totalBytes, speed in

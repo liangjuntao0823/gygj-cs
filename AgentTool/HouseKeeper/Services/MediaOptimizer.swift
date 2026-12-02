@@ -51,6 +51,15 @@ enum MediaOptimizer {
         let durationSeconds = CMTimeGetSeconds(duration)
         let safeDuration = durationSeconds.isFinite && durationSeconds > 0 ? durationSeconds : 1
         let nominalFPS = (try? await videoTrack.load(.nominalFrameRate)) ?? 30
+        // 用视频轨道自己的时间范围估总帧数；资产 duration 可能包含更长的音轨尾巴，
+        // 直接拿 PTS / 资产时长会出现“永远停在 97%”的假进度。
+        let videoTimeRange = (try? await videoTrack.load(.timeRange)) ?? CMTimeRange(start: .zero, duration: duration)
+        let trackStart = CMTimeGetSeconds(videoTimeRange.start)
+        let trackDuration = CMTimeGetSeconds(videoTimeRange.duration)
+        let safeTrackDuration = trackDuration.isFinite && trackDuration > 0 ? trackDuration : safeDuration
+        let safeTrackStart = trackStart.isFinite ? max(0, trackStart) : 0
+        let fpsForEstimate = nominalFPS > 1 ? nominalFPS : 30
+        let estimatedFrames = max(1, Int((safeTrackDuration * Double(fpsForEstimate)).rounded()))
         let audioTrack = (try? await asset.loadTracks(withMediaType: .audio))?.first
 
         let longSide = max(naturalSize.width, naturalSize.height)
@@ -83,7 +92,9 @@ enum MediaOptimizer {
 
         guard let writer = try? AVAssetWriter(outputURL: temp, fileType: .mp4),
               let reader = try? AVAssetReader(asset: asset) else { return nil }
-        writer.shouldOptimizeForNetworkUse = true
+        // 上传的是临时 mp4，不需要为网络播放做 faststart 二次搬运。
+        // 打开它会让 finishWriting 在 97% 后长时间静默重写 moov，任务看起来像卡死。
+        writer.shouldOptimizeForNetworkUse = false
 
         let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
         videoInput.expectsMediaDataInRealTime = false
@@ -152,6 +163,7 @@ enum MediaOptimizer {
             DispatchQueue(label: "media.video.compress").async {
                 var ok = true
                 var lastProgressAt = Date.distantPast
+                var processedFrames = 0
 
                 func drainAudio() {
                     guard let input = audioInput, let output = audioOutput else { return }
@@ -174,9 +186,11 @@ enum MediaOptimizer {
                         continue
                     }
                     guard let sample = videoOutput.copyNextSampleBuffer() else { break }
-                    // v2.60：按帧时间戳推进转码百分比；每 100ms 最多回调一次，避免主线程被刷屏。
-                    let pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample))
-                    let fraction = pts.isFinite ? min(max(pts / safeDuration, 0), 1) : 0
+                    // 按“已读视频帧 / 轨道估算总帧数”推进，而不是按 PTS / 资产时长：
+                    // 音轨比视频长、或轨道起点不在 0 时，PTS 口径会永远停在 97%。
+                    // 每 100ms 最多回调一次，避免主线程被刷屏。
+                    processedFrames += 1
+                    let fraction = min(Double(processedFrames) / Double(estimatedFrames), 0.99)
                     let now = Date()
                     if now.timeIntervalSince(lastProgressAt) >= 0.1 {
                         lastProgressAt = now
@@ -209,7 +223,14 @@ enum MediaOptimizer {
                 videoInput.markAsFinished()
                 audioInput?.markAsFinished()
                 if ok, writer.status == .writing {
-                    writer.endSession(atSourceTime: duration)
+                    // 帧已经全部读完；AVAssetWriter 的 finishWriting 没有进度回调。
+                    // 用负值明确告诉 UI 进入“收尾中”不确定阶段，不能继续假装 97% 在走。
+                    onProgress?(-1)
+                    let assetEnd = CMTimeGetSeconds(duration)
+                    let endTime = CMTime(seconds: max(safeTrackStart + safeTrackDuration,
+                                                       assetEnd.isFinite ? assetEnd : 0),
+                                         preferredTimescale: 600)
+                    writer.endSession(atSourceTime: endTime)
                     writer.finishWriting {
                         let completed = writer.status == .completed
                         if completed { onProgress?(1.0) }
@@ -257,7 +278,7 @@ enum MediaOptimizer {
         defer { try? FileManager.default.removeItem(at: temp) }
         export.outputURL = temp
         export.outputFileType = .mp4
-        export.shouldOptimizeForNetworkUse = true
+        export.shouldOptimizeForNetworkUse = false
         await runExportWithProgress(export, from: 0, to: 1, onProgress: onProgress)
         guard export.status == .completed, let data = try? Data(contentsOf: temp) else { return nil }
         return data
@@ -284,7 +305,7 @@ enum MediaOptimizer {
         if let export = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetHighestQuality) {
             export.outputURL = temp
             export.outputFileType = .mp4
-            export.shouldOptimizeForNetworkUse = true
+            export.shouldOptimizeForNetworkUse = false
             await runExportWithProgress(export, from: 0.5, to: 1.0, onProgress: onProgress)
             if export.status == .completed, let data = try? Data(contentsOf: temp) {
                 return data
@@ -303,7 +324,7 @@ enum MediaOptimizer {
             while !Task.isCancelled {
                 let status = export.status
                 guard status == .exporting || status == .waiting else { break }
-                let p = min(max(Double(export.progress), 0), 1)
+                let p = min(max(Double(export.progress), 0), 0.99)
                 onProgress?(start + (end - start) * p)
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
@@ -316,7 +337,9 @@ enum MediaOptimizer {
             export.cancelExport()
         }
         poll.cancel()
-        onProgress?(end)
+        if export.status == .completed {
+            onProgress?(end)
+        }
     }
 
     static func optimizedImageDataForUpload(_ data: Data, compress: Bool) -> Data? {

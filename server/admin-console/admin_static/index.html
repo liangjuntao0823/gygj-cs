@@ -425,7 +425,7 @@ header.top{display:flex;justify-content:space-between;align-items:center;margin-
         <div class="row" id="house-stats" style="margin-bottom:10px"></div>
         <div class="table-wrap"><table id="house-table"><thead><tr>
           <th>房号</th><th>座</th><th>房东</th><th>户型</th><th>租金</th><th>状态</th>
-          <th>备注</th><th>媒体</th><th>版本</th><th>最后维护人</th><th>更新时间</th><th>操作</th>
+          <th>备注</th><th>媒体</th><th title="全局同步修订号：所有房源共用，任何房源改动都会递增；不是这套房的第几次修改">同步修订号（全局）</th><th>最后维护人</th><th>更新时间</th><th>操作</th>
         </tr></thead><tbody></tbody></table></div>
       </div>
       <div class="card">
@@ -1115,9 +1115,9 @@ async function loadHouses(){
     <div class="stat"><div class="n">${s.tower2}</div><div class="l">2座</div></div>
     <div class="stat"><div class="n">${s.pendingOutbox}</div><div class="l">待投递事件</div></div>`;
   $('house-table').querySelector('tbody').innerHTML=d.houses.map((h,i)=>`
-    <tr><td>${h.roomNo}</td><td>${h.tower}座</td><td>${h.landlord||'—'}</td><td>${h.layout||'—'}</td>
+    <tr><td title="完整房号">${esc(h.roomKey||h.roomNo)}</td><td>${h.tower}座</td><td>${h.landlord||'—'}</td><td>${h.layout||'—'}</td>
     <td>${h.price}</td><td>${h.status==='rented'?'<span class="tag a">已租</span>':'<span class="tag g">待租</span>'}</td>
-    <td class="muted">${h.remark||''}</td><td>${(h.media||[]).length}</td><td>${h.revision}</td>
+    <td class="muted">${h.remark||''}</td><td>${(h.media||[]).length}</td><td title="全局同步修订号，不是这套房的修改次数">${h.revision}</td>
     <td>${esc(h.updatedBy||'—')}</td>
     <td class="muted">${(h.updatedAt||'').slice(0,16)}</td>
     <td><button class="ghost" onclick="houseDetail(${i})">详情/编辑</button></td></tr>`).join('')
@@ -1175,15 +1175,17 @@ function captureVideoThumbs(){
 }
 function houseDetail(i){
   const h=STATE.houses[i];
-  const LABEL={roomNo:'房号',tower:'座',landlord:'房东',layout:'户型',price:'租金',password:'密码',remark:'备注'};
+  const LABEL={roomNo:'房号（不含座号）',tower:'座',landlord:'房东',layout:'户型',price:'租金',password:'密码',remark:'备注'};
   const f=(k,v)=>`<div class="field"><label>${LABEL[k]||k}</label><input id="f-${k}" value="${esc(v)}"></div>`;
   const ledger=(h.ledger||[]).map(e=>`<li><strong>${esc(e.at||e.ts)}</strong> · ${esc(e.operator)} · ${esc(e.action)}${e.detail?'：'+esc(e.detail):''}</li>`).join('');
   const media=(h.media||[]).map(m=>mediaItemHtml(h.roomKey,m)).join('');
-  openModal(`<h3>${h.roomNo} · 详情</h3>
+  openModal(`<h3>${esc(h.roomKey||h.roomNo)} · 详情</h3>
     <div class="detail-grid">
+      <div class="field"><label>完整房号</label><div class="muted">${esc(h.roomKey||h.roomNo)}</div></div>
       ${f('roomNo',h.roomNo)}${f('tower',h.tower)}${f('landlord',h.landlord)}${f('layout',h.layout)}
       ${f('price',h.price)}${f('password',h.password)}${f('remark',h.remark)}
       <div class="field"><label>状态</label><select id="f-status"><option value="available" ${h.status==='available'?'selected':''}>待租</option><option value="rented" ${h.status==='rented'?'selected':''}>已租</option></select></div>
+      <div class="field"><label>同步修订号（全局）</label><div class="muted">${h.revision}</div></div>
       <div class="field"><label>最后维护人</label><div class="muted">${esc(h.updatedBy||'—')}</div></div>
       <div class="field"><label>最后更新时间</label><div class="muted">${esc((h.updatedAt||'—').slice(0,16))}</div></div>
     </div>

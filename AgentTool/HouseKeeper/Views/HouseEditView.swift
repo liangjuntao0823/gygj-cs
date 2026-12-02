@@ -1480,15 +1480,19 @@ struct HouseEditView: View {
                     kind: snap.kind, fileURL: url, houseUid: houseUid,
                     onTranscodeProgress: { fraction in
                         Task { @MainActor in
-                            let overall = (Double(idx) + fraction) / Double(total)
+                            let finalizing = fraction < 0
+                            let safeFraction = finalizing ? 1.0 : max(0, min(1, fraction))
+                            let overall = (Double(idx) + safeFraction) / Double(total)
                             HouseSyncProgress.shared.updateTranscodeProgress(
                                 roomKey: snap.localRoomKey, direction: .upload,
-                                progress: overall, fraction: fraction)
+                                progress: overall, fraction: finalizing ? -1 : safeFraction)
                             if let taskID {
                                 SyncTaskCenter.shared.advance(
                                     id: taskID, done: idx, total: total,
-                                    note: "视频转码中 \(Int(fraction * 100))%",
-                                    currentFileFraction: fraction)
+                                    note: finalizing
+                                        ? "视频转码收尾中…"
+                                        : "视频转码中 \(Int(safeFraction * 100))%",
+                                    currentFileFraction: finalizing ? 0.99 : safeFraction)
                             }
                         }
                     },
