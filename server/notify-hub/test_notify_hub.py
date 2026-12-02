@@ -612,6 +612,55 @@ class TestAdminPushCustomization(unittest.TestCase):
         self.assertIn("剩余电量", low_docs["{remain}"])
         self.assertIn("阈值", low_docs["{threshold}"])
 
+    def test_house_template_exposes_each_field(self):
+        """房源模板要把每个字段拆开，后台可自己排版。"""
+        self.hub.register(code="123456", username="涛", bark_key=KEY_A)
+        res = self.hub.set_admin_settings({"channels": {"bark": {
+            "house:编辑保存": {
+                "title": "{房号} {操作类型}",
+                "body": ("房号：{房号}\n房号不含座：{房号不含座号}\n座：{座}\n"
+                         "房东：{房东}\n户型：{户型}\n租金：{租金}\n密码：{密码}\n"
+                         "备注：{备注}\n状态：{状态}\n操作人：{操作人}\n"
+                         "操作时间：{操作时间}\n变更：{变更详情}\n"
+                         "媒体：+{新增媒体}/-{删除媒体}\n"
+                         "原房号：{原房号} 新房号：{新房号}"),
+            }}}})
+        self.assertTrue(res["ok"])
+        data = {"roomKey": "1-2334上",
+                "fields": {"roomNo": "2334上", "tower": 1, "landlord": "康",
+                           "layout": "单间", "price": 1100, "password": "1234",
+                           "remark": "近地铁", "status": "available"},
+                "operator": "涛(iPhone)", "eventTime": "2026-12-02 19:38",
+                "action": "编辑保存", "changeSummary": "租金 1000→1100",
+                "mediaChanged": {"added": 2, "removed": 1},
+                "oldRoomKey": "1-2334", "newRoomKey": "1-2334上"}
+        title, body, _sub, _group, _icon = self.hub._customize(
+            "bark", "house", "编辑保存", "原题", "原文", "", data)
+        self.assertEqual(title, "1-2334上 编辑保存")
+        for expected in ("房号：1-2334上", "房号不含座：2334上", "座：1座",
+                         "房东：康", "户型：单间", "租金：1100", "密码：1234",
+                         "备注：近地铁", "状态：待租", "操作人：涛(iPhone)",
+                         "操作时间：2026-12-02 19:38", "变更：租金 1000→1100",
+                         "媒体：+2/-1", "原房号：1-2334 新房号：1-2334上"):
+            self.assertIn(expected, body)
+
+    def test_house_catalog_lists_each_field_with_docs(self):
+        catalog = self.hub.admin_catalog()
+        house = next(m for m in catalog["modules"] if m["module"] == "house")
+        edit = next(e for e in house["events"] if e["key"] == "house:编辑保存")
+        rename = next(e for e in house["events"] if e["key"] == "house:修改房号")
+        for ph in ("{房号}", "{房号不含座号}", "{座}", "{房东}", "{户型}",
+                   "{租金}", "{密码}", "{备注}", "{状态}", "{操作人}",
+                   "{操作时间}", "{操作类型}", "{变更详情}", "{新增媒体}",
+                   "{删除媒体}"):
+            self.assertIn(ph, edit["placeholders"])
+            self.assertTrue(next(d["desc"] for d in edit["placeholderDocs"]
+                                 if d["key"] == ph).strip())
+        for ph in ("{原房号}", "{新房号}"):
+            self.assertIn(ph, rename["placeholders"])
+            self.assertTrue(next(d["desc"] for d in rename["placeholderDocs"]
+                                 if d["key"] == ph).strip())
+
     def test_channel_templates_are_independent(self):
         self.hub.register(code="123456", username="涛", bark_key=KEY_A)
         res = self.hub.set_admin_settings({"channels": {

@@ -54,6 +54,35 @@ class HouseStoreTests(unittest.TestCase):
         self.assertEqual(len(pending), 1)
         self.assertEqual(pending[0]["originDeviceId"], "dev_origin")
 
+    def test_outbox_carries_house_fields_for_templates(self):
+        """后台房源模板需要逐字段占位符，outbox 必须带完整字段快照。"""
+        self.store.upsert_house(make_house(), operator="涛(iPhone)")
+        item = self.store.pending_outbox()[-1]
+        data = item["data"]
+        self.assertEqual(data["roomKey"], "1-2059")
+        self.assertEqual(data["operator"], "涛(iPhone)")
+        self.assertEqual(data["action"], "新增房源")
+        self.assertTrue(data["eventTime"])
+        self.assertEqual(data["fields"]["landlord"], "康")
+        self.assertEqual(data["fields"]["price"], 1100)
+        self.assertEqual(data["fields"]["status"], "available")
+        self.store.mark_outbox(item["id"], "sent")
+
+        self.store.upsert_house(make_house(price=1200), operator="涛(iPhone)",
+                                expected_revision=1)
+        item = self.store.pending_outbox()[-1]
+        data = item["data"]
+        self.assertEqual(data["fields"]["price"], 1200)
+        self.assertEqual(data["changeSummary"], "租金 1100→1200")
+        self.store.mark_outbox(item["id"], "sent")
+
+        self.store.hard_delete("1-2059", operator="涛(iPhone)", expected_revision=2)
+        item = self.store.pending_outbox()[-1]
+        data = item["data"]
+        self.assertEqual(data["action"], "删除房源")
+        self.assertEqual(data["fields"]["price"], 1200)
+        self.assertEqual(data["fields"]["landlord"], "康")
+
     def test_prune_history_keeps_pending_and_removes_old_rows(self):
         """保留策略只清已发送 outbox 和旧日志，pending outbox 绝不能被清。"""
         self.store.upsert_house(make_house(), operator="涛(iPhone)")

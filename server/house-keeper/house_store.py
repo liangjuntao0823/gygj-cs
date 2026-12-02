@@ -1163,6 +1163,7 @@ class HouseStore:
         title, body = self._compose_new(room_key, fields, operator, now)
         self._write_outbox(conn, event_id, room_key, "新增房源", operator,
                            title, body, {"fields": fields,
+                                         "changeSummary": "新增房源",
                                          "notifyScope": notify_scope,
                                          "notifyUserToken": notify_user_token},
                            origin_device_id, now)
@@ -1220,6 +1221,7 @@ class HouseStore:
         data = {"fieldChanges": [{"field": k, "oldValue": _display(k, o),
                                    "newValue": _display(k, n)} for k, o, n in changes],
                 "mediaChanged": media_changed,
+                "changeSummary": self._change_summary(changes, media_changed),
                 "notifyScope": notify_scope,
                 "notifyUserToken": notify_user_token}
         self._write_outbox(conn, event_id, room_key, action, operator, title, body,
@@ -1269,6 +1271,7 @@ class HouseStore:
             body = f"{operator} {action}（{human_time(now)}）"
             self._write_outbox(conn, event_id, room_key, action, operator, title, body,
                                {"deleted": deleted,
+                                "changeSummary": action,
                                 "notifyScope": notify_scope,
                                 "notifyUserToken": notify_user_token},
                                origin_device_id, now)
@@ -1354,12 +1357,20 @@ class HouseStore:
                 else:
                     conn.execute("DELETE FROM share_visits WHERE share_id=?", (sid,))
                     conn.execute("DELETE FROM share_records WHERE id=?", (sid,))
+            deleted_fields = {
+                "roomNo": existing["room_no"], "tower": int(existing["tower"]),
+                "landlord": existing["landlord"], "layout": existing["layout"],
+                "price": int(existing["price"]), "password": existing["password"],
+                "remark": existing["remark"], "status": existing["status"],
+            }
             conn.execute("DELETE FROM houses WHERE room_key=?", (room_key,))
             self._write_outbox(conn, event_id, room_key, action, operator, title, body,
                                {"deleted": True, "hardDelete": True,
+                                "fields": deleted_fields,
+                                "changeSummary": "彻底删除房源",
                                 "notifyScope": notify_scope,
                                 "notifyUserToken": notify_user_token},
-                               origin_device_id, now)
+                               origin_device_id, now, fields=deleted_fields)
             # 先提交数据库，再删磁盘：提交失败时房源与媒体都还在，不会出现
             # “房源已删、媒体文件也没了、事务却回滚”的半截状态。删盘失败只留孤儿。
             conn.commit()
@@ -1598,6 +1609,7 @@ class HouseStore:
                             "newValue": (_display(k, n) if k != "roomKey" else str(n))}
                             for k, o, n in changes],
                         "mediaChanged": True,
+                        "changeSummary": f"{old_key} → {new_key}",
                         "notifyScope": notify_scope,
                         "notifyUserToken": notify_user_token}
                 self._write_outbox(conn, event_id, new_key, "修改房号", operator,
@@ -1824,9 +1836,8 @@ class HouseStore:
         body = f"{operator} 新增房源（{human_time(now)}）：" + "，".join(bits)
         return title, body
 
-    def _compose_update(self, room_key, changes, media_changed, operator, now
-                        ) -> tuple[str, str]:
-        title = f"房源变更 · {room_key}"
+    @staticmethod
+    def _change_summary(changes, media_changed) -> str:
         parts = []
         for key, old_val, new_val in changes:
             label = FIELD_LABELS.get(key, key)
@@ -1836,16 +1847,41 @@ class HouseStore:
                 parts.append(f"新增媒体 {media_changed['added']} 项")
             if media_changed["removed"]:
                 parts.append(f"删除媒体 {media_changed['removed']} 项")
-        body = f"{operator} {('，'.join(parts) or '更新了房源')}（{human_time(now)}）"
+        return "，".join(parts)
+
+    def _compose_update(self, room_key, changes, media_changed, operator, now
+                        ) -> tuple[str, str]:
+        title = f"房源变更 · {room_key}"
+        body = f"{operator} {self._change_summary(changes, media_changed) or '更新了房源'}（{human_time(now)}）"
         return title, body
 
     def _write_outbox(self, conn, event_id, room_key, action, operator, title, body,
-                      data, origin_device_id, now) -> None:
+                      data, origin_device_id, now, fields=None) -> None:
+        """写待投递事件；统一补齐房源字段/操作人/操作时间，供后台逐字段占位符使用。"""
+        payload = dict(data) if isinstance(data, dict) else {}
+        snapshot = fields if isinstance(fields, dict) else None
+        if snapshot is None:
+            row = conn.execute(
+                "SELECT room_no,tower,landlord,layout,price,password,remark,status "
+                "FROM houses WHERE room_key=?", (room_key,)).fetchone()
+            if row is not None:
+                snapshot = {
+                    "roomNo": row["room_no"], "tower": row["tower"],
+                    "landlord": row["landlord"], "layout": row["layout"],
+                    "price": row["price"], "password": row["password"],
+                    "remark": row["remark"], "status": row["status"],
+                }
+        if snapshot is not None:
+            payload.setdefault("fields", snapshot)
+        payload.setdefault("roomKey", room_key)
+        payload.setdefault("operator", operator)
+        payload.setdefault("eventTime", human_time(now))
+        payload.setdefault("action", action)
         conn.execute(
             "INSERT INTO outbox (event_id,room_key,action,operator,title,body,data,"
             "origin_device_id,status,created_at) VALUES (?,?,?,?,?,?,?,?, 'pending',?)",
             (event_id, room_key, action, operator, title, body,
-             json.dumps(data, ensure_ascii=False), origin_device_id, iso(now)))
+             json.dumps(payload, ensure_ascii=False), origin_device_id, iso(now)))
 
     # ------------------------------------------------------------------
     # outbox 投递对接

@@ -81,7 +81,8 @@ DEFAULT_WECOM_RELAY = "http://127.0.0.1:8090"
 
 # 通知文案模板：用户可在 App 内自定义主标题/副标题/正文/是否显示时间；未自定义时用下列默认值。
 # 正文支持占位符：{label} 房号、{remain} 剩余电量、{threshold} 阈值、{uid} 户号、{time} 时间。
-_PLACEHOLDER_RE = re.compile(r"\{([a-zA-Z_]+)\}")
+# 支持中文占位符（如 {房号}、{房号不含座号}）和原有英文键。
+_PLACEHOLDER_RE = re.compile(r"\{([^{}]+)\}")
 
 DEFAULT_TEMPLATES: dict[str, dict[str, dict[str, Any]]] = {
     "meter": {
@@ -1272,6 +1273,41 @@ class HubRuntime:
         "{title}": "服务器运维告警原始标题（如：磁盘空间不足）",
         "{body}": "服务器运维告警原始正文（告警项、当前值和处理提示）",
     }
+    # 房源推送模板：把房源的每个字段都拆成独立占位符，方便后台自己排版。
+    # 中文键是后台展示的主键；同时兼容 roomKey/roomNo/... 等英文键，老模板不受影响。
+    HOUSE_FIELD_PLACEHOLDERS = (
+        "{房号}", "{房号不含座号}", "{座}", "{房东}", "{户型}",
+        "{租金}", "{密码}", "{备注}", "{状态}",
+        "{操作人}", "{操作时间}", "{操作类型}",
+    )
+    HOUSE_PLACEHOLDER_DOCS = {
+        "{title}": "房源通知原始标题（含房号，如：房源新增 · 1-2334上）",
+        "{body}": "房源通知原始正文（操作人、时间、变更内容）",
+        "{time}": "本次发送时间，格式：12-02 19:38",
+        "{房号}": "完整房号，含座号，如：1-2334上",
+        "{房号不含座号}": "房号本身，不含座号，如：2334上",
+        "{座}": "所在座，如：1座",
+        "{房东}": "房东姓名，如：康",
+        "{户型}": "户型，如：单间 / 户型复式",
+        "{租金}": "月租金数字，不带“元”，如：1100",
+        "{密码}": "门锁密码；没填时为空",
+        "{备注}": "房源备注；没有时为空",
+        "{状态}": "房源状态中文：待租 / 已租",
+        "{操作人}": "本次操作人，如：涛(iPhone)",
+        "{操作时间}": "本次操作时间，格式：2026-12-02 19:38",
+        "{操作类型}": "新增房源 / 编辑保存 / 修改房号 / 删除房源",
+        "{变更详情}": "字段变更摘要，如：租金 1000→1100；新增媒体 2 项",
+        "{新增媒体}": "本次新增媒体数量（数字）",
+        "{删除媒体}": "本次删除媒体数量（数字）",
+        "{原房号}": "改号前的完整房号",
+        "{新房号}": "改号后的完整房号",
+    }
+    HOUSE_EDIT_PLACEHOLDERS = HOUSE_FIELD_PLACEHOLDERS + (
+        "{变更详情}", "{新增媒体}", "{删除媒体}",
+    )
+    HOUSE_RENAME_PLACEHOLDERS = HOUSE_FIELD_PLACEHOLDERS + (
+        "{原房号}", "{新房号}", "{变更详情}",
+    )
     METER_PLACEHOLDER_DOCS = {
         "{label}": "电表显示名：优先用 App 备注的房号，没备注时按户号推导（兼容旧模板）",
         "{room}": "房号：{label} 的显式别名，推荐用这个；识别失败也不会回退成户号",
@@ -1302,10 +1338,18 @@ class HubRuntime:
             {"event": "summary", "name": "启动汇总", "placeholders": ("{body}",)},
         )},
         {"module": "house", "name": "房源", "events": (
-            {"event": "新增房源", "name": "新增房源"},
-            {"event": "编辑保存", "name": "编辑保存"},
-            {"event": "修改房号", "name": "修改房号"},
-            {"event": "删除房源", "name": "删除房源"},
+            {"event": "新增房源", "name": "新增房源",
+             "placeholders": HOUSE_FIELD_PLACEHOLDERS,
+             "placeholderDocs": HOUSE_PLACEHOLDER_DOCS},
+            {"event": "编辑保存", "name": "编辑保存",
+             "placeholders": HOUSE_EDIT_PLACEHOLDERS,
+             "placeholderDocs": HOUSE_PLACEHOLDER_DOCS},
+            {"event": "修改房号", "name": "修改房号",
+             "placeholders": HOUSE_RENAME_PLACEHOLDERS,
+             "placeholderDocs": HOUSE_PLACEHOLDER_DOCS},
+            {"event": "删除房源", "name": "删除房源",
+             "placeholders": HOUSE_FIELD_PLACEHOLDERS + ("{变更详情}",),
+             "placeholderDocs": HOUSE_PLACEHOLDER_DOCS},
             {"event": "ops", "name": "服务器运维告警",
              "placeholderDocs": HOUSE_OPS_PLACEHOLDER_DOCS},
         )},
@@ -1392,6 +1436,63 @@ class HubRuntime:
             keys.append("house:ops")
         return keys
 
+    @staticmethod
+    def _house_template_vars(data: dict[str, Any] | None) -> dict[str, str]:
+        """把房源事件里的字段拍平成模板变量，供后台逐字段排版。"""
+        payload = data if isinstance(data, dict) else {}
+        fields = payload.get("fields") if isinstance(payload.get("fields"), dict) else {}
+
+        def s(value: Any) -> str:
+            return "" if value is None else str(value)
+
+        room_key = s(payload.get("roomKey") or fields.get("roomKey"))
+        room_no = s(fields.get("roomNo") or payload.get("roomNo"))
+        tower = s(fields.get("tower") if fields.get("tower") is not None else payload.get("tower"))
+        status = s(fields.get("status") or payload.get("status"))
+        status_label = {"available": "待租", "rented": "已租"}.get(status, status)
+        operator = s(payload.get("operator"))
+        event_time = s(payload.get("eventTime"))
+        action = s(payload.get("action"))
+        change = s(payload.get("changeSummary"))
+        if not change and isinstance(payload.get("fieldChanges"), list):
+            labels = {"roomNo": "房号", "tower": "座", "landlord": "房东",
+                      "layout": "户型", "price": "租金", "password": "密码",
+                      "remark": "备注", "status": "状态", "roomKey": "房号"}
+            parts = []
+            for item in payload["fieldChanges"]:
+                if not isinstance(item, dict):
+                    continue
+                key = s(item.get("field"))
+                parts.append(f"{labels.get(key, key)} {s(item.get('oldValue'))}→"
+                             f"{s(item.get('newValue'))}")
+            change = "；".join(parts)
+        media = payload.get("mediaChanged") if isinstance(payload.get("mediaChanged"), dict) else {}
+        added = s(payload.get("mediaAdded") if payload.get("mediaAdded") is not None
+                  else media.get("added") or 0)
+        removed = s(payload.get("mediaRemoved") if payload.get("mediaRemoved") is not None
+                    else media.get("removed") or 0)
+        old_key = s(payload.get("oldRoomKey") or payload.get("renamedFrom"))
+        new_key = s(payload.get("newRoomKey") or payload.get("renamedTo"))
+        return {
+            "roomKey": room_key, "房号": room_key,
+            "roomNo": room_no, "房号不含座号": room_no,
+            "tower": tower, "座": f"{tower}座" if tower else "",
+            "landlord": s(fields.get("landlord")), "房东": s(fields.get("landlord")),
+            "layout": s(fields.get("layout")), "户型": s(fields.get("layout")),
+            "price": s(fields.get("price")), "租金": s(fields.get("price")),
+            "password": s(fields.get("password")), "密码": s(fields.get("password")),
+            "remark": s(fields.get("remark")), "备注": s(fields.get("remark")),
+            "status": status, "状态": status_label,
+            "operator": operator, "操作人": operator,
+            "eventTime": event_time, "操作时间": event_time,
+            "action": action, "操作类型": action,
+            "changeSummary": change, "变更详情": change,
+            "mediaAdded": added, "新增媒体": added,
+            "mediaRemoved": removed, "删除媒体": removed,
+            "oldRoomKey": old_key, "原房号": old_key,
+            "newRoomKey": new_key, "新房号": new_key,
+        }
+
     def _customize(self, channel: str, module: str, event_type: str, title: str, body: str,
                    subtitle: str = "", data: dict[str, Any] | None = None
                    ) -> tuple[str, str, str, str, str]:
@@ -1421,6 +1522,8 @@ class HubRuntime:
             for key, val in data.items():
                 if key not in vars_map and isinstance(val, (str, int, float, bool)):
                     vars_map[key] = str(val)
+            if module == "house":
+                vars_map.update(self._house_template_vars(data))
         if isinstance(tpl, dict):
             tpl_title = str(tpl.get("title") or "").strip()
             tpl_body = str(tpl.get("body") or "").strip()
@@ -2537,9 +2640,18 @@ class HubRuntime:
             data = {"label": "1座1043A", "room": "1座1043A", "uid": "011064",
                     "remain": "12.5", "threshold": "30", "test": True}
         elif module == "house":
-            title = "【测试】房源动态模板"
-            body = "新增房源：1座2334上，租金 1100 元。"
-            data = {"title": "新增房源", "body": body, "test": True}
+            title = "【测试】房源动态 · 1-2334上"
+            body = "涛(iPhone) 新增房源（12-02 19:38）：租金 1100，房东 康，状态 待租"
+            data = {"title": "新增房源", "body": body, "test": True,
+                    "roomKey": "1-2334上",
+                    "fields": {"roomNo": "2334上", "tower": 1, "landlord": "康",
+                               "layout": "单间", "price": 1100, "password": "1234",
+                               "remark": "近地铁", "status": "available"},
+                    "operator": "涛(iPhone)", "eventTime": time.strftime("%Y-%m-%d %H:%M"),
+                    "action": event_type or "新增房源",
+                    "changeSummary": "租金 1000→1100",
+                    "mediaChanged": {"added": 2, "removed": 0},
+                    "oldRoomKey": "1-2334", "newRoomKey": "1-2334上"}
         elif module == "todo":
             title = "【测试】待办提醒模板"
             body = "有一条待办将在 10 分钟后到期，请及时处理。"
