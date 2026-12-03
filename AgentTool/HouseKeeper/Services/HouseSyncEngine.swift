@@ -512,7 +512,7 @@ final class HouseSyncEngine: ObservableObject {
                 } else if local != nil && !metaMismatch && !uidMismatch && !countMismatch {
                     // b79 首次升级：老库里没有 mediaRev 记录，但元数据 revision、
                     // 磁盘文件数、记录数都和服务器一致，直接补写基线，不再把 245 套全拉一遍。
-                    HouseSyncDeltaStore.setMediaRev(k.revision, forKey: k.roomKey)
+                    HouseSyncDeltaStore.setMediaRev(k.revision, for: k.roomKey)
                 } else if local != nil {
                     mediaStale = true
                 }
@@ -691,7 +691,7 @@ final class HouseSyncEngine: ObservableObject {
                     mediaNeedsAttention($0, remote: remote, roomKey: key)
                 } ?? true
                 if media.failed == 0 && !missing {
-                    HouseSyncDeltaStore.setMediaRev(remote.revision, forKey: key)
+                    HouseSyncDeltaStore.setMediaRev(remote.revision, for: key)
                     HouseSyncDeltaStore.clearReason(key, reason: .metadata)
                     HouseSyncDeltaStore.clearReason(key, reason: .media)
                     HouseSyncDeltaStore.clearReason(key, reason: .detail)
