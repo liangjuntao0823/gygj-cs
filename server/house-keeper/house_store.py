@@ -488,6 +488,133 @@ class HouseStore:
         with self._lock:
             return self._top_revision(self._conn)
 
+    # ---- b79：轻量变化清单 / 房号快照 ---------------------------------
+    # 旧 list_houses 即使增量也会把每套房的密码和完整 media 数组带回来。
+    # 日常同步只需要“哪套房、哪个 revision、几个媒体”，详情按需单套取。
+
+    @staticmethod
+    def _encode_change_cursor(revision: int, room_key: str) -> str:
+        raw = json.dumps([int(revision), str(room_key)],
+                         ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    @staticmethod
+    def _decode_change_cursor(cursor: str | None) -> tuple[int, str] | None:
+        raw = str(cursor or "").strip()
+        if not raw:
+            return None
+        try:
+            padded = raw + "=" * (-len(raw) % 4)
+            value = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
+            if isinstance(value, list) and len(value) == 2:
+                return int(value[0]), str(value[1])
+        except Exception:
+            pass
+        raise ValueError("bad cursor")
+
+    def changes(self, since: int | None = 0, until: int | None = None,
+                cursor: str | None = None, limit: int = 500) -> dict[str, Any]:
+        """只返回 revision 摘要和墓碑，不返回密码、媒体数组。
+
+        - since 为空/负数/大于当前最高版本：客户端没有可信基线，resetRequired=True，
+          应改走 keys 全量房号快照，而不是把当前内容当成“没有变化”。
+        - until 固定首次请求的快照，后续翻页不变，避免翻页期间新增导致漂移。
+        - 墓碑最多 500 条；超过则 complete=False，客户端改走 keys 对账，绝不静默漏删。
+        """
+        limit = max(1, min(500, int(limit or 500)))
+        with self._lock:
+            current_top = self._top_revision(self._conn)
+            reset_required = since is None or int(since) < 0 or int(since) > current_top
+            if reset_required:
+                return {"serverTime": iso(now_local()), "topRevision": current_top,
+                        "currentTopRevision": current_top, "houses": [],
+                        "deleted": [], "deletedTotal": 0, "deletedHasMore": False,
+                        "nextCursor": "", "complete": True, "resetRequired": True,
+                        "count": 0}
+            since_i = int(since)
+            effective_until = int(until) if until is not None else current_top
+            cursor_value = self._decode_change_cursor(cursor)
+            cond = ["revision > ?", "revision <= ?"]
+            params: list[Any] = [since_i, effective_until]
+            if cursor_value is not None:
+                cr, ck = cursor_value
+                cond.append("(revision > ? OR (revision = ? AND room_key > ?))")
+                params.extend([cr, cr, ck])
+            sql = (
+                "SELECT h.room_key, h.house_uid, h.revision, h.is_deleted, "
+                "h.updated_at, h.updated_by, "
+                "(SELECT COUNT(*) FROM media_refs m WHERE m.room_key=h.room_key) AS media_count "
+                "FROM houses h WHERE " + " AND ".join(cond) +
+                " ORDER BY h.revision, h.room_key LIMIT ?")
+            fetched = self._conn.execute(sql, params + [limit + 1]).fetchall()
+            has_extra = len(fetched) > limit
+            rows = fetched[:limit]
+            next_cursor = ""
+            if has_extra and rows:
+                last = rows[-1]
+                next_cursor = self._encode_change_cursor(
+                    int(last["revision"]), str(last["room_key"]))
+            houses = [{
+                "roomKey": r["room_key"],
+                "houseUid": r["house_uid"] if "house_uid" in r.keys() else "",
+                "revision": int(r["revision"]),
+                "isDeleted": bool(r["is_deleted"]),
+                "mediaCount": int(r["media_count"] or 0),
+                "updatedAt": r["updated_at"],
+                "updatedBy": r["updated_by"],
+            } for r in rows]
+
+            dcond = ["deleted_revision > ?", "deleted_revision <= ?"]
+            dparams: list[Any] = [since_i, effective_until]
+            deleted_total = int(self._conn.execute(
+                "SELECT COUNT(*) AS c FROM house_tombstones WHERE " + " AND ".join(dcond),
+                dparams).fetchone()["c"])
+            deleted_rows = self._conn.execute(
+                "SELECT * FROM house_tombstones WHERE " + " AND ".join(dcond) +
+                " ORDER BY deleted_revision, room_key LIMIT 501", dparams).fetchall()
+            deleted_has_more = len(deleted_rows) > 500
+            deleted = [{
+                "roomKey": r["room_key"],
+                "houseUid": r["house_uid"] if "house_uid" in r.keys() else "",
+                "deletedRevision": int(r["deleted_revision"]),
+                "deletedAt": r["deleted_at"],
+                "reason": r["reason"],
+                "movedTo": r["moved_to"],
+            } for r in deleted_rows[:500]]
+            return {"serverTime": iso(now_local()), "topRevision": effective_until,
+                    "currentTopRevision": current_top, "houses": houses,
+                    "deleted": deleted, "deletedTotal": deleted_total,
+                    "deletedHasMore": deleted_has_more,
+                    "nextCursor": next_cursor,
+                    "complete": not has_extra and not deleted_has_more,
+                    "resetRequired": False, "count": len(houses)}
+
+    def keys_snapshot(self) -> dict[str, Any]:
+        """全量房号 + 每套 revision 的轻量快照，用于启动/24h 兜底核对。
+
+        不含密码、不含媒体数组；245 套也只有几十 KB。客户端拿它和本地
+        revMap/房号集合对比，能发现“墓碑过期、游标跳号、同房号重建”。
+        """
+        with self._lock:
+            current_top = self._top_revision(self._conn)
+            rows = self._conn.execute(
+                "SELECT h.room_key, h.house_uid, h.revision, h.is_deleted, "
+                "h.updated_at, "
+                "(SELECT COUNT(*) FROM media_refs m WHERE m.room_key=h.room_key) AS media_count "
+                "FROM houses h WHERE h.is_deleted=0 "
+                "ORDER BY h.tower, h.room_no, h.room_key").fetchall()
+            houses = [{
+                "roomKey": r["room_key"],
+                "houseUid": r["house_uid"] if "house_uid" in r.keys() else "",
+                "revision": int(r["revision"]),
+                "isDeleted": False,
+                "mediaCount": int(r["media_count"] or 0),
+                "updatedAt": r["updated_at"],
+            } for r in rows]
+            return {"serverTime": iso(now_local()), "topRevision": current_top,
+                    "currentTopRevision": current_top, "houses": houses,
+                    "count": len(houses)}
+
     @staticmethod
     def _encode_cursor(tower: int, room_no: str, room_key: str) -> str:
         raw = json.dumps([int(tower), str(room_no), str(room_key)],

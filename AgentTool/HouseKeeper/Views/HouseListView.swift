@@ -1615,34 +1615,23 @@ struct HouseListView: View {
         let taskID: UUID
         if let retryTaskID {
             taskID = retryTaskID
-            syncCenter.advance(id: taskID, done: 0, note: "正在补传本机改动")
+            syncCenter.advance(id: taskID, done: 0, note: "正在核对服务器变化")
         } else {
             taskID = syncCenter.begin(kind: .cloudPull,
                                       title: "同步服务器房源",
                                       total: 1,
-                                      note: "正在补传本机改动")
+                                      note: "正在核对服务器变化")
         }
         do {
-            // b31：刷新只做“服务器 → 本机”，不再自动补传本机改动。
-            // 本机改动由任务中心逐套确认上传，避免刷新动作顺带把本地房源推到服务器。
-            syncCenter.advance(id: taskID, done: 0, note: "正在拉取服务器房源")
-            let preview = try? await HouseRepository.shared.preview()
-            if let preview {
-                syncCenter.advance(id: taskID, done: 0,
-                                   total: max(1, preview.newKeys.count + preview.updatedKeys.count),
-                                   note: "正在拉取服务器房源",
-                                   detail: "准备应用服务器变化")
-            }
-            // 手动同步一律全量核对：预览只负责告诉用户“有哪些变化”，不能拿它决定拉取方式。
-            // 本机若留着回收站旧记录/旧字段，预览会算“修改”而不是“新增”，
-            // 只靠增量 since 仍然会把这些房当成已看过，出现“提示有变化、点同步不回来”。
-            let forceFull = true
-            let resumeKeys = Set(syncCenter.task(id: taskID)?.checkpoint?.completedKeys ?? [])
-            let result = try await HouseRepository.shared.pull(
-                reportMediaTask: true, deep: deep, forceFull: forceFull, taskID: taskID,
-                resumeKeys: resumeKeys
+            // b31：刷新只做“服务器 → 本机”，不自动补传本机改动。
+            // b79：手动/深度统一走 syncDelta：只拉 changes 摘要里的房，单房失败写 dirty；
+            // 不再 forceFull=true 把 245 套详情和媒体全部重跑一遍。
+            syncCenter.advance(id: taskID, done: 0, note: "正在拉取服务器变化")
+            let result = try await HouseRepository.shared.syncDelta(
+                trigger: deep ? .deep : .manual,
+                taskID: taskID
             ) { done, total, roomKey in
-                syncCenter.advance(id: taskID, done: done, total: total,
+                syncCenter.advance(id: taskID, done: done, total: max(total, 1),
                                    note: "正在同步 \(roomKey)",
                                    detail: "已同步 \(done)/\(total) 套")
             }
@@ -1653,8 +1642,8 @@ struct HouseListView: View {
             if let mediaNote = result.mediaNote {
                 tail += "；\(mediaNote)"
             }
-            let changeText = preview?.resultText ?? (result.changed > 0
-                ? "已同步 \(result.changed) 套房源" : "已刷新，无变化")
+            let changeText = result.changed > 0
+                ? "已同步 \(result.changed) 套房源" : "已刷新，无变化"
             let toast = changeText + tail
             showToast(toast)
             if result.paused {
@@ -1664,11 +1653,12 @@ struct HouseListView: View {
                 showToast("已暂停，点任务中心的「继续」接着上次进度")
                 return .paused
             }
-            if result.mediaFailed > 0 {
-                let fail = "有 \(result.mediaFailed) 个媒体没下载成功，任务未完成，点重试"
+            if result.mediaFailed > 0 || result.detailFailed > 0 {
+                let fail = "有 \(max(result.mediaFailed, result.detailFailed)) 套房源/媒体没同步完，已记入待补队列，点重试"
                 showToast(fail, isError: true)
                 syncCenter.finish(id: taskID, success: false, failure: fail,
-                                  note: "房源元数据已同步，媒体还差 \(result.mediaFailed) 个")
+                                  note: "已完成的房不会重跑，失败房下次优先补",
+                                  detail: result.details.prefix(40).joined(separator: "\n"))
                 return .failed(fail)
             }
             let note = changeText + (result.mediaTotal > 0 ? "，媒体已随每套房补齐" : "")
@@ -1710,8 +1700,9 @@ struct HouseListView: View {
                 let preview = try await HouseRepository.shared.preview()
                 await MainActor.run {
                     isSyncing = false
-                    // b31：无变化不再弹“与服务器同步房源？”确认框（旧版这里直接提示“已刷新，无变化”）。
-                    if preview.isEmpty {
+                    // b31：无变化不再弹确认框；但深度核对必须继续跑，
+                    // 否则“长按深度刷新”会被空预览直接挡掉，磁盘孤儿永远不会被审计。
+                    if preview.isEmpty && !deep {
                         showToast("已刷新，无变化")
                     } else if hidden > 0 {
                         refreshPrompt = .hidden(count: hidden, deep: deep, summary: preview.summary)

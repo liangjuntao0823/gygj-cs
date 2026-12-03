@@ -157,6 +157,26 @@ final class HouseRepository {
                                                      onHouseProgress: onHouseProgress)
     }
 
+    /// b79：视图统一入口。自动/手动/单房/深度都从这里进，不再各自用 preview+pull 拼。
+    func syncDelta(trigger: HouseSyncTrigger,
+                   filterKeys: Set<String>? = nil,
+                   taskID: UUID? = nil,
+                   onHouseProgress: ((_ done: Int, _ total: Int, _ roomKey: String) -> Void)? = nil
+    ) async throws -> HousePullResult {
+        guard let context = requireContext() else {
+            return HousePullResult(changed: 0, mediaTotal: 0, mediaDownloaded: 0,
+                                   mediaFailed: 0, mediaTaskID: nil)
+        }
+        return try await HouseSyncEngine.shared.syncDelta(
+            context: context, trigger: trigger, filterKeys: filterKeys,
+            taskID: taskID, onHouseProgress: onHouseProgress)
+    }
+
+    /// 单房刷新：只同步这一套的元数据+媒体，不跑全量、不碰其他房。
+    func syncSingleHouse(_ roomKey: String) async throws -> HousePullResult {
+        try await syncDelta(trigger: .single, filterKeys: [roomKey])
+    }
+
     /// 单房刷新：只取这一套的服务器权威记录，返回给详情页做新旧值对比；
     /// 用户确认后再调用 applySingleRemote 落本机。
     func fetchRemoteSingle(roomKey: String) async throws -> RemoteHouse? {
@@ -231,107 +251,91 @@ final class HouseRepository {
     /// b56：60 秒自动检查不再写任务中心「最近完成」，只有手动点同步才建任务记录。
     /// b55：传入 resumeTaskID 表示用户点了「继续」，只用于兼容旧版暂停的自动任务。
     func autoPull(resumeTaskID: UUID? = nil) async throws -> HousePullResult {
-        var taskID: UUID?
-        var previewData: HouseChangePreview?
-        var resumeKeys: Set<String> = []
-        // 预览发现“服务器有、本机没有”的房号时，只单套取这几套，不再全量重拉。
-        // 旧逻辑为防 since 越过新房 revision 走了 forceFull，导致每新增一套都把所有房源和媒体重跑一遍。
-        var seedKeys: Set<String> = []
+        guard let context = requireContext() else {
+            return HousePullResult(changed: 0, mediaTotal: 0, mediaDownloaded: 0,
+                                   mediaFailed: 0, mediaTaskID: nil)
+        }
+
+        // 旧版暂停任务续跑：仍按 checkpoint 跳过已完成房号。
+        // 日常自动/手动/单房同步已统一走 syncDelta，不再先 preview 全量清单。
         if let resumeTaskID {
             guard let task = SyncTaskCenter.shared.task(id: resumeTaskID) else {
                 return HousePullResult(changed: 0, mediaTotal: 0, mediaDownloaded: 0,
                                        mediaFailed: 0, mediaTaskID: nil)
             }
-            taskID = resumeTaskID
-            previewData = nil
-            resumeKeys = Set(task.checkpoint?.completedKeys ?? [])
+            let resumeKeys = Set(task.checkpoint?.completedKeys ?? [])
             SyncTaskCenter.shared.advance(id: resumeTaskID, done: resumeKeys.count,
                                           total: max(task.total, resumeKeys.count),
                                           note: "继续同步，跳过已完成的 \(resumeKeys.count) 套")
-        } else {
-            // 有暂停中的同步任务时，60 秒轮询不得绕开用户直接开跑。
-            if SyncTaskCenter.shared.hasPausedAutoSync() {
-                return HousePullResult(changed: 0, mediaTotal: 0, mediaDownloaded: 0,
-                                       mediaFailed: 0, mediaTaskID: nil)
-            }
-            let p = try await preview()
-            guard !p.isEmpty else {
-                return HousePullResult(changed: 0, mediaTotal: 0, mediaDownloaded: 0,
-                                       mediaFailed: 0, mediaTaskID: nil)
-            }
-            previewData = p
-            // 自动对账走增量：新增房号只按 key 单套补拉（pull 内部 getHouse + 只补这套的媒体），
-            // 普通字段/媒体修改交给 since 拉取。只有首次安装/本机无房/未建立游标时才全量。
-            seedKeys = Set(p.newKeys)
-            // 关键：这里不 begin 任务，自动检查只做静默拉取 + 横幅 + 本机日志。
-        }
-        do {
-            let result = try await pull(forceFull: false, seedKeys: seedKeys,
-                                        taskID: taskID, resumeKeys: resumeKeys) { done, total, roomKey in
-                guard let taskID else { return }
-                SyncTaskCenter.shared.advance(id: taskID, done: done, total: total,
+            let result = try await pull(forceFull: false, taskID: resumeTaskID,
+                                        resumeKeys: resumeKeys) { [weak self] done, total, roomKey in
+                guard let self else { return }
+                SyncTaskCenter.shared.advance(id: resumeTaskID, done: done, total: total,
                                               note: self.resultPausedLabel(done: done, total: total, roomKey: roomKey),
                                               detail: "已同步 \(done)/\(total) 套（账本+媒体）")
             }
-            if result.paused, let taskID {
-                SyncTaskCenter.shared.markPaused(id: taskID,
+            if result.paused {
+                SyncTaskCenter.shared.markPaused(id: resumeTaskID,
                                                   completedKeys: result.completedKeys,
                                                   done: result.done, total: result.total)
-                return result
-            }
-            let detailText = autoSyncDetailText(result)
-            let summary = previewData?.resultText
-                ?? (result.changed > 0 ? "已同步 \(result.changed) 套房源" : "已核对服务器")
-            // 只有旧版暂停任务续跑才结算任务；普通自动同步不碰任务中心。
-            if let taskID {
-                if result.conflictCount > 0 {
-                    SyncTaskCenter.shared.finish(
-                        id: taskID, success: false,
-                        failure: "有 \(result.conflictCount) 套房源字段冲突，自动同步已暂停；请到房源编辑页选择“覆盖服务器”或“放弃本机”",
-                        note: "冲突未处理，本机内容没有被覆盖",
-                        detail: detailText)
-                } else if result.mediaFailed > 0 {
-                    SyncTaskCenter.shared.finish(
-                        id: taskID, success: false,
-                        failure: "有 \(result.mediaFailed) 个媒体没下载成功，任务未完成，点重试",
-                        note: "房源元数据已同步，媒体还差 \(result.mediaFailed) 个",
-                        detail: detailText)
-                } else {
-                    SyncTaskCenter.shared.finish(id: taskID, success: true,
-                                                 note: summary,
-                                                 result: result.changed > 0
-                                                    ? "已拉取 \(result.changed) 套；媒体 \(result.mediaDownloaded)/\(result.mediaTotal)"
-                                                    : "服务器无变化",
-                                                 detail: detailText)
-                }
-            }
-            // b55/b56：自动同步只有确实拉到变化且整套成功才写本机日志；
-            // b68：无变化的自动核对不再产生日志。
-            if result.mediaFailed == 0 && result.conflictCount == 0
-                && (result.changed > 0 || result.mediaDownloaded > 0) {
-                BackupLogStore.log(category: "房源", action: "自动同步服务器房源",
-                                   result: "成功",
-                                   detail: summary + (detailText.isEmpty ? "" : "；\(detailText)"),
-                                   cloud: false)
-                if result.changed > 0 || !result.details.isEmpty {
-                    UserDefaults.standard.set(taskID?.uuidString ?? "",
-                                              forKey: HouseAutoSyncNotice.bannerTaskKey)
-                    UserDefaults.standard.set(detailText, forKey: HouseAutoSyncNotice.bannerDetailKey)
-                    var info: [String: Any] = ["detail": detailText]
-                    if let taskID { info["taskID"] = taskID }
-                    NotificationCenter.default.post(name: .houseAutoSyncSucceeded,
-                                                    object: nil,
-                                                    userInfo: info)
-                }
+            } else if result.conflictCount > 0 {
+                SyncTaskCenter.shared.finish(
+                    id: resumeTaskID, success: false,
+                    failure: "有 \(result.conflictCount) 套房源字段冲突，自动同步已暂停；请到房源编辑页选择“覆盖服务器”或“放弃本机”",
+                    note: "冲突未处理，本机内容没有被覆盖",
+                    detail: autoSyncDetailText(result))
+            } else if result.mediaFailed > 0 || result.detailFailed > 0 {
+                SyncTaskCenter.shared.finish(
+                    id: resumeTaskID, success: false,
+                    failure: "有 \(max(result.mediaFailed, result.detailFailed)) 套房源/媒体没同步完，点重试",
+                    note: "已完成的房不会重跑，失败房下次优先补",
+                    detail: autoSyncDetailText(result))
+            } else {
+                SyncTaskCenter.shared.finish(id: resumeTaskID, success: true,
+                                             note: "已同步 \(result.changed) 套",
+                                             result: "已拉取 \(result.changed) 套；媒体 \(result.mediaDownloaded)/\(result.mediaTotal)",
+                                             detail: autoSyncDetailText(result))
             }
             return result
-        } catch {
-            if let taskID {
-                SyncTaskCenter.shared.finish(id: taskID, success: false,
-                                             failure: "自动同步失败：\(error.localizedDescription)")
-            }
-            throw error
         }
+
+        // 有暂停中的同步任务时，60 秒轮询不得绕开用户直接开跑。
+        if SyncTaskCenter.shared.hasPausedAutoSync() {
+            return HousePullResult(changed: 0, mediaTotal: 0, mediaDownloaded: 0,
+                                   mediaFailed: 0, mediaTaskID: nil)
+        }
+
+        let result = try await HouseSyncEngine.shared.syncDelta(
+            context: context, trigger: .automatic)
+        let detailText = autoSyncDetailText(result)
+        let summary = result.changed > 0
+            ? "已同步 \(result.changed) 套房源"
+            : "服务器无变化"
+
+        // 自动同步不落任务中心（没有手动任务），但失败必须明确，不能把 dirty 当成功。
+        if result.conflictCount > 0 {
+            BackupLogStore.log(category: "房源", action: "自动同步服务器房源",
+                               result: "未完成",
+                               detail: "有 \(result.conflictCount) 套字段冲突，本机内容未被覆盖",
+                               cloud: false)
+        } else if result.mediaFailed > 0 || result.detailFailed > 0 {
+            BackupLogStore.log(category: "房源", action: "自动同步服务器房源",
+                               result: "部分失败",
+                               detail: "有 \(max(result.mediaFailed, result.detailFailed)) 套房源/媒体没同步完，已记入待补队列；\(detailText)",
+                               cloud: false)
+        } else if result.changed > 0 || result.mediaDownloaded > 0 {
+            BackupLogStore.log(category: "房源", action: "自动同步服务器房源",
+                               result: "成功",
+                               detail: summary + (detailText.isEmpty ? "" : "；\(detailText)"),
+                               cloud: false)
+            if result.changed > 0 || !result.details.isEmpty {
+                UserDefaults.standard.set("", forKey: HouseAutoSyncNotice.bannerTaskKey)
+                UserDefaults.standard.set(detailText, forKey: HouseAutoSyncNotice.bannerDetailKey)
+                NotificationCenter.default.post(name: .houseAutoSyncSucceeded,
+                                                object: nil, userInfo: ["detail": detailText])
+            }
+        }
+        return result
     }
 
     /// 进度文案里带一点人话；不要把“已完成 235 套”写成干巴巴的百分比。

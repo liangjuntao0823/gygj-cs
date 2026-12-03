@@ -1207,6 +1207,53 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
             return True
 
         # ---- 集合级 ----
+        # b79：日常增量只拿摘要（房号/revision/媒体数/墓碑），不拿密码和媒体数组。
+        if path == f"{PREFIX}/changes" and method == "GET":
+            if not auth_house():
+                return True
+            q = _q(handler)
+            since = int(q["since"]) if q.get("since", "").isdigit() else None
+            until = int(q["until"]) if q.get("until", "").isdigit() else None
+            try:
+                page_size = max(1, min(500, int(q.get("pageSize") or 500)))
+            except ValueError:
+                page_size = 500
+            try:
+                payload = store.changes(since=since, until=until,
+                                        cursor=q.get("cursor") or None,
+                                        limit=page_size)
+            except ValueError:
+                return send(400, {"ok": False, "error": "bad_cursor",
+                                  "detail": "分页游标无效，请重新从第一页拉取"})
+            envelope = {"ok": True, **payload}
+            canonical = {k: v for k, v in envelope.items() if k != "serverTime"}
+            raw = json.dumps(canonical, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            etag = '"' + hashlib.sha1(raw).hexdigest() + '"'
+            if (handler.headers.get("If-None-Match") or "").strip() == etag:
+                handler.send_response(304)
+                handler.send_header("ETag", etag)
+                handler.send_header("Cache-Control", "no-store")
+                handler.end_headers()
+                return True
+            return handler._send(envelope, 200, {"ETag": etag, "Cache-Control": "no-store"})
+
+        # b79：启动/24h 兜底房号快照；只回 roomKey/revision/houseUid/mediaCount。
+        if path == f"{PREFIX}/keys" and method == "GET":
+            if not auth_house():
+                return True
+            payload = store.keys_snapshot()
+            envelope = {"ok": True, **payload}
+            canonical = {k: v for k, v in envelope.items() if k != "serverTime"}
+            raw = json.dumps(canonical, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            etag = '"' + hashlib.sha1(raw).hexdigest() + '"'
+            if (handler.headers.get("If-None-Match") or "").strip() == etag:
+                handler.send_response(304)
+                handler.send_header("ETag", etag)
+                handler.send_header("Cache-Control", "no-store")
+                handler.end_headers()
+                return True
+            return handler._send(envelope, 200, {"ETag": etag, "Cache-Control": "no-store"})
+
         if path == f"{PREFIX}/houses" and method == "GET":
             if not auth_house():
                 return True

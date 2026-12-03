@@ -948,12 +948,18 @@ struct HouseDetailView: View {
             }
             let lines = singleHouseDiff(local: house, remote: remote)
             if lines.isEmpty {
-                // 单房刷新只比“记录数”时，旧版本留在本机目录里的孤儿文件不会触发差异；
-                // 用户点刷新就是想把这套房对齐服务器，所以这里按服务器媒体清单再清一次磁盘。
-                let cleaned = pruneOrphanLocalMedia(remote: remote)
-                showCloudToast(cleaned > 0
-                    ? "已是最新，已清理 \(cleaned) 个多余本地文件"
-                    : "已是最新，服务器没有变化")
+                // b79：无字段差异也要真正跑一次单房增量：同步器会按服务器媒体清单
+                // 对账记录+磁盘，把 1-2131下 这种“服务器 6 个、本机文件 13 个”的旧文件清掉。
+                let before = MediaStore.existingFileNames(roomKey: roomKey).count
+                let result = try await HouseRepository.shared.syncSingleHouse(roomKey)
+                let after = MediaStore.existingFileNames(roomKey: roomKey).count
+                if result.detailFailed > 0 || result.mediaFailed > 0 {
+                    showCloudToast("已是最新，但有媒体没对齐，已记入待补队列")
+                } else {
+                    showCloudToast(after < before
+                        ? "已是最新，已清理 \(before - after) 个多余本地文件"
+                        : "已是最新，服务器没有变化")
+                }
                 return
             }
             var text = lines.joined(separator: "\n")

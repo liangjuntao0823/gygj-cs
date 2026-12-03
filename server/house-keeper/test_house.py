@@ -608,6 +608,60 @@ class IncrementalSyncTests(unittest.TestCase):
         self.assertIn("1-1004", [x["roomKey"] for x in out["deleted"]])
         self.assertIn("2-1004", [h["roomKey"] for h in out["houses"]])
 
+    def test_changes_summary_has_no_password_or_media(self):
+        media = [{"objectKey": "houses/1-1005/a.jpg",
+                  "fileName": "a.jpg", "kind": "image"}]
+        self.store.media.house_path("1-1005", "a.jpg").parent.mkdir(parents=True, exist_ok=True)
+        self.store.media.house_path("1-1005", "a.jpg").write_bytes(b"a")
+        payload = make_house("1-1005", media=media)
+        payload["password"] = "20232131"
+        self.store.upsert_house(payload, operator="涛(iPhone)")
+        out = self.store.changes(since=0)
+        self.assertFalse(out["resetRequired"])
+        self.assertTrue(out["complete"])
+        item = out["houses"][0]
+        self.assertEqual(item["roomKey"], "1-1005")
+        self.assertGreaterEqual(item["revision"], 1)
+        self.assertEqual(item["mediaCount"], 1)
+        self.assertNotIn("password", item)
+        self.assertNotIn("media", item)
+        self.assertNotIn("20232131", repr(out))
+
+    def test_changes_pagination_and_tombstone(self):
+        for i in range(5):
+            self.store.upsert_house(make_house(f"1-11{i:02d}"), operator="涛(iPhone)")
+        first = self.store.changes(since=0, limit=2)
+        self.assertFalse(first["complete"])
+        self.assertEqual(len(first["houses"]), 2)
+        self.assertTrue(first["nextCursor"])
+        second = self.store.changes(since=0, until=first["topRevision"],
+                                    cursor=first["nextCursor"], limit=2)
+        self.assertEqual(len(second["houses"]), 2)
+        seen = {h["roomKey"] for h in first["houses"] + second["houses"]}
+        self.assertEqual(len(seen), 4)
+        self.store.hard_delete("1-1100", operator="涛(iPhone)", origin_device_id="dev")
+        out = self.store.changes(since=0)
+        self.assertIn("1-1100", [x["roomKey"] for x in out["deleted"]])
+
+    def test_keys_snapshot_is_light_and_complete(self):
+        a = self.store.upsert_house(make_house("1-1201"), operator="涛(iPhone)")
+        self.store.upsert_house(make_house("2-1202", tower=2), operator="涛(iPhone)")
+        out = self.store.keys_snapshot()
+        self.assertEqual(out["count"], 2)
+        keys = {h["roomKey"]: h for h in out["houses"]}
+        self.assertIn("1-1201", keys)
+        self.assertIn("2-1202", keys)
+        self.assertEqual(keys["1-1201"]["revision"], a["revision"])
+        self.assertNotIn("password", keys["1-1201"])
+        self.assertNotIn("media", keys["1-1201"])
+
+    def test_changes_reset_required_when_cursor_ahead(self):
+        self.store.upsert_house(make_house("1-1301"), operator="涛(iPhone)")
+        out = self.store.changes(since=999999)
+        self.assertTrue(out["resetRequired"])
+        self.assertEqual(out["houses"], [])
+        self.assertEqual(out["deleted"], [])
+
 
 class BackupConsoleTests(unittest.TestCase):
     def setUp(self):

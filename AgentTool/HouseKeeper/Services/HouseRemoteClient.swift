@@ -125,6 +125,82 @@ struct RemoteHouseList: Codable {
     }
 }
 
+/// b79：轻量变化摘要。只用于判断“哪套房变了”，详情再单套 GET。
+struct RemoteHouseChange: Codable, Hashable, Identifiable {
+    let roomKey: String
+    let houseUid: String?
+    let revision: Int
+    let isDeleted: Bool?
+    let mediaCount: Int?
+    let updatedAt: String?
+    let updatedBy: String?
+    var id: String { roomKey }
+}
+
+struct RemoteHouseChanges: Codable {
+    let ok: Bool
+    let serverTime: String?
+    let topRevision: Int
+    let currentTopRevision: Int?
+    let complete: Bool
+    let resetRequired: Bool
+    let houses: [RemoteHouseChange]
+    let deleted: [RemoteTombstone]
+    let deletedHasMore: Bool?
+    let nextCursor: String?
+    let notModified: Bool?
+
+    init(ok: Bool, serverTime: String?, topRevision: Int,
+         currentTopRevision: Int?, complete: Bool, resetRequired: Bool,
+         houses: [RemoteHouseChange], deleted: [RemoteTombstone],
+         deletedHasMore: Bool? = false, nextCursor: String? = "",
+         notModified: Bool? = false) {
+        self.ok = ok
+        self.serverTime = serverTime
+        self.topRevision = topRevision
+        self.currentTopRevision = currentTopRevision
+        self.complete = complete
+        self.resetRequired = resetRequired
+        self.houses = houses
+        self.deleted = deleted
+        self.deletedHasMore = deletedHasMore
+        self.nextCursor = nextCursor
+        self.notModified = notModified
+    }
+}
+
+/// b79：启动/24 小时兜底的全量房号快照，不含密码和媒体数组。
+struct RemoteHouseKey: Codable, Hashable, Identifiable {
+    let roomKey: String
+    let houseUid: String?
+    let revision: Int
+    let isDeleted: Bool?
+    let mediaCount: Int?
+    let updatedAt: String?
+    var id: String { roomKey }
+}
+
+struct RemoteHouseKeys: Codable {
+    let ok: Bool
+    let serverTime: String?
+    let topRevision: Int
+    let currentTopRevision: Int?
+    let houses: [RemoteHouseKey]
+    let notModified: Bool?
+
+    init(ok: Bool, serverTime: String?, topRevision: Int,
+         currentTopRevision: Int?, houses: [RemoteHouseKey],
+         notModified: Bool? = false) {
+        self.ok = ok
+        self.serverTime = serverTime
+        self.topRevision = topRevision
+        self.currentTopRevision = currentTopRevision
+        self.houses = houses
+        self.notModified = notModified
+    }
+}
+
+
 struct RemoteLedgerList: Codable {
     let ok: Bool
     let roomKey: String
@@ -352,6 +428,8 @@ final class HouseRemoteClient {
 
     /// 最近一次房源清单响应的 ETag（仅内存，按账号会话有效）；第一页回传做 304 协商。
     private(set) var lastListETag: String?
+    /// b79：轻量变化清单 ETag；无变化时服务器直接 304。
+    private(set) var lastChangesETag: String?
 
     private var endpoint: String { EndpointSanitizer.clean(NotifyHub.shared.endpoint) }
     private var token: String? { MeterCloudSync.shared.token }
@@ -553,6 +631,94 @@ final class HouseRemoteClient {
             throw HouseAPIError(message: "读取房源失败（服务器 \(http.statusCode)）")
         }
         return try decode(RemoteHouse.self, data: data)
+    }
+
+    /// b79：只拉“哪几套房变了”的轻量摘要，自动翻完 keyset 分页。
+    /// 不返回密码/媒体数组；调用方只对 houses 里的房号单套 getHouse。
+    func changes(since: Int, ifNoneMatch: String? = nil) async throws -> RemoteHouseChanges {
+        var allHouses: [RemoteHouseChange] = []
+        var allDeleted: [RemoteTombstone] = []
+        var fixedUntil: Int?
+        var cursor: String?
+        var first = true
+        var top = since
+        var currentTop = since
+        var complete = true
+        var resetRequired = false
+        while true {
+            var comps = URLComponents()
+            var items = [URLQueryItem(name: "since", value: String(since)),
+                         URLQueryItem(name: "pageSize", value: "500")]
+            if let fixedUntil {
+                items.append(URLQueryItem(name: "until", value: String(fixedUntil)))
+            }
+            if let cursor, !cursor.isEmpty {
+                items.append(URLQueryItem(name: "cursor", value: cursor))
+            }
+            comps.queryItems = items
+            let path = "/api/house/changes" + (comps.percentEncodedQuery.map { "?" + $0 } ?? "")
+            let etag = first ? ifNoneMatch : nil
+            let (data, http) = try await makeRequest(path, method: "GET", ifNoneMatch: etag)
+            if first, let tag = http.value(forHTTPHeaderField: "ETag"), !tag.isEmpty {
+                lastChangesETag = tag
+            }
+            if first && http.statusCode == 304 {
+                return RemoteHouseChanges(ok: true, serverTime: nil, topRevision: since,
+                                          currentTopRevision: since, complete: true,
+                                          resetRequired: false, houses: [], deleted: [],
+                                          deletedHasMore: false, nextCursor: "",
+                                          notModified: true)
+            }
+            guard http.statusCode == 200 else {
+                throw HouseAPIError(message: "读取房源变化失败（服务器 \(http.statusCode)）")
+            }
+            let part = try decode(RemoteHouseChanges.self, data: data)
+            if first {
+                fixedUntil = part.topRevision
+                top = part.topRevision
+                resetRequired = part.resetRequired
+                if part.resetRequired {
+                    return part
+                }
+            }
+            currentTop = max(currentTop, part.currentTopRevision ?? part.topRevision)
+            allHouses.append(contentsOf: part.houses)
+            allDeleted.append(contentsOf: part.deleted)
+            first = false
+            if part.deletedHasMore == true {
+                // 墓碑超过一页，摘要不完整；让上层改用 keys 全量房号快照，绝不静默漏删。
+                complete = false
+                break
+            }
+            if let next = part.nextCursor, !next.isEmpty {
+                cursor = next
+                continue
+            }
+            if part.complete == false { complete = false }
+            break
+        }
+        var tombByKey: [String: RemoteTombstone] = [:]
+        for t in allDeleted {
+            if let old = tombByKey[t.roomKey], old.deletedRevision >= t.deletedRevision { continue }
+            tombByKey[t.roomKey] = t
+        }
+        return RemoteHouseChanges(ok: true, serverTime: nil, topRevision: top,
+                                  currentTopRevision: currentTop, complete: complete,
+                                  resetRequired: resetRequired, houses: allHouses,
+                                  deleted: Array(tombByKey.values).sorted {
+                                      $0.deletedRevision < $1.deletedRevision
+                                  },
+                                  deletedHasMore: false, nextCursor: "",
+                                  notModified: false)
+    }
+
+    /// b79：启动/24 小时兜底的全量房号快照（无密码、无媒体数组）。
+    func houseKeys() async throws -> RemoteHouseKeys {
+        let (data, http) = try await makeRequest("/api/house/keys", method: "GET")
+        guard http.statusCode == 200 else {
+            throw HouseAPIError(message: "读取房号快照失败（服务器 \(http.statusCode)）")
+        }
+        return try decode(RemoteHouseKeys.self, data: data)
     }
 
     func ledger(_ roomKey: String) async throws -> [RemoteLedgerEvent] {
