@@ -222,7 +222,8 @@ final class HouseSyncEngine: ObservableObject {
                 if let latest = try await HouseRemoteClient.shared.getHouse(key) {
                     remoteHouses.append(latest)
                     known.insert(key)
-                    topRevision = max(topRevision, latest.revision)
+                    // 不把游标推到单套最新 revision：清单生成后其他房源可能还有变化，
+                    // 下一次 since=list.topRevision 会把它们一起补齐。
                 }
             }
         }
