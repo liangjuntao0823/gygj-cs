@@ -602,8 +602,13 @@ final class HouseSyncEngine: ObservableObject {
         let pendingKeys = HousePendingRegistry.keys()
         let conflictKeys = HouseConflictStore.keys()
         let dirtyKeys = HouseSyncDeltaStore.keys()
-        var detailKeys = Set(summaries.map { $0.roomKey }).union(dirtyKeys)
-        if let filterKeys { detailKeys.formUnion(filterKeys) }
+        var detailKeys = Set(summaries.map { $0.roomKey })
+        if let filterKeys {
+            // 单房刷新只动这一套；其他房的 dirty 留给自动/手动同步补，不能顺手全跑。
+            detailKeys.formUnion(filterKeys)
+        } else {
+            detailKeys.formUnion(dirtyKeys)
+        }
         // 摘要里 revision/媒体版本都一致且没有 dirty 的房，不再拉详情。
         for s in summaries where !dirtyKeys.contains(s.roomKey) {
             // 单房刷新语义就是“把这一套按服务器重新对一遍”，即使 revision 没变也要
