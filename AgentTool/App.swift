@@ -229,6 +229,9 @@ struct AgentToolApp: App {
                 // v2.29：启动即拉一次云端配置（公告/更新记录/提示文案），不必等用户去同步房源
                 .task {
                     _ = await RemoteConfig.refresh()
+                    if HouseServerMode.ready {
+                        HouseRepository.shared.repairStaleLocalBadges()
+                    }
                     HouseAutoSyncCoordinator.shared.start()
                 }
                 .onChange(of: scenePhase) { _, phase in

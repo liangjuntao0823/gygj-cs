@@ -467,6 +467,25 @@ final class HouseSyncEngine: ObservableObject {
         revMap[key]
     }
 
+    /// 修复历史版本留下的旧徽章：本机已记录服务器修订号，说明这套房至少成功推送过，
+    /// 但推送成功路径过去没有立刻写 `.both`，且后续 preview 因“无变化”不会回补。
+    /// 启动时按 revMap 做一次兜底修正，避免这些房永远显示灰色“本地”。
+    func repairStaleLocalBadges(context: ModelContext) {
+        let houses = (try? context.fetch(FetchDescriptor<House>())) ?? []
+        var changed = 0
+        for house in houses where house.cloudStatus == .local {
+            let key = house.mediaRoomKey
+            guard serverRevision(forKey: key) != nil,
+                  !HouseServerMissingStore.contains(key) else { continue }
+            house.cloudStatus = .both
+            changed += 1
+        }
+        if changed > 0 {
+            try? context.save()
+            NotificationCenter.default.post(name: HouseListView.houseStoreChanged, object: nil)
+        }
+    }
+
     /// 遍历在册房源，回补本地磁盘缺失但服务器有的媒体文件。
     /// - Parameter reportTask: true 时创建任务中心 `mediaDownload` 任务，可失败重试；
     ///   false 时只更新卡片进度，用于自动对账。

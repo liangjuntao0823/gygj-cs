@@ -109,18 +109,36 @@ final class HouseRepository {
     func pendingKeys() -> [String] { HousePendingUploader.shared.pendingKeys }
     func hasPending() -> Bool { HousePendingUploader.shared.hasPending }
 
+    /// 启动时修正旧版本遗留的“已上传却显示本地”徽章。
+    func repairStaleLocalBadges() {
+        guard let context else { return }
+        HouseSyncEngine.shared.repairStaleLocalBadges(context: context)
+    }
+
     // MARK: - 服务器同步（视图不直接碰引擎/客户端）
 
     func push(_ house: House, mediaFileNames: Set<String>? = nil,
               changedFields: Set<String>? = nil,
               oldRoomKey: String? = nil, force: Bool = false) async throws -> RemoteHouse {
-        try await HouseSyncEngine.shared.pushHouse(house, mediaFileNames: mediaFileNames,
-                                                   changedFields: changedFields,
-                                                   oldRoomKey: oldRoomKey, force: force)
+        let remote = try await HouseSyncEngine.shared.pushHouse(
+            house, mediaFileNames: mediaFileNames,
+            changedFields: changedFields,
+            oldRoomKey: oldRoomKey, force: force)
+        // 推送成功即代表服务器已有这条房源，徽章必须立刻变“双端”。
+        // 不能等下一轮拉取：pushHouse 已把 revMap 写到服务器新修订号，autoPull 的
+        // preview 会因“修订号相同且字段一致”提前判定无变化，永远不会回来补这个状态。
+        house.cloudStatus = .both
+        try? context?.save()
+        return remote
     }
 
     func pushHousesBatch(_ houses: [House]) async throws -> [String: Error] {
-        try await HouseSyncEngine.shared.pushHousesBatch(houses)
+        let failures = try await HouseSyncEngine.shared.pushHousesBatch(houses)
+        for house in houses where failures[house.mediaRoomKey] == nil {
+            house.cloudStatus = .both
+        }
+        if !houses.isEmpty { try? context?.save() }
+        return failures
     }
 
     func pull(reportMediaTask: Bool = false, deep: Bool = false,
