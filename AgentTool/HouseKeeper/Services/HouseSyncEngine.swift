@@ -192,7 +192,7 @@ final class HouseSyncEngine: ObservableObject {
     ///   自动对账传 false，不占任务中心，但卡片进度仍然显示。
     @discardableResult
     func pull(context: ModelContext, reportMediaTask: Bool = false, deep: Bool = false,
-              forceFull: Bool = false,
+              forceFull: Bool = false, seedKeys: Set<String> = [],
               taskID: UUID? = nil, resumeKeys: Set<String> = [],
               onHouseProgress: ((_ done: Int, _ total: Int, _ roomKey: String) -> Void)? = nil) async throws -> HousePullResult {
         // b41：服务器有墓碑后，日常只拉 revision > 上次追平版本的变化 + 墓碑；
@@ -203,8 +203,11 @@ final class HouseSyncEngine: ObservableObject {
         let needFull = forceFull || deep || !defaults.bool(forKey: incrementalReadyKey) || !localHasAny
         let since = needFull ? nil : topRevision
         let etag = needFull ? nil : HouseRemoteClient.shared.lastListETag
+        // 新增房号不必全量：增量清单之外，按 key 单套取权威详情补进来。
+        // 首次安装/本机无房/没有增量游标时仍走全量，避免历史数据漏拉。
+        let seeds = needFull ? Set<String>() : seedKeys
         let list = try await HouseRemoteClient.shared.listHouses(since: since, ifNoneMatch: etag)
-        if list.notModified == true {
+        if list.notModified == true && seeds.isEmpty {
             return HousePullResult(changed: 0, mediaTotal: 0, mediaDownloaded: 0,
                                    mediaFailed: 0, mediaTaskID: nil,
                                    completedKeys: Array(resumeKeys), done: resumeKeys.count,
@@ -213,6 +216,16 @@ final class HouseSyncEngine: ObservableObject {
         var remoteHouses = list.houses
         var tombstones = list.deleted ?? []
         var topRevision = list.topRevision
+        if !seeds.isEmpty {
+            var known = Set(remoteHouses.map { $0.roomKey })
+            for key in seeds.sorted() where !known.contains(key) {
+                if let latest = try await HouseRemoteClient.shared.getHouse(key) {
+                    remoteHouses.append(latest)
+                    known.insert(key)
+                    topRevision = max(topRevision, latest.revision)
+                }
+            }
+        }
         var snapshotStable = (list.complete != false)
             && ((list.currentTopRevision ?? list.topRevision) == list.topRevision)
         if deep {

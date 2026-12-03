@@ -233,9 +233,9 @@ final class HouseRepository {
         var taskID: UUID?
         var previewData: HouseChangePreview?
         var resumeKeys: Set<String> = []
-        // 预览发现“服务器有、本机没有”的房号时，本次必须走全量清单；
-        // 否则增量 since 可能已经越过这些房的 revision，永远只提示、不落库。
-        var forceFull = false
+        // 预览发现“服务器有、本机没有”的房号时，只单套取这几套，不再全量重拉。
+        // 旧逻辑为防 since 越过新房 revision 走了 forceFull，导致每新增一套都把所有房源和媒体重跑一遍。
+        var seedKeys: Set<String> = []
         if let resumeTaskID {
             guard let task = SyncTaskCenter.shared.task(id: resumeTaskID) else {
                 return HousePullResult(changed: 0, mediaTotal: 0, mediaDownloaded: 0,
@@ -259,15 +259,14 @@ final class HouseRepository {
                                        mediaFailed: 0, mediaTaskID: nil)
             }
             previewData = p
-            // 自动对账尽量走增量：只有“服务器有、本机没有”的新房才需要全量清单
-            // （防止 since 已越过新房 revision）；普通字段/媒体修改交给 since 拉取。
-            // 以前只要预览有任何变化就 forceFull，导致每次启动把全部房源+媒体重拉一遍，
-            // 列表缩略图被关系重载清空，看起来像深度刷新。
-            forceFull = !p.newKeys.isEmpty
+            // 自动对账走增量：新增房号只按 key 单套补拉（pull 内部 getHouse + 只补这套的媒体），
+            // 普通字段/媒体修改交给 since 拉取。只有首次安装/本机无房/未建立游标时才全量。
+            seedKeys = Set(p.newKeys)
             // 关键：这里不 begin 任务，自动检查只做静默拉取 + 横幅 + 本机日志。
         }
         do {
-            let result = try await pull(forceFull: forceFull, taskID: taskID, resumeKeys: resumeKeys) { done, total, roomKey in
+            let result = try await pull(forceFull: false, seedKeys: seedKeys,
+                                        taskID: taskID, resumeKeys: resumeKeys) { done, total, roomKey in
                 guard let taskID else { return }
                 SyncTaskCenter.shared.advance(id: taskID, done: done, total: total,
                                               note: self.resultPausedLabel(done: done, total: total, roomKey: roomKey),
