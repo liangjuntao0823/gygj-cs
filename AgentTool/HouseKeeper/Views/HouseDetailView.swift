@@ -948,7 +948,12 @@ struct HouseDetailView: View {
             }
             let lines = singleHouseDiff(local: house, remote: remote)
             if lines.isEmpty {
-                showCloudToast("已是最新，服务器没有变化")
+                // 单房刷新只比“记录数”时，旧版本留在本机目录里的孤儿文件不会触发差异；
+                // 用户点刷新就是想把这套房对齐服务器，所以这里按服务器媒体清单再清一次磁盘。
+                let cleaned = pruneOrphanLocalMedia(remote: remote)
+                showCloudToast(cleaned > 0
+                    ? "已是最新，已清理 \(cleaned) 个多余本地文件"
+                    : "已是最新，服务器没有变化")
                 return
             }
             var text = lines.joined(separator: "\n")
@@ -961,6 +966,30 @@ struct HouseDetailView: View {
         } catch {
             showCloudToast("单房刷新失败：\(error.localizedDescription)")
         }
+    }
+
+    /// 单房刷新时清掉“磁盘上有、服务器媒体清单里已经没有”的旧文件。
+    /// 只在这套房没有待上传媒体时执行，避免把刚拍还没传上去的素材删掉。
+    @MainActor
+    private func pruneOrphanLocalMedia(remote: RemoteHouse) -> Int {
+        let roomKey = house.mediaRoomKey
+        guard let remoteMedia = remote.media, !remoteMedia.isEmpty else { return 0 }
+        let pending = Set(HouseMediaUploadQueue.pendingItems()
+            .filter { $0.roomKey == roomKey }
+            .map { $0.fileName })
+        guard pending.isEmpty else { return 0 }
+        let keep = Set(remoteMedia.map {
+            HouseSyncEngine.localFileName(objectKey: $0.objectKey, kind: $0.kind,
+                                          roomKey: roomKey)
+        })
+        guard !keep.isEmpty else { return 0 }
+        let keepKeys = Set(keep.map { MediaNaming.canonicalKey($0) })
+        let extras = MediaStore.existingFileNames(roomKey: roomKey).filter {
+            !keepKeys.contains(MediaNaming.canonicalKey($0))
+        }
+        guard !extras.isEmpty else { return 0 }
+        MediaStore.pruneMediaFiles(roomKey: roomKey, keeping: keep)
+        return extras.count
     }
 
     /// 逐字段 + 媒体数量对比；只列真正有变化的项，格式「字段：本机旧值 → 服务器新值」。
