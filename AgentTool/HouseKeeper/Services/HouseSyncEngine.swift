@@ -428,9 +428,18 @@ final class HouseSyncEngine: ObservableObject {
                    taskID: UUID? = nil,
                    onHouseProgress: ((_ done: Int, _ total: Int, _ roomKey: String) -> Void)? = nil
     ) async throws -> HousePullResult {
+        // 自动同步可能正在跑。用户手动/单房/深度刷新不能直接返回“无变化”，
+        // 否则点了刷新看起来没反应；这里最多等 30 秒，等上一轮落完再自己跑。
+        if busy && trigger != .automatic {
+            for _ in 0..<300 {
+                if !busy { break }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+        }
         guard !busy else {
             return HousePullResult(changed: 0, mediaTotal: 0, mediaDownloaded: 0,
-                                   mediaFailed: 0, mediaTaskID: nil, details: [],
+                                   mediaFailed: 0, mediaTaskID: nil,
+                                   details: ["正在同步，请稍后再试"],
                                    paused: false, completedKeys: [], done: 0,
                                    total: 0, conflictCount: 0, detailFailed: 0)
         }
@@ -457,7 +466,9 @@ final class HouseSyncEngine: ObservableObject {
         }
 
         // 先判断走 changes 还是 keys。keys 是兜底，不参与日常。
-        var useKeys = trigger == .deep || trigger == .keyCheck
+        // 手动刷新也拿一次 keys：用户主动点刷新时要把“同数量但磁盘有残留”的情况一起核对，
+        // 不能只看 changes 摘要（摘要没变化就直接返回，孤儿媒体永远清不掉）。
+        var useKeys = trigger == .deep || trigger == .keyCheck || trigger == .manual
             || HouseSyncDeltaStore.needsKeyCheck()
         var summaries: [RemoteHouseChange] = []
         var tombstones: [RemoteTombstone] = []
@@ -489,6 +500,7 @@ final class HouseSyncEngine: ObservableObject {
             let snapshot = try await HouseRemoteClient.shared.houseKeys()
             snapshotTop = snapshot.topRevision
             var activeKeys = Set<String>()
+            var baselineMediaRevs: [String: Int] = [:]
             let pendingAll = Set(HouseMediaUploadQueue.pendingItems().map { $0.roomKey })
             for k in snapshot.houses {
                 activeKeys.insert(k.roomKey)
@@ -512,7 +524,7 @@ final class HouseSyncEngine: ObservableObject {
                 } else if local != nil && !metaMismatch && !uidMismatch && !countMismatch {
                     // b79 首次升级：老库里没有 mediaRev 记录，但元数据 revision、
                     // 磁盘文件数、记录数都和服务器一致，直接补写基线，不再把 245 套全拉一遍。
-                    HouseSyncDeltaStore.setMediaRev(k.revision, for: k.roomKey)
+                    baselineMediaRevs[k.roomKey] = k.revision
                 } else if local != nil {
                     mediaStale = true
                 }
@@ -528,7 +540,8 @@ final class HouseSyncEngine: ObservableObject {
                         updatedBy: nil))
                 }
             }
-            // keys 只含未删除房；本机曾同步过、服务器已不在的房号，按墓碑处理。
+            HouseSyncDeltaStore.setMediaRevs(baselineMediaRevs)
+            // keys 含未硬删除的房（含回收站）；本机曾同步过、服务器已不在的房号，按墓碑处理。
             for (key, local) in localByKey
             where !activeKeys.contains(key) && !local.isTrashed
                 && serverRevision(forKey: key) != nil {
@@ -644,18 +657,28 @@ final class HouseSyncEngine: ObservableObject {
                                             reason: "detail_404", movedTo: nil)
                     changed += try await applyRemote([], context: context, tombstones: [t],
                                                      fullSnapshot: false, notifyStore: false)
-                    HouseSyncDeltaStore.mark(key, reason: .deletion, revision: rev)
-                    detailFailed += 1
+                    // 404 已经是“这套在服务器不存在”的确定结论，墓碑落完就清掉 dirty；
+                    // 否则每次同步都会再 GET 一次 404，永远显示一条失败。
+                    HouseSyncDeltaStore.clear(key)
+                    details.append("\(key)：服务器已删除")
                     done += 1
                     onHouseProgress?(done, max(totalUnits, 1), key)
                     continue
                 }
                 let isNew = localByKey[key] == nil
                 var lines: [String] = []
+                let diskBefore = MediaStore.existingFileNames(roomKey: key).count
+                let changedBefore = changed
                 changed += try await applyRemote([remote], context: context,
                                                  fullSnapshot: false, notifyStore: false) {
                     _, appliedNew, appliedLines in
                     if appliedNew { lines = appliedLines }
+                }
+                let diskAfter = MediaStore.existingFileNames(roomKey: key).count
+                let prunedMedia = max(0, diskBefore - diskAfter)
+                if prunedMedia > 0 {
+                    if changed == changedBefore { changed += 1 }
+                    details.append("\(key)：清理 \(prunedMedia) 个多余媒体文件")
                 }
                 setServerRevision(remote.revision, forKey: key)
                 HouseBaseSnapshotStore.save(remote)
@@ -696,6 +719,9 @@ final class HouseSyncEngine: ObservableObject {
                     HouseSyncDeltaStore.clearReason(key, reason: .media)
                     HouseSyncDeltaStore.clearReason(key, reason: .detail)
                     HouseSyncDeltaStore.clearReason(key, reason: .generation)
+                    // 待传/冲突处理完后再落一次详情，脏标记才算真正清掉。
+                    HouseSyncDeltaStore.clearReason(key, reason: .pendingUpload)
+                    HouseSyncDeltaStore.clearReason(key, reason: .conflict)
                 } else {
                     HouseSyncDeltaStore.mark(key, reason: .media,
                                              revision: remote.revision)

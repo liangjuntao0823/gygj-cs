@@ -1700,10 +1700,10 @@ struct HouseListView: View {
                 let preview = try await HouseRepository.shared.preview()
                 await MainActor.run {
                     isSyncing = false
-                    // b31：无变化不再弹确认框；但深度核对必须继续跑，
-                    // 否则“长按深度刷新”会被空预览直接挡掉，磁盘孤儿永远不会被审计。
+                    // b31：无变化不再弹确认框；但普通刷新也要继续跑一次 keys 审计，
+                    // 否则“服务器 6 个、本机残留 13 个”这种同名单数量问题会被空预览直接挡掉。
                     if preview.isEmpty && !deep {
-                        showToast("已刷新，无变化")
+                        Task { _ = await self.syncCloudHouses(deep: false) }
                     } else if hidden > 0 {
                         refreshPrompt = .hidden(count: hidden, deep: deep, summary: preview.summary)
                     } else {

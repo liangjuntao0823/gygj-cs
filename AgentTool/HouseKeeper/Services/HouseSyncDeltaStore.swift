@@ -104,19 +104,39 @@ enum HouseSyncDeltaStore {
 
     // MARK: - media revision（媒体完整对账到的服务器版本）
 
+    private static func mediaRevMap() -> [String: Int] {
+        // UserDefaults 里的数字可能是 NSNumber，直接 as? [String: Int] 在部分系统上会失败。
+        // 失败一次就会把已有基线当成空，导致下一轮把全库重新拉一遍。
+        let raw = defaults.dictionary(forKey: mediaRevKey) ?? [:]
+        var map: [String: Int] = [:]
+        for (key, value) in raw {
+            if let n = value as? Int { map[key] = n }
+            else if let n = value as? NSNumber { map[key] = n.intValue }
+        }
+        return map
+    }
+
     static func mediaRev(for roomKey: String) -> Int? {
-        (defaults.dictionary(forKey: mediaRevKey) as? [String: Int])?[roomKey]
+        mediaRevMap()[roomKey]
     }
 
     static func setMediaRev(_ revision: Int, for roomKey: String) {
-        guard !roomKey.isEmpty else { return }
-        var map = (defaults.dictionary(forKey: mediaRevKey) as? [String: Int]) ?? [:]
-        map[roomKey] = revision
+        setMediaRevs([roomKey: revision])
+    }
+
+    /// 批量写入：首次升级 245 套补基线时只写一次 UserDefaults，
+    /// 避免每套都整表重写一遍把首屏卡住。
+    static func setMediaRevs(_ revisions: [String: Int]) {
+        guard !revisions.isEmpty else { return }
+        var map = mediaRevMap()
+        for (key, revision) in revisions where !key.isEmpty {
+            map[key] = revision
+        }
         defaults.set(map, forKey: mediaRevKey)
     }
 
     static func removeMediaRev(_ roomKey: String) {
-        var map = (defaults.dictionary(forKey: mediaRevKey) as? [String: Int]) ?? [:]
+        var map = mediaRevMap()
         guard map.removeValue(forKey: roomKey) != nil else { return }
         defaults.set(map, forKey: mediaRevKey)
     }

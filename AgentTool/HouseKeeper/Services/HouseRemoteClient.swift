@@ -148,13 +148,14 @@ struct RemoteHouseChanges: Codable {
     let deleted: [RemoteTombstone]
     let deletedHasMore: Bool?
     let nextCursor: String?
+    let count: Int?
     let notModified: Bool?
 
     init(ok: Bool, serverTime: String?, topRevision: Int,
          currentTopRevision: Int?, complete: Bool, resetRequired: Bool,
          houses: [RemoteHouseChange], deleted: [RemoteTombstone],
          deletedHasMore: Bool? = false, nextCursor: String? = "",
-         notModified: Bool? = false) {
+         count: Int? = nil, notModified: Bool? = false) {
         self.ok = ok
         self.serverTime = serverTime
         self.topRevision = topRevision
@@ -165,6 +166,7 @@ struct RemoteHouseChanges: Codable {
         self.deleted = deleted
         self.deletedHasMore = deletedHasMore
         self.nextCursor = nextCursor
+        self.count = count
         self.notModified = notModified
     }
 }
@@ -186,16 +188,18 @@ struct RemoteHouseKeys: Codable {
     let topRevision: Int
     let currentTopRevision: Int?
     let houses: [RemoteHouseKey]
+    let count: Int?
     let notModified: Bool?
 
     init(ok: Bool, serverTime: String?, topRevision: Int,
          currentTopRevision: Int?, houses: [RemoteHouseKey],
-         notModified: Bool? = false) {
+         count: Int? = nil, notModified: Bool? = false) {
         self.ok = ok
         self.serverTime = serverTime
         self.topRevision = topRevision
         self.currentTopRevision = currentTopRevision
         self.houses = houses
+        self.count = count
         self.notModified = notModified
     }
 }
@@ -673,6 +677,9 @@ final class HouseRemoteClient {
                 throw HouseAPIError(message: "读取房源变化失败（服务器 \(http.statusCode)）")
             }
             let part = try decode(RemoteHouseChanges.self, data: data)
+            if let count = part.count, count != part.houses.count {
+                throw HouseAPIError(message: "房源变化清单不完整（\(part.houses.count)/\(count)），已停止本轮同步")
+            }
             if first {
                 fixedUntil = part.topRevision
                 top = part.topRevision
@@ -718,7 +725,12 @@ final class HouseRemoteClient {
         guard http.statusCode == 200 else {
             throw HouseAPIError(message: "读取房号快照失败（服务器 \(http.statusCode)）")
         }
-        return try decode(RemoteHouseKeys.self, data: data)
+        let snapshot = try decode(RemoteHouseKeys.self, data: data)
+        // 快照少一套都不能当成“服务器删了这套”，否则会误删本机房源。
+        if let count = snapshot.count, count != snapshot.houses.count {
+            throw HouseAPIError(message: "房号快照不完整（\(snapshot.houses.count)/\(count)），本次不改本机，请稍后重试")
+        }
+        return snapshot
     }
 
     func ledger(_ roomKey: String) async throws -> [RemoteLedgerEvent] {
