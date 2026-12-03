@@ -1140,6 +1140,7 @@ class HouseStore:
                 origin_device_id, now, notify_scope="all",
                 notify_user_token="", house_uid: str = "") -> dict[str, Any]:
         self._validate_media_refs(room_key, media)
+        media_changed = self._media_changed(conn, room_key, media)
         event_id = "ev_" + secrets.token_hex(10)
         # revision 为全局单调递增版本号（增量同步基准），新增取当前最大 +1
         top = self._top_revision(conn)
@@ -1156,14 +1157,19 @@ class HouseStore:
              fields["layout"], fields["price"], fields["password"], fields["remark"],
              fields["status"], new_rev, iso(now), iso(now), operator))
         self._replace_media(conn, room_key, media)
+        summary = self._change_summary([], media_changed)
+        detail = "新建房源" + ("，" + summary if summary else "，无媒体")
         conn.execute(
             "INSERT INTO ledger_events (id,room_key,ts,operator,action,detail,migrated) "
             "VALUES (?,?,?,?,?,?,0)",
-            (event_id, room_key, iso(now), operator, "新增房源", ""))
+            (event_id, room_key, iso(now), operator, "新增房源", detail))
         title, body = self._compose_new(room_key, fields, operator, now)
+        if summary:
+            body += "；" + summary
         self._write_outbox(conn, event_id, room_key, "新增房源", operator,
                            title, body, {"fields": fields,
-                                         "changeSummary": "新增房源",
+                                         "mediaChanged": media_changed,
+                                         "changeSummary": "新增房源" + ("；" + summary if summary else ""),
                                          "notifyScope": notify_scope,
                                          "notifyUserToken": notify_user_token},
                            origin_device_id, now)
@@ -1172,7 +1178,8 @@ class HouseStore:
 
     def _update(self, conn, existing, room_key, fields, media, operator,
                 origin_device_id, now, expected_revision, notify_scope="all",
-                notify_user_token="", action: str = "编辑保存") -> dict[str, Any]:
+                notify_user_token="", action: str = "编辑保存",
+                event_id: str = "") -> dict[str, Any]:
         old_rev = int(existing["revision"])
         if expected_revision is not None and expected_revision != old_rev:
             raise RevisionConflict(room_key, expected_revision, old_rev)
@@ -1188,7 +1195,22 @@ class HouseStore:
         if not changes and not media_changed:
             # 无实质变化：不产生事件、不推进修订号
             return self.get_house(room_key)  # type: ignore[return-value]
-        event_id = "ev_" + secrets.token_hex(10)
+        # 纯媒体新增/删除时，账本动作直接写「新增图片/视频」「删除图片/视频」，
+        # 不再泛化成「编辑保存」；有字段变化时仍以「编辑保存」为准，明细写清媒体类型。
+        if action == "编辑保存" and not changes and media_changed:
+            added = int(media_changed.get("added") or 0)
+            removed = int(media_changed.get("removed") or 0)
+            if added and not removed:
+                images = int(media_changed.get("addedImages") or 0)
+                videos = int(media_changed.get("addedVideos") or 0)
+                action = "新增媒体" if images and videos else ("新增图片" if images else "新增视频")
+            elif removed and not added:
+                images = int(media_changed.get("removedImages") or 0)
+                videos = int(media_changed.get("removedVideos") or 0)
+                action = "删除媒体" if images and videos else ("删除图片" if images else "删除视频")
+            else:
+                action = "修改媒体"
+        event_id = event_id or "ev_" + secrets.token_hex(10)
         new_rev = self._top_revision(conn) + 1
         conn.execute(
             "UPDATE houses SET room_no=?,tower=?,landlord=?,layout=?,price=?,"
@@ -1198,10 +1220,11 @@ class HouseStore:
              fields["price"], fields["password"], fields["remark"], fields["status"],
              new_rev, iso(now), operator, room_key))
         self._replace_media(conn, room_key, media)
+        summary = self._change_summary(changes, media_changed)
         conn.execute(
             "INSERT INTO ledger_events (id,room_key,ts,operator,action,detail,migrated) "
             "VALUES (?,?,?,?,?,?,0)",
-            (event_id, room_key, iso(now), operator, action, ""))
+            (event_id, room_key, iso(now), operator, action, summary))
         for key, old_val, new_val in changes:
             old_display = _display(key, old_val)
             new_display = _display(key, new_val)
@@ -1221,7 +1244,7 @@ class HouseStore:
         data = {"fieldChanges": [{"field": k, "oldValue": _display(k, o),
                                    "newValue": _display(k, n)} for k, o, n in changes],
                 "mediaChanged": media_changed,
-                "changeSummary": self._change_summary(changes, media_changed),
+                "changeSummary": summary,
                 "notifyScope": notify_scope,
                 "notifyUserToken": notify_user_token}
         self._write_outbox(conn, event_id, room_key, action, operator, title, body,
@@ -1673,21 +1696,32 @@ class HouseStore:
             self._conn.commit()
         return {**outcome, "deduplicated": False}
 
-    def delete_media_ref_and_file(self, room_key: str, file_name: str,
-                                  house_uid: str = "",
-                                  expected_revision: int | None = None,
-                                  operator: str = "未知用户",
-                                  origin_device_id: str = "") -> bool:
-        """删除媒体：先提交 DB 引用/哈希删除，再删磁盘文件，避免坏引用。
+    def delete_media_refs_and_files(self, room_key: str, file_names: list[str],
+                                    house_uid: str = "",
+                                    expected_revision: int | None = None,
+                                    operator: str = "未知用户",
+                                    origin_device_id: str = "") -> dict[str, Any]:
+        """一次动作批量删除媒体：只推进一次 revision、只写一条账本/outbox/操作日志。
 
-        删除时写入 media_deletions 墓碑并推进房源 revision；B 拿旧 base 再提交
-        同一张图时，_merge_media 会按墓碑过滤，不会把 A 已删的图并回来。
-        返回是否真的删了磁盘文件（幂等：文件不存在也算成功）。
+        旧客户端仍可走单文件接口；新客户端把本次删除的所有文件一次提交，
+        避免 N 个文件产生 N 条「删除媒体 1 项」通知。删除是幂等的：
+        文件已不存在、引用已不在时不会产生新事件。
         """
-        name = self.media.safe_file_name(file_name)
-        if not name:
-            return False
-        rel = self.media.rel_house(room_key, name)
+        names: list[str] = []
+        seen_names: set[str] = set()
+        for raw in file_names or []:
+            name = self.media.safe_file_name(str(raw or ""))
+            if name and name not in seen_names:
+                seen_names.add(name)
+                names.append(name)
+        if not names:
+            return {"ok": True, "deleted": [], "removed": 0, "revision": None,
+                    "action": "", "summary": ""}
+
+        removed_targets: list[dict[str, Any]] = []
+        action = ""
+        summary = ""
+        revision: int | None = None
         with self._lock:
             conn = self._conn
             existing = conn.execute(
@@ -1695,49 +1729,70 @@ class HouseStore:
             if existing is not None:
                 self._check_generation(room_key, existing, house_uid,
                                        expected_revision)
-            row = conn.execute(
-                "SELECT object_key FROM media_refs WHERE room_key=? AND file_name=?",
-                (room_key, name)).fetchone()
-            if row is not None and existing is not None:
                 current = self._media(conn, room_key)
-                object_key = str(row["object_key"] or "")
-                remaining = [m for m in current
-                             if str(m.get("objectKey") or "") != object_key]
-                fields = {k: existing[self._column(k)] for k in
-                          ("roomNo", "tower", "landlord", "layout", "price",
-                           "password", "remark", "status")}
-                doc = self._update(
-                    conn, existing, room_key, fields, remaining, operator,
-                    origin_device_id, now_local(), None,
-                    action="删除媒体")
-                uid = str(existing["house_uid"] or "")
-                conn.execute(
-                    "INSERT INTO media_deletions "
-                    "(room_key,object_key,house_uid,deleted_revision,deleted_at,deleted_by) "
-                    "VALUES (?,?,?,?,?,?) ON CONFLICT(room_key,object_key) DO UPDATE SET "
-                    "house_uid=excluded.house_uid, deleted_revision=excluded.deleted_revision, "
-                    "deleted_at=excluded.deleted_at, deleted_by=excluded.deleted_by",
-                    (room_key, object_key, uid, int(doc["revision"]),
-                     iso(now_local()), operator))
-                conn.execute(
-                    "DELETE FROM media_hashes WHERE room_key=? AND (file_name=? OR object_key=?)",
-                    (room_key, name, object_key))
-                conn.commit()
-            elif row is not None:
-                # 房源已不存在：只清残留引用，无法写代际墓碑。
-                conn.execute(
-                    "DELETE FROM media_refs WHERE room_key=? AND object_key=?",
-                    (room_key, row["object_key"]))
-                conn.execute(
-                    "DELETE FROM media_hashes WHERE room_key=? AND (file_name=? OR object_key=?)",
-                    (room_key, name, rel))
-                conn.commit()
-        # DB 已经不再引用该文件；删盘失败只会留下孤儿，由孤儿清理兜底。
-        try:
-            self.media.delete_house_media(room_key, name)
-        except OSError:
-            pass
-        return True
+                by_name = {str(m.get("fileName") or ""): m for m in current}
+                removed_targets = [by_name[n] for n in names if n in by_name]
+                if removed_targets:
+                    removed_keys = {str(m.get("objectKey") or "")
+                                    for m in removed_targets}
+                    remaining = [m for m in current
+                                 if str(m.get("objectKey") or "") not in removed_keys]
+                    fields = {k: existing[self._column(k)] for k in
+                              ("roomNo", "tower", "landlord", "layout", "price",
+                               "password", "remark", "status")}
+                    images = sum(1 for m in removed_targets
+                                 if str(m.get("kind") or "image") != "video")
+                    videos = sum(1 for m in removed_targets
+                                 if str(m.get("kind") or "image") == "video")
+                    action = ("删除媒体" if images and videos
+                              else ("删除图片" if images else "删除视频"))
+                    doc = self._update(
+                        conn, existing, room_key, fields, remaining, operator,
+                        origin_device_id, now_local(), None, action=action)
+                    revision = int(doc["revision"]) if doc else None
+                    uid = str(existing["house_uid"] or "")
+                    now_iso = iso(now_local())
+                    for m in removed_targets:
+                        object_key = str(m.get("objectKey") or "")
+                        conn.execute(
+                            "INSERT INTO media_deletions "
+                            "(room_key,object_key,house_uid,deleted_revision,deleted_at,deleted_by) "
+                            "VALUES (?,?,?,?,?,?) ON CONFLICT(room_key,object_key) DO UPDATE SET "
+                            "house_uid=excluded.house_uid, deleted_revision=excluded.deleted_revision, "
+                            "deleted_at=excluded.deleted_at, deleted_by=excluded.deleted_by",
+                            (room_key, object_key, uid, revision, now_iso, operator))
+                        conn.execute(
+                            "DELETE FROM media_hashes WHERE room_key=? AND (file_name=? OR object_key=?)",
+                            (room_key, str(m.get("fileName") or ""), object_key))
+                    conn.commit()
+                    summary = self._change_summary([], {
+                        "added": 0, "removed": len(removed_targets),
+                        "addedImages": 0, "addedVideos": 0,
+                        "removedImages": images, "removedVideos": videos,
+                    })
+
+        # DB 已经不再引用这些文件；删盘失败只会留下孤儿，由孤儿清理兜底。
+        for name in names:
+            try:
+                self.media.delete_house_media(room_key, name)
+            except OSError:
+                pass
+        if removed_targets:
+            self.append_op("房源", action, "成功", summary, room_key, operator)
+        return {"ok": True, "deleted": names, "removed": len(removed_targets),
+                "revision": revision, "action": action, "summary": summary}
+
+    def delete_media_ref_and_file(self, room_key: str, file_name: str,
+                                  house_uid: str = "",
+                                  expected_revision: int | None = None,
+                                  operator: str = "未知用户",
+                                  origin_device_id: str = "") -> bool:
+        """单文件删除兼容入口；内部走批量接口，保证账本/日志口径一致。"""
+        result = self.delete_media_refs_and_files(
+            room_key, [file_name], house_uid=house_uid,
+            expected_revision=expected_revision, operator=operator,
+            origin_device_id=origin_device_id)
+        return bool(result.get("ok"))
 
     def _replace_media(self, conn, room_key: str, media: list[dict[str, Any]]) -> None:
         # 落库前只认 houses/<roomKey>/<file>。
@@ -1766,7 +1821,19 @@ class HouseStore:
             return None
         added = [k for k in new_keys if k not in cur_keys]
         removed = [k for k in cur_keys if k not in new_keys]
-        return {"added": len(added), "removed": len(removed)}
+
+        def counts(items):
+            images = sum(1 for _, kind in items if str(kind) != "video")
+            videos = sum(1 for _, kind in items if str(kind) == "video")
+            return images, videos
+
+        added_images, added_videos = counts(added)
+        removed_images, removed_videos = counts(removed)
+        return {
+            "added": len(added), "removed": len(removed),
+            "addedImages": added_images, "addedVideos": added_videos,
+            "removedImages": removed_images, "removedVideos": removed_videos,
+        }
 
     # ------------------------------------------------------------------
     # 孤儿媒体扫描 / 清理（设置页「清理服务器孤儿媒体」）
@@ -1837,16 +1904,33 @@ class HouseStore:
         return title, body
 
     @staticmethod
-    def _change_summary(changes, media_changed) -> str:
+    def _media_phrase(verb: str, images: int, videos: int, total: int) -> str:
+        parts = []
+        if images > 0:
+            parts.append(f"{verb}图片 {images} 个")
+        if videos > 0:
+            parts.append(f"{'' if images > 0 else verb}视频 {videos} 个")
+        if not parts and total > 0:
+            parts.append(f"{verb}媒体 {total} 项")
+        return "、".join(parts)
+
+    @classmethod
+    def _change_summary(cls, changes, media_changed) -> str:
         parts = []
         for key, old_val, new_val in changes:
             label = FIELD_LABELS.get(key, key)
             parts.append(f"{label} {_display(key, old_val)}→{_display(key, new_val)}")
         if media_changed:
-            if media_changed["added"]:
-                parts.append(f"新增媒体 {media_changed['added']} 项")
-            if media_changed["removed"]:
-                parts.append(f"删除媒体 {media_changed['removed']} 项")
+            added = int(media_changed.get("added") or 0)
+            removed = int(media_changed.get("removed") or 0)
+            if added:
+                parts.append(cls._media_phrase(
+                    "新增", int(media_changed.get("addedImages") or 0),
+                    int(media_changed.get("addedVideos") or 0), added))
+            if removed:
+                parts.append(cls._media_phrase(
+                    "删除", int(media_changed.get("removedImages") or 0),
+                    int(media_changed.get("removedVideos") or 0), removed))
         return "，".join(parts)
 
     def _compose_update(self, room_key, changes, media_changed, operator, now
@@ -1915,8 +1999,14 @@ class HouseStore:
             ).fetchone()["c"]
             pending = self._conn.execute(
                 "SELECT COUNT(*) c FROM outbox WHERE status='pending'").fetchone()["c"]
+            available = self._conn.execute(
+                "SELECT COUNT(*) c FROM houses WHERE is_deleted=0 AND status='available'"
+            ).fetchone()["c"]
+            rented = self._conn.execute(
+                "SELECT COUNT(*) c FROM houses WHERE is_deleted=0 AND status='rented'"
+            ).fetchone()["c"]
             return {"total": total, "tower1": t1, "tower2": t2,
-                    "pendingOutbox": pending}
+                    "pendingOutbox": pending, "available": available, "rented": rented}
 
     # ------------------------------------------------------------------
     # 远程配置（app_config：可变配置 / 在线更新块，服务器为权威）

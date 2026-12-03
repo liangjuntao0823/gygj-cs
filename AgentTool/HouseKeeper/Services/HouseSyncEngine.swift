@@ -455,7 +455,8 @@ final class HouseSyncEngine: ObservableObject {
               local.statusRaw == r.status,
               local.isTrashed == r.trashed else { return false }
         let localMedia = Set(local.mediaItems.map { MediaNaming.canonicalKey($0.fileName) })
-        let remoteMedia = Set((r.media ?? []).map {
+        guard let remoteList = r.media else { return true }
+        let remoteMedia = Set(remoteList.map {
             MediaNaming.canonicalKey(Self.localFileName(objectKey: $0.objectKey,
                                                         kind: $0.kind,
                                                         roomKey: r.roomKey))
@@ -536,22 +537,56 @@ final class HouseSyncEngine: ObservableObject {
                 roomKey: roomKey, direction: .download,
                 progress: 0, label: "这套房媒体 0/\(job.records.count)")
             let fileTotal = job.records.count
+            let records = job.records
+            func kindLabel(name: String, kind: String = "") -> String {
+                // 本地记录 kind 偶尔会被旧数据写成 image；扩展名是更可靠的兜底，
+                // 避免任务中心明明在下载视频却显示“图片”。
+                let lower = name.lowercased()
+                let videoExt = ["mov", "m4v", "mp4", "avi"].contains {
+                    lower.hasSuffix("." + $0)
+                }
+                return kind == "video" || videoExt ? "视频" : "图片"
+            }
             let result = await HouseRemoteClient.shared.downloadMissingMedia(
                 roomKey: roomKey,
-                records: job.records,
+                records: records,
                 shouldPause: shouldPause,
                 onProgress: { fileDone, _, name in
+                    let label = kindLabel(name: name)
                     Task { @MainActor in
                         // b54：卡片进度只表示这套房自己的媒体，例如 1/3、2/3，不再用全任务总数。
                         HouseSyncProgress.shared.update(
                             roomKey: roomKey, direction: .download,
                             progress: fileTotal > 0 ? Double(fileDone) / Double(fileTotal) : 1,
-                            label: "这套房媒体 \(fileDone)/\(fileTotal)",
+                            label: "这套房\(label) \(fileDone)/\(fileTotal)",
                             token: progressToken)
                         if let taskID {
                             SyncTaskCenter.shared.advance(
                                 id: taskID, done: offset + fileDone,
-                                note: "下载 \(name)（\(fileDone)/\(fileTotal)）")
+                                note: "已下载\(label) \(name)（\(fileDone)/\(fileTotal)）")
+                        }
+                    }
+                },
+                onFileProgress: { index, name, fraction in
+                    let recordKind = index >= 0 && index < records.count
+                        ? records[index].kind : ""
+                    let label = kindLabel(name: name, kind: recordKind)
+                    let percent = Int(max(0, min(1, fraction)) * 100)
+                    Task { @MainActor in
+                        HouseSyncProgress.shared.update(
+                            roomKey: roomKey, direction: .download,
+                            progress: fileTotal > 0
+                                ? (Double(index) + max(0, min(1, fraction))) / Double(fileTotal)
+                                : 0,
+                            label: "下载\(label) \(percent)%",
+                            token: progressToken)
+                        if let taskID {
+                            // 文件内进度必须落在“当前文件序号”上，done 不能提前加 1；
+                            // 否则进度条会先跳到下一个文件，下载完又回退。
+                            SyncTaskCenter.shared.advanceWithinFile(
+                                id: taskID, fileIndex: offset + index,
+                                fraction: fraction,
+                                note: "下载\(label) \(percent)%")
                         }
                     }
                 })
@@ -789,7 +824,9 @@ final class HouseSyncEngine: ObservableObject {
     }
 
     private func reconcileMedia(_ house: House, remote: RemoteHouse, context: ModelContext) {
-        let remoteMedia = remote.media ?? []
+        // 清单没带 media 字段（旧服务端/裁剪响应）时不能当成“服务器没有媒体”，
+        // 否则首次进列表会把本地媒体关系全删掉，缩略图集体消失。
+        guard let remoteMedia = remote.media else { return }
         let wantedNames = Set(remoteMedia.map {
             Self.localFileName(objectKey: $0.objectKey, kind: $0.kind,
                                roomKey: house.mediaRoomKey)
@@ -799,9 +836,12 @@ final class HouseSyncEngine: ObservableObject {
         let pendingNames = Set(HouseMediaUploadQueue.pendingItems()
             .filter { $0.roomKey == house.mediaRoomKey }
             .map { $0.fileName })
-        // 删除本地不再引用的媒体记录
+        // 删除本地不再引用的媒体记录；被删记录对应的磁盘文件也要一起清掉，
+        // 否则服务器/App 已经只剩 6 个媒体，本机「文件」目录还留着被删的 6 个旧文件。
+        var staleNames = Set<String>()
         for old in house.mediaItems where !wantedNames.contains(old.fileName)
             && !pendingNames.contains(old.fileName) {
+            staleNames.insert(old.fileName)
             context.delete(old)
         }
         let existing = Set(house.mediaItems.map { $0.fileName })
@@ -812,6 +852,16 @@ final class HouseSyncEngine: ObservableObject {
             let item = MediaItem(fileName: localName, kind: m.kind)
             item.house = house
             context.insert(item)
+        }
+        // 服务器已确认这套房、且没有待上传队列时，再清「磁盘存在但任何记录都不引用」的孤儿。
+        // 保留当前记录 + 待上传文件，避免误删用户刚拍还没同步的素材。
+        if house.cloudStatus == .both && pendingNames.isEmpty && !wantedNames.isEmpty {
+            var keep = wantedNames
+            keep.formUnion(pendingNames)
+            for item in house.mediaItems where !staleNames.contains(item.fileName) {
+                keep.insert(item.fileName)
+            }
+            MediaStore.pruneMediaFiles(roomKey: house.mediaRoomKey, keeping: keep)
         }
     }
 

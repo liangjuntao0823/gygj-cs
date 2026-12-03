@@ -995,6 +995,10 @@ struct HouseEditView: View {
         // 纯媒体新增的账本事件要等媒体真正上传成功后再上行；先只写 pending，
         // 上传失败时把这条 pending 摘掉，避免账本出现“有视频记录、服务器没视频”。
         var deferredAddedLedgerID: String?
+        // 服务器模式下账本以服务器为准：本机不再预写「新增/编辑/删除媒体」事件，
+        // 否则同一次动作会出现“本机一条 + 服务器一条”（用户看到 7~8 条重复记录）。
+        // 离线/未接服务器时仍写本机账本，联网后再补传。
+        if !HouseServerMode.ready {
         if isNewHouse {
             let initial = HouseLedgerFormat.mediaSummary(images: addedSplit.images.count, videos: addedSplit.videos.count)
             let ev = HouseLedgerStore.append(
@@ -1040,6 +1044,7 @@ struct HouseEditView: View {
                     syncNow: false)
                 ledgerEventIds.append(ev.id)
             }
+        }
         }
         if HouseServerMode.ready {
             let scene: HouseUploadRollback.Scene = {
@@ -1220,32 +1225,35 @@ struct HouseEditView: View {
             var deleteLastError = ""
             if !removedRefs.isEmpty {
                 let deleteRoomKey = kind == .rename ? oldRoomKey : target.mediaRoomKey
-                for (idx, ref) in removedRefs.enumerated() {
-                    if Task.isCancelled {
-                        await MainActor.run {
-                            SyncTaskCenter.shared.cancel(id: taskID, note: "已取消，未改服务器")
-                        }
-                        return
-                    }
-                    do {
-                        let revision = try await HouseRepository.shared.deleteMedia(
-                            roomKey: deleteRoomKey, fileName: ref.fileName,
-                            houseUid: target.houseUid,
-                            expectedRevision: HouseSyncEngine.shared.serverRevision(forKey: deleteRoomKey))
-                        if let revision {
-                            HouseSyncEngine.shared.noteServerRevision(revision, forKey: deleteRoomKey)
-                        }
-                    } catch {
-                        deleteFailed += 1
-                        deleteLastError = error.localizedDescription
-                    }
+                if Task.isCancelled {
                     await MainActor.run {
-                        SyncTaskCenter.shared.advance(
-                            id: taskID,
-                            done: min(totalSteps, mediaSnapshots.count + idx + 1),
-                            total: totalSteps,
-                            note: "清理旧媒体 \(idx + 1)/\(removedRefs.count)")
+                        SyncTaskCenter.shared.cancel(id: taskID, note: "已取消，未改服务器")
                     }
+                    return
+                }
+                do {
+                    // 一次动作一次批量删除：服务端只推进一次 revision、只写一条账本和一条通知，
+                    // 不再按文件循环产生 7 条「删除媒体 1 项」。
+                    let result = try await HouseRepository.shared.deleteMediaBatch(
+                        roomKey: deleteRoomKey,
+                        fileNames: removedRefs.map { $0.fileName },
+                        houseUid: target.houseUid,
+                        expectedRevision: HouseSyncEngine.shared.serverRevision(forKey: deleteRoomKey))
+                    if let revision = result.revision {
+                        HouseSyncEngine.shared.noteServerRevision(revision, forKey: deleteRoomKey)
+                    }
+                } catch {
+                    deleteFailed = removedRefs.count
+                    deleteLastError = error.localizedDescription
+                }
+                await MainActor.run {
+                    SyncTaskCenter.shared.advance(
+                        id: taskID,
+                        done: min(totalSteps, mediaSnapshots.count + removedRefs.count),
+                        total: totalSteps,
+                        note: deleteFailed == 0
+                            ? "已清理旧媒体 \(removedRefs.count) 个"
+                            : "旧媒体清理失败")
                 }
             }
             if deleteFailed > 0 {

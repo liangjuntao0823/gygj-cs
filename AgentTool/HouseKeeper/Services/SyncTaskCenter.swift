@@ -626,12 +626,18 @@ func begin(id: UUID,
         case .plainEdit:
             if let house = repo.fetch(roomKey: rb.roomKey) {
                 if let before = rb.before { apply(before, to: house) }
+                let addedNames = rb.added.map { $0.fileName }
                 for ref in rb.added {
                     if let item = house.mediaItems.first(where: { $0.fileName == ref.fileName }) {
                         repo.delete(item)
                     }
                     MediaStore.delete(fileName: ref.fileName, roomKey: rb.roomKey)
-                    try? await HouseRemoteClient.shared.deleteMedia(roomKey: rb.roomKey, fileName: ref.fileName)
+                }
+                if !addedNames.isEmpty {
+                    // 撤回本次新增媒体也走一次批量删除，避免一次撤回推 N 条通知。
+                    _ = try? await HouseRepository.shared.deleteMediaBatch(
+                        roomKey: rb.roomKey, fileNames: addedNames,
+                        houseUid: house.houseUid)
                 }
                 if let stashID = rb.stashID {
                     for ref in rb.removed {
@@ -1214,24 +1220,29 @@ final class TaskRetryPerformer {
             let deleteRoomKey = (item.rollback?.scene == .rename
                                  && !(item.rollback?.oldRoomKey ?? "").isEmpty)
                 ? (item.rollback?.oldRoomKey ?? roomKey) : roomKey
-            for (idx, ref) in removedRefs.enumerated() {
+            if !removedRefs.isEmpty {
                 if pauseIfNeeded(item, completedKeys: completedFiles,
-                                 done: files.count + idx, total: totalFiles) { return }
+                                 done: files.count, total: totalFiles) { return }
                 do {
-                    let revision = try await HouseRepository.shared.deleteMedia(
-                        roomKey: deleteRoomKey, fileName: ref.fileName,
+                    // 重试也走批量删除，避免重试一次又产生多条账本/通知。
+                    let result = try await HouseRepository.shared.deleteMediaBatch(
+                        roomKey: deleteRoomKey,
+                        fileNames: removedRefs.map { $0.fileName },
                         houseUid: targetHouse?.houseUid,
                         expectedRevision: HouseSyncEngine.shared.serverRevision(forKey: deleteRoomKey))
-                    if let revision {
+                    if let revision = result.revision {
                         HouseSyncEngine.shared.noteServerRevision(revision, forKey: deleteRoomKey)
                     }
-                    deleted += 1
+                    deleted = removedRefs.count
                 } catch {
-                    deleteFailures += 1
+                    deleteFailures = removedRefs.count
                 }
-                SyncTaskCenter.shared.advance(id: item.id, done: files.count + idx + 1,
-                                              total: totalFiles,
-                                              note: "清理旧媒体 \(idx + 1)/\(removedRefs.count)")
+                SyncTaskCenter.shared.advance(
+                    id: item.id, done: files.count + removedRefs.count,
+                    total: totalFiles,
+                    note: deleteFailures == 0
+                        ? "已清理旧媒体 \(removedRefs.count) 个"
+                        : "旧媒体清理失败")
             }
             if deleteFailures > 0 {
                 completion(.failure(message: "有 \(deleteFailures) 个旧媒体没从服务器删掉，点重试继续"))
@@ -1297,18 +1308,13 @@ final class TaskRetryPerformer {
         guard !files.isEmpty, let roomKey = item.roomKeys.first else {
             completion(.failure(message: "没有记录到具体文件名，请到这套房的编辑页再删一次")); return
         }
-        var failures: [String] = []
-        for fileName in files {
-            do {
-                try await HouseRepository.shared.deleteMedia(roomKey: roomKey, fileName: fileName)
-            } catch {
-                failures.append(fileName)
-            }
-        }
-        if failures.isEmpty {
+        do {
+            // 一次任务里的所有待删媒体合并成一次请求，服务端只记一条账本/一条通知。
+            _ = try await HouseRepository.shared.deleteMediaBatch(
+                roomKey: roomKey, fileNames: files)
             completion(.success(note: "服务器已删掉 \(files.count) 个媒体"))
-        } else {
-            completion(.failure(message: "还有 \(failures.count) 个媒体没删掉，可再点重试"))
+        } catch {
+            completion(.failure(message: "还有 \(files.count) 个媒体没删掉，可再点重试"))
         }
     }
 

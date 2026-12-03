@@ -644,6 +644,72 @@ class TestAdminPushCustomization(unittest.TestCase):
                          "媒体：+2/-1", "原房号：1-2334 新房号：1-2334上"):
             self.assertIn(expected, body)
 
+    def test_house_media_action_uses_edit_template_and_split_counts(self):
+        """纯媒体动作也要能命中「编辑保存」模板，并区分图片/视频。"""
+        self.hub.register(code="123456", username="涛", bark_key=KEY_A)
+        res = self.hub.set_admin_settings({"channels": {"bark": {
+            "house:编辑保存": {
+                "title": "{操作类型}｜{房号}",
+                "body": "新增图{新增图片}/视频{新增视频} 删除图{删除图片}/视频{删除视频}",
+            }}}})
+        self.assertTrue(res["ok"])
+        data = {"roomKey": "1-2131下", "action": "删除媒体",
+                "mediaChanged": {"added": 2, "removed": 3,
+                                 "addedImages": 1, "addedVideos": 1,
+                                 "removedImages": 2, "removedVideos": 1}}
+        title, body, _sub, _group, _icon = self.hub._customize(
+            "bark", "house", "删除媒体", "原题", "原文", "", data)
+        self.assertEqual(title, "删除媒体｜1-2131下")
+        self.assertEqual(body, "新增图1/视频1 删除图2/视频1")
+
+    def test_house_template_test_matches_each_action(self):
+        """测试这条必须按动作选模板，并带上该动作的变更数据。"""
+        self.hub.register(code="123456", username="涛", bark_key=KEY_A)
+        token = next(iter(self.hub.store.doc()["users"]))
+        templates = {}
+        for event in ("新增房源", "编辑保存", "修改房号", "删除房源"):
+            templates[f"house:{event}"] = {
+                "title": "{操作类型}｜{房号}",
+                "body": ("动作：{操作类型}\n变更：{变更详情}\n"
+                         "原房号：{原房号}\n新房号：{新房号}\n"
+                         "媒体：+{新增媒体}/-{删除媒体}"),
+            }
+        res = self.hub.set_admin_settings({"channels": {"bark": templates}})
+        self.assertTrue(res["ok"])
+
+        expected = {
+            "新增房源": ("新增房源｜1-2334上", "变更：新增房源", "+2/-0", "", ""),
+            "编辑保存": ("编辑保存｜1-2334上", "变更：租金 1000→1100；备注 近地铁",
+                         "+1/-0", "", ""),
+            "修改房号": ("修改房号｜1-2334上", "变更：房号 1-2334→1-2334上",
+                         "+0/-0", "1-2334", "1-2334上"),
+            "删除房源": ("删除房源｜1-2334上", "变更：彻底删除房源", "+0/-0", "", ""),
+        }
+        for event, (want_title, want_change, want_media, old_key, new_key) in expected.items():
+            result = self.hub.test_template(token, "house", event, "bark")
+            self.assertTrue(result["ok"], event)
+            self.assertTrue(result["templateApplied"], event)
+            self.assertEqual(result["templateKey"], f"house:{event}")
+            payload = self.sender.calls[-1][2]
+            self.assertEqual(payload["title"], want_title)
+            body = payload["body"]
+            self.assertIn(f"动作：{event}", body)
+            self.assertIn(want_change, body)
+            self.assertIn(f"原房号：{old_key}", body)
+            self.assertIn(f"新房号：{new_key}", body)
+            self.assertIn(f"媒体：{want_media}", body)
+
+    def test_house_template_test_default_body_follows_action(self):
+        """没配自定义模板时，测试正文也不能固定成“新增房源”。"""
+        self.hub.register(code="123456", username="涛", bark_key=KEY_A)
+        token = next(iter(self.hub.store.doc()["users"]))
+        result = self.hub.test_template(token, "house", "删除房源", "bark")
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["templateApplied"])
+        payload = self.sender.calls[-1][2]
+        self.assertIn("删除", payload["title"])
+        self.assertIn("删除房源", payload["body"])
+
     def test_house_catalog_lists_each_field_with_docs(self):
         catalog = self.hub.admin_catalog()
         house = next(m for m in catalog["modules"] if m["module"] == "house")

@@ -1061,6 +1061,28 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
                 return send_path(
                     200, media_path,
                     store.media.guess_content_type(rel_path=store.media.rel_house(room_key, file_name)))
+            if len(segs) == 1 and method == "DELETE":
+                # 一次动作批量删除：所有文件只推一次 revision、一条账本、一条通知。
+                room_key = segs[0]
+                body = handler._read_json() or {}
+                files = body.get("files") or []
+                if not isinstance(files, list) or not files:
+                    return send(400, {"ok": False, "error": "files_required"})
+                try:
+                    result = store.delete_media_refs_and_files(
+                        room_key, [str(f) for f in files],
+                        house_uid=str(body.get("houseUid") or ""),
+                        expected_revision=(int(body["expectedRevision"])
+                                           if isinstance(body.get("expectedRevision"), int) else None),
+                        operator=str(body.get("operator") or "未知用户"),
+                        origin_device_id=str(body.get("originDeviceId") or ""))
+                except Exception as e:
+                    if "StaleHouse" in type(e).__name__:
+                        return send(409, {"ok": False, "error": "stale_house",
+                                          "detail": "房源已被重新收录，旧媒体删除请求已拒绝",
+                                          "house": getattr(e, "existing", None) or None})
+                    raise
+                return send(200, result)
             if len(segs) == 2 and method == "DELETE":
                 room_key, file_name = segs[0], segs[1]
                 # 先删 DB 引用/哈希，再删磁盘文件；中间失败也不会留下“账本指向已删文件”。

@@ -259,9 +259,11 @@ final class HouseRepository {
                                        mediaFailed: 0, mediaTaskID: nil)
             }
             previewData = p
-            // 只要预览有变化就全量核对。不能只认“新增”：本机回收站旧记录、
-            // 字段变更在预览里属于“修改”，增量 since 可能已经越过它们。
-            forceFull = true
+            // 自动对账尽量走增量：只有“服务器有、本机没有”的新房才需要全量清单
+            // （防止 since 已越过新房 revision）；普通字段/媒体修改交给 since 拉取。
+            // 以前只要预览有任何变化就 forceFull，导致每次启动把全部房源+媒体重拉一遍，
+            // 列表缩略图被关系重载清空，看起来像深度刷新。
+            forceFull = !p.newKeys.isEmpty
             // 关键：这里不 begin 任务，自动检查只做静默拉取 + 横幅 + 本机日志。
         }
         do {
@@ -460,6 +462,15 @@ final class HouseRepository {
         try await HouseRemoteClient.shared.deleteMedia(roomKey: roomKey, fileName: fileName,
                                                        houseUid: houseUid,
                                                        expectedRevision: expectedRevision)
+    }
+
+    /// 一次动作批量删除媒体；服务端只产生一条账本/推送/操作日志。
+    func deleteMediaBatch(roomKey: String, fileNames: [String],
+                          houseUid: String? = nil,
+                          expectedRevision: Int? = nil) async throws -> RemoteMediaDeleteResult {
+        try await HouseRemoteClient.shared.deleteMediaBatch(
+            roomKey: roomKey, fileNames: fileNames,
+            houseUid: houseUid, expectedRevision: expectedRevision)
     }
 
     func addShareRecord(roomKey: String, channel: String, summary: String) async throws {

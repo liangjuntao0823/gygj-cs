@@ -170,6 +170,31 @@ enum MediaStore {
         }
     }
 
+    /// 清理房号目录中「磁盘有、但当前记录已不再引用」的媒体文件。
+    /// 只用于服务器已确认的房源（cloudStatus == .both 且无待上传队列），
+    /// 避免把刚拍、还没上传的本地素材误删；账本/系统文件永远保留。
+    static func pruneMediaFiles(roomKey: String, keeping: Set<String>) {
+        guard !roomKey.isEmpty else { return }
+        let keep = Set(keeping.map { MediaNaming.canonicalKey($0) })
+        var dirs: [URL] = [houseDirectory(roomKey: roomKey, createIfNeeded: false)]
+        dirs.append(legacyMediaDirectory.appendingPathComponent(roomKey, isDirectory: true))
+        if let shared = sharedMediaDirectory {
+            dirs.append(shared.appendingPathComponent(roomKey, isDirectory: true))
+        }
+        let skip: (String) -> Bool = {
+            $0 == "info.json" || $0 == "ledger.json" || $0 == "ledger.pending.json"
+                || $0 == ".DS_Store" || $0.hasSuffix(".part")
+        }
+        for dir in dirs {
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+            for name in names where !skip(name) {
+                if !keep.contains(MediaNaming.canonicalKey(name)) {
+                    delete(fileName: name, roomKey: roomKey)
+                }
+            }
+        }
+    }
+
     /// 删除房源关联的全部媒体文件
     static func deleteAll(files: [String], roomKey: String) {
         for fileName in files {

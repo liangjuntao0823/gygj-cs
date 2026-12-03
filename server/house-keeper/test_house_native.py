@@ -44,6 +44,44 @@ class NativeStoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.media.save_house_media("1-2059", "evil.exe", b"x")
 
+    def test_batch_delete_media_one_event_one_push_one_op(self):
+        room = "1-2131下"
+        names = ["a.jpg", "b.jpg", "c.mp4"]
+        for name in names:
+            self.store.media.save_house_media(room, name, b"x")
+        self.store.upsert_house({
+            "roomKey": room, "roomNo": "2131下", "tower": 1, "landlord": "业主",
+            "layout": "单间下层", "price": 800, "password": "", "remark": "",
+            "status": "available",
+            "media": [{"objectKey": f"houses/{room}/{n}", "fileName": n,
+                       "kind": "video" if n.endswith(".mp4") else "image"}
+                      for n in names],
+        }, operator="康(iPhone)")
+        before = self.store.get_house(room)
+        outbox_before = len(self.store.pending_outbox(100))
+        result = self.store.delete_media_refs_and_files(
+            room, ["a.jpg", "c.mp4"], operator="康(iPhone)")
+        self.assertEqual(result["removed"], 2)
+        self.assertEqual(result["action"], "删除媒体")
+        self.assertIn("删除图片 1 个", result["summary"])
+        self.assertIn("视频 1 个", result["summary"])
+        after = self.store.get_house(room)
+        self.assertEqual(after["revision"], before["revision"] + 1)
+        self.assertEqual([m["fileName"] for m in after["media"]], ["b.jpg"])
+        ledger = self.store.ledger(room)
+        self.assertEqual(sum(1 for e in ledger if e["action"] == "删除媒体"), 1)
+        self.assertEqual(ledger[0]["detail"], "删除图片 1 个、视频 1 个")
+        self.assertEqual(len(self.store.pending_outbox(100)), outbox_before + 1)
+        ops = self.store.list_ops(10)
+        self.assertEqual(sum(1 for o in ops if o["op"] == "房源·删除媒体·成功"), 1)
+        # 幂等：同一批再删一次，不新增账本/推送/日志
+        again = self.store.delete_media_refs_and_files(
+            room, ["a.jpg", "c.mp4"], operator="康(iPhone)")
+        self.assertEqual(again["removed"], 0)
+        self.assertEqual(len(self.store.ledger(room)), len(ledger))
+        self.assertEqual(len(self.store.pending_outbox(100)), outbox_before + 1)
+        self.assertEqual(len(self.store.list_ops(10)), len(ops))
+
     def test_profile_roundtrip(self):
         prof = self.store.profile_set(name="梁涛", phone="13288251132", qr_path="profile/qrcode.jpg")
         self.assertEqual(prof["name"], "梁涛")

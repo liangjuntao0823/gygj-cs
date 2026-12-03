@@ -55,6 +55,16 @@ struct MediaDownloadResult {
     var paused: Bool = false
 }
 
+/// 批量删除媒体的服务器回执：一次动作只产生一个 revision/一条账本/一条推送。
+struct RemoteMediaDeleteResult: Codable {
+    let ok: Bool
+    let deleted: [String]?
+    let removed: Int?
+    let revision: Int?
+    let action: String?
+    let summary: String?
+}
+
 struct RemoteTombstone: Codable, Hashable {
     let roomKey: String
     let houseUid: String?
@@ -874,7 +884,8 @@ final class HouseRemoteClient {
 
     /// 流式下载到指定临时文件：大视频不再整段 Data 进内存。
     func downloadMediaToFile(roomKey: String, fileName: String,
-                             destination: URL) async throws {
+                             destination: URL,
+                             onProgress: ((Double) -> Void)? = nil) async throws {
         let remoteName: String
         if let objectKey = HouseMediaNameMap.objectKey(roomKey: roomKey, localFileName: fileName) {
             remoteName = (objectKey as NSString).lastPathComponent
@@ -893,6 +904,20 @@ final class HouseRemoteClient {
         req.timeoutInterval = 300
         if let t = token, !t.isEmpty {
             req.setValue("Bearer \(t)", forHTTPHeaderField: "Authorization")
+        }
+        if let onProgress {
+            // 视频可能几十 MB，必须按字节回报，不能等整个文件下完才跳 100%。
+            let observer = MediaDownloadObserver(destination: destination,
+                                                 onProgress: onProgress)
+            let session = URLSession(configuration: .default, delegate: observer,
+                                     delegateQueue: nil)
+            defer { session.finishTasksAndInvalidate() }
+            try await withCheckedThrowingContinuation {
+                (continuation: CheckedContinuation<Void, Error>) in
+                observer.continuation = continuation
+                session.downloadTask(with: req).resume()
+            }
+            return
         }
         let (tmp, resp) = try await URLSession.shared.download(for: req)
         guard let http = resp as? HTTPURLResponse else {
@@ -942,20 +967,47 @@ final class HouseRemoteClient {
         return data
     }
 
-    /// 删除服务器上的单个媒体文件
+    /// 本地文件名 → 服务器落盘名（优先上传映射，其次按视频 .mp4 规则换算）。
+    private func remoteMediaName(roomKey: String, fileName: String) -> String {
+        if let objectKey = HouseMediaNameMap.objectKey(roomKey: roomKey,
+                                                       localFileName: fileName) {
+            return (objectKey as NSString).lastPathComponent
+        }
+        let kind = ["mov", "m4v", "mp4", "avi"].contains(
+            (fileName as NSString).pathExtension.lowercased()) ? "video" : "image"
+        return MediaNaming.remoteName(fileName: fileName, kind: kind)
+    }
+
+    /// 批量删除服务器媒体：一次请求删完本次动作的所有文件，服务端只推一次通知。
+    func deleteMediaBatch(roomKey: String, fileNames: [String],
+                          houseUid: String? = nil,
+                          expectedRevision: Int? = nil) async throws -> RemoteMediaDeleteResult {
+        let remoteNames = Array(Set(fileNames.map { remoteMediaName(roomKey: roomKey, fileName: $0) }))
+        var body: [String: Any] = ["files": remoteNames]
+        if let houseUid, !houseUid.isEmpty { body["houseUid"] = houseUid }
+        if let expectedRevision { body["expectedRevision"] = expectedRevision }
+        body["operator"] = operatorName
+        body["originDeviceId"] = originDeviceId
+        let path = "/api/house/media/\(encodedRoomKey(roomKey))"
+        let (data, http) = try await makeRequest(path, method: "DELETE", body: body)
+        guard http.statusCode == 200 else {
+            if http.statusCode == 409 {
+                let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                if obj?["error"] as? String == "stale_house" {
+                    throw HouseAPIError(message: "这套房已被其他账号删除并重新收录，旧页面不能再删图",
+                                        staleHouse: true)
+                }
+            }
+            throw HouseAPIError(message: "媒体删除失败（服务器 \(http.statusCode)）")
+        }
+        return try JSONDecoder().decode(RemoteMediaDeleteResult.self, from: data)
+    }
+
+    /// 删除服务器上的单个媒体文件（兼容旧调用；新代码优先 deleteMediaBatch）
     @discardableResult
     func deleteMedia(roomKey: String, fileName: String,
                      houseUid: String? = nil, expectedRevision: Int? = nil) async throws -> Int? {
-        // 优先用上传时记下的 objectKey ↔ 本地名映射；没有映射再按旧口径把 .mov 换算成 .mp4。
-        let remoteName: String
-        if let objectKey = HouseMediaNameMap.objectKey(roomKey: roomKey,
-                                                       localFileName: fileName) {
-            remoteName = (objectKey as NSString).lastPathComponent
-        } else {
-            let kind = ["mov", "m4v", "mp4", "avi"].contains((fileName as NSString).pathExtension.lowercased())
-                ? "video" : "image"
-            remoteName = MediaNaming.remoteName(fileName: fileName, kind: kind)
-        }
+        let remoteName = remoteMediaName(roomKey: roomKey, fileName: fileName)
         let path = "/api/house/media/\(encodedRoomKey(roomKey))/\(encodedRoomKey(remoteName))"
         var body: [String: Any] = [:]
         if let houseUid, !houseUid.isEmpty { body["houseUid"] = houseUid }
@@ -1097,7 +1149,8 @@ final class HouseRemoteClient {
     /// 单个缺失跳过不中断整批。返回本次新落盘的文件及失败名单，供任务中心结算。
     func downloadMissingMedia(roomKey: String, records: [(fileName: String, kind: String)],
                               shouldPause: (() -> Bool)? = nil,
-                              onProgress: ((Int, Int, String) -> Void)? = nil) async -> MediaDownloadResult {
+                              onProgress: ((Int, Int, String) -> Void)? = nil,
+                              onFileProgress: ((Int, String, Double) -> Void)? = nil) async -> MediaDownloadResult {
         let existing = Set(MediaStore.existingFileNames(roomKey: roomKey).map { MediaNaming.canonicalKey($0) })
         var done: [DownloadedMedia] = []
         var failed: [String] = []
@@ -1130,8 +1183,11 @@ final class HouseRemoteClient {
             var remoteName = name
             for candidate in candidates {
                 let tmp = tmpDir.appendingPathComponent("\(idx)-\(candidate)")
-                if (try? await downloadMediaToFile(roomKey: roomKey, fileName: candidate,
-                                                   destination: tmp)) != nil {
+                if (try? await downloadMediaToFile(
+                    roomKey: roomKey, fileName: candidate, destination: tmp,
+                    onProgress: { fraction in
+                        onFileProgress?(idx, name, fraction)
+                    })) != nil {
                     downloadedURL = tmp
                     remoteName = candidate
                     break
@@ -1755,5 +1811,74 @@ private final class BackupUploadProgressDelegate: NSObject, URLSessionDataDelega
             return
         }
         onCompletion?(.success(()))
+    }
+}
+
+// MARK: - 媒体下载字节进度
+
+/// 用独立 URLSession delegate 拿 `didWriteData`，为视频下载提供真实字节进度。
+/// 只有需要进度时才创建；普通小图仍走 `URLSession.shared.download`，少一层开销。
+private final class MediaDownloadObserver: NSObject, URLSessionDownloadDelegate {
+    let destination: URL
+    let onProgress: (Double) -> Void
+    var continuation: CheckedContinuation<Void, Error>?
+
+    private var responseError: Error?
+    private var didResume = false
+
+    init(destination: URL, onProgress: @escaping (Double) -> Void) {
+        self.destination = destination
+        self.onProgress = onProgress
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64,
+                    totalBytesWritten: Int64,
+                    totalBytesExpectedToWrite: Int64) {
+        guard totalBytesExpectedToWrite > 0 else { return }
+        onProgress(min(1, max(0, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite))))
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didFinishDownloadingTo location: URL) {
+        guard let http = downloadTask.response as? HTTPURLResponse else {
+            responseError = HouseAPIError(message: "媒体下载失败（服务器响应无效）")
+            return
+        }
+        if http.statusCode == 403 {
+            responseError = HouseAPIError(message: "暂无房源访问权限，请联系管理员开通", forbidden: true)
+            return
+        }
+        guard http.statusCode == 200 else {
+            responseError = HouseAPIError(message: "媒体下载失败（服务器 \(http.statusCode)）")
+            return
+        }
+        do {
+            try? FileManager.default.removeItem(at: destination)
+            try FileManager.default.moveItem(at: location, to: destination)
+            onProgress(1)
+        } catch {
+            responseError = error
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didCompleteWithError error: Error?) {
+        if responseError == nil, let http = task.response as? HTTPURLResponse,
+           http.statusCode != 200 {
+            responseError = HouseAPIError(message: "媒体下载失败（服务器 \(http.statusCode)）")
+        }
+        finish(error: error ?? responseError)
+    }
+
+    private func finish(error: Error?) {
+        guard !didResume else { return }
+        didResume = true
+        if let error {
+            continuation?.resume(throwing: error)
+        } else {
+            continuation?.resume()
+        }
+        continuation = nil
     }
 }

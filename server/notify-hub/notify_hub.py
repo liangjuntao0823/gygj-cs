@@ -1297,13 +1297,18 @@ class HubRuntime:
         "{操作时间}": "本次操作时间，格式：2026-12-02 19:38",
         "{操作类型}": "新增房源 / 编辑保存 / 修改房号 / 删除房源",
         "{变更详情}": "字段变更摘要，如：租金 1000→1100；新增媒体 2 项",
-        "{新增媒体}": "本次新增媒体数量（数字）",
-        "{删除媒体}": "本次删除媒体数量（数字）",
+        "{新增媒体}": "本次新增媒体总数（数字）",
+        "{删除媒体}": "本次删除媒体总数（数字）",
+        "{新增图片}": "本次新增图片数量（数字）",
+        "{新增视频}": "本次新增视频数量（数字）",
+        "{删除图片}": "本次删除图片数量（数字）",
+        "{删除视频}": "本次删除视频数量（数字）",
         "{原房号}": "改号前的完整房号",
         "{新房号}": "改号后的完整房号",
     }
     HOUSE_EDIT_PLACEHOLDERS = HOUSE_FIELD_PLACEHOLDERS + (
         "{变更详情}", "{新增媒体}", "{删除媒体}",
+        "{新增图片}", "{新增视频}", "{删除图片}", "{删除视频}",
     )
     HOUSE_RENAME_PLACEHOLDERS = HOUSE_FIELD_PLACEHOLDERS + (
         "{原房号}", "{新房号}", "{变更详情}",
@@ -1432,9 +1437,28 @@ class HubRuntime:
             for label in ("新增房源", "编辑保存", "修改房号", "删除房源"):
                 if event_type == label:
                     keys.append(f"house:{label}")
+            # 纯媒体动作沿用「编辑保存」模板，后台只需维护一套房源编辑文案；
+            # 同时保留精确 action 供默认正文/账本区分图片和视频。
+            if event_type in ("新增媒体", "新增图片", "新增视频",
+                              "删除媒体", "删除图片", "删除视频", "修改媒体"):
+                keys.append("house:编辑保存")
         if module == "house" and event_type.startswith("ops_"):
             keys.append("house:ops")
         return keys
+
+    def _matched_template_key(self, channel: str, module: str,
+                              event_type: str) -> str:
+        """返回本次实际命中的自定义模板 key；没配模板时返回空串。"""
+        channel = channel if channel in self.ADMIN_CHANNELS else "bark"
+        channel_tpls = self._admin_push()["channels"].get(channel) or {}
+        for key in self._template_keys(module, event_type):
+            tpl = channel_tpls.get(key)
+            if not isinstance(tpl, dict):
+                continue
+            if any(str(tpl.get(field) or "").strip()
+                   for field in ("title", "body", "subtitle")):
+                return key
+        return ""
 
     @staticmethod
     def _house_template_vars(data: dict[str, Any] | None) -> dict[str, str]:
@@ -1471,6 +1495,18 @@ class HubRuntime:
                   else media.get("added") or 0)
         removed = s(payload.get("mediaRemoved") if payload.get("mediaRemoved") is not None
                     else media.get("removed") or 0)
+        added_images = s(payload.get("mediaAddedImages")
+                         if payload.get("mediaAddedImages") is not None
+                         else media.get("addedImages") or 0)
+        added_videos = s(payload.get("mediaAddedVideos")
+                         if payload.get("mediaAddedVideos") is not None
+                         else media.get("addedVideos") or 0)
+        removed_images = s(payload.get("mediaRemovedImages")
+                           if payload.get("mediaRemovedImages") is not None
+                           else media.get("removedImages") or 0)
+        removed_videos = s(payload.get("mediaRemovedVideos")
+                           if payload.get("mediaRemovedVideos") is not None
+                           else media.get("removedVideos") or 0)
         old_key = s(payload.get("oldRoomKey") or payload.get("renamedFrom"))
         new_key = s(payload.get("newRoomKey") or payload.get("renamedTo"))
         return {
@@ -1489,6 +1525,10 @@ class HubRuntime:
             "changeSummary": change, "变更详情": change,
             "mediaAdded": added, "新增媒体": added,
             "mediaRemoved": removed, "删除媒体": removed,
+            "mediaAddedImages": added_images, "新增图片": added_images,
+            "mediaAddedVideos": added_videos, "新增视频": added_videos,
+            "mediaRemovedImages": removed_images, "删除图片": removed_images,
+            "mediaRemovedVideos": removed_videos, "删除视频": removed_videos,
             "oldRoomKey": old_key, "原房号": old_key,
             "newRoomKey": new_key, "新房号": new_key,
         }
@@ -2640,18 +2680,46 @@ class HubRuntime:
             data = {"label": "1座1043A", "room": "1座1043A", "uid": "011064",
                     "remain": "12.5", "threshold": "30", "test": True}
         elif module == "house":
-            title = "【测试】房源动态 · 1-2334上"
-            body = "涛(iPhone) 新增房源（12-02 19:38）：租金 1100，房东 康，状态 待租"
-            data = {"title": "新增房源", "body": body, "test": True,
-                    "roomKey": "1-2334上",
-                    "fields": {"roomNo": "2334上", "tower": 1, "landlord": "康",
-                               "layout": "单间", "price": 1100, "password": "1234",
-                               "remark": "近地铁", "status": "available"},
-                    "operator": "涛(iPhone)", "eventTime": time.strftime("%Y-%m-%d %H:%M"),
-                    "action": event_type or "新增房源",
-                    "changeSummary": "租金 1000→1100",
-                    "mediaChanged": {"added": 2, "removed": 0},
-                    "oldRoomKey": "1-2334", "newRoomKey": "1-2334上"}
+            # 测试消息必须跟随所选动作，否则后台改完“编辑保存/修改房号/删除房源”
+            # 再点测试，看到的仍是“新增房源”，无法判断模板是否生效。
+            action = (event_type if event_type in
+                      ("新增房源", "编辑保存", "修改房号", "删除房源") else "新增房源")
+            now_text = time.strftime("%Y-%m-%d %H:%M")
+            short_time = time.strftime("%m-%d %H:%M")
+            fields = {"roomNo": "2334上", "tower": 1, "landlord": "康",
+                      "layout": "单间", "price": 1100, "password": "1234",
+                      "remark": "近地铁", "status": "available"}
+            room_key, old_key, new_key = "1-2334上", "", ""
+            if action == "新增房源":
+                title = "【测试】房源新增 · 1-2334上"
+                body = (f"涛(iPhone) 新增房源（{short_time}）："
+                        "租金 1100，房东 康，状态 待租")
+                change_summary = "新增房源"
+                media_changed = {"added": 2, "removed": 0}
+            elif action == "编辑保存":
+                title = "【测试】房源编辑 · 1-2334上"
+                body = (f"涛(iPhone) 编辑保存（{short_time}）："
+                        "租金 1000→1100，备注 近地铁")
+                change_summary = "租金 1000→1100；备注 近地铁"
+                media_changed = {"added": 1, "removed": 0}
+            elif action == "修改房号":
+                old_key, new_key, room_key = "1-2334", "1-2334上", "1-2334上"
+                title = "【测试】房源改号 · 1-2334→1-2334上"
+                body = (f"涛(iPhone) 修改房号（{short_time}）："
+                        "房号 1-2334→1-2334上")
+                change_summary = "房号 1-2334→1-2334上"
+                media_changed = {"added": 0, "removed": 0}
+            else:
+                title = "【测试】房源删除 · 1-2334上"
+                body = f"涛(iPhone) 删除房源（{short_time}）：1-2334上 已删除"
+                change_summary = "彻底删除房源"
+                media_changed = {"added": 0, "removed": 0}
+            data = {"title": title, "body": body, "test": True,
+                    "roomKey": room_key, "fields": fields,
+                    "operator": "涛(iPhone)", "eventTime": now_text,
+                    "action": action, "changeSummary": change_summary,
+                    "mediaChanged": media_changed,
+                    "oldRoomKey": old_key, "newRoomKey": new_key}
         elif module == "todo":
             title = "【测试】待办提醒模板"
             body = "有一条待办将在 10 分钟后到期，请及时处理。"
@@ -2664,8 +2732,13 @@ class HubRuntime:
             title = "【测试】系统通知模板"
             body = "这是一条系统通知模板测试。"
             data = {"title": "系统通知", "body": body, "test": True}
-        return self.dispatch(user_token, module, event_type, title, body,
-                             data=data, channels=[channel], dedup=False)
+        result = self.dispatch(user_token, module, event_type, title, body,
+                               data=data, channels=[channel], dedup=False)
+        if isinstance(result, dict):
+            matched = self._matched_template_key(channel, module, event_type)
+            result["templateKey"] = matched or f"{module}:{event_type}"
+            result["templateApplied"] = bool(matched)
+        return result
 
 
     # ---- 通知文案模板（用户级，存 notify.json）----
