@@ -499,23 +499,30 @@ final class HouseSyncEngine: ObservableObject {
         var snapshotComplete = true
 
         if !useKeys {
-            let changes = try await HouseRemoteClient.shared.changes(
-                since: topRevision,
-                ifNoneMatch: HouseRemoteClient.shared.lastChangesETag)
-            if changes.notModified == true {
-                return HousePullResult(changed: 0, mediaTotal: 0, mediaDownloaded: 0,
-                                       mediaFailed: 0, mediaTaskID: nil, details: ["服务器无变化"],
-                                       paused: false, completedKeys: [], done: 0,
-                                       total: 0, conflictCount: 0, detailFailed: 0)
-            }
-            if changes.resetRequired || !changes.complete
-                || changes.deletedHasMore == true {
-                // 游标不可信/墓碑超页：不能把“没拉到”当成“没变化”，改走 keys 全量房号对账。
+            do {
+                let changes = try await HouseRemoteClient.shared.changes(
+                    since: topRevision,
+                    ifNoneMatch: HouseRemoteClient.shared.lastChangesETag)
+                // 单房刷新即使全局摘要没变化也要强制看这一套；不能在这里提前返回。
+                if changes.notModified == true && filterKeys == nil {
+                    return HousePullResult(changed: 0, mediaTotal: 0, mediaDownloaded: 0,
+                                           mediaFailed: 0, mediaTaskID: nil, details: ["服务器无变化"],
+                                           paused: false, completedKeys: [], done: 0,
+                                           total: 0, conflictCount: 0, detailFailed: 0)
+                }
+                if changes.resetRequired || !changes.complete
+                    || changes.deletedHasMore == true {
+                    // 游标不可信/墓碑超页：不能把“没拉到”当成“没变化”，改走 keys 全量房号对账。
+                    useKeys = true
+                } else {
+                    summaries = changes.houses
+                    tombstones = changes.deleted
+                    snapshotTop = changes.topRevision
+                }
+            } catch {
+                // 摘要接口失败（分页不完整/网络瞬断）不能当“没变化”，改走更权威的 keys 对账；
+                // keys 也失败才把错误抛给上层，下一轮自动重试。
                 useKeys = true
-            } else {
-                summaries = changes.houses
-                tombstones = changes.deleted
-                snapshotTop = changes.topRevision
             }
         }
 

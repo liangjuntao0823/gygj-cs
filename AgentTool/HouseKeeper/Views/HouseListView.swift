@@ -1703,7 +1703,11 @@ struct HouseListView: View {
                     // b31：无变化不再弹确认框；但普通刷新也要继续跑一次 keys 审计，
                     // 否则“服务器 6 个、本机残留 13 个”这种同名单数量问题会被空预览直接挡掉。
                     if preview.isEmpty && !deep {
-                        Task { _ = await self.syncCloudHouses(deep: false) }
+                        Task { @MainActor in
+                            // 让 requestManualSync 的 isSyncing 先落回 false，再进入正式同步。
+                            try? await Task.sleep(for: .milliseconds(80))
+                            _ = await self.syncCloudHouses(deep: false)
+                        }
                     } else if hidden > 0 {
                         refreshPrompt = .hidden(count: hidden, deep: deep, summary: preview.summary)
                     } else {
