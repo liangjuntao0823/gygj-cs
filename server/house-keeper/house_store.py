@@ -601,13 +601,13 @@ class HouseStore:
                 "SELECT h.room_key, h.house_uid, h.revision, h.is_deleted, "
                 "h.updated_at, "
                 "(SELECT COUNT(*) FROM media_refs m WHERE m.room_key=h.room_key) AS media_count "
-                "FROM houses h WHERE h.is_deleted=0 "
+                "FROM houses h "
                 "ORDER BY h.tower, h.room_no, h.room_key").fetchall()
             houses = [{
                 "roomKey": r["room_key"],
                 "houseUid": r["house_uid"] if "house_uid" in r.keys() else "",
                 "revision": int(r["revision"]),
-                "isDeleted": False,
+                "isDeleted": bool(r["is_deleted"]),
                 "mediaCount": int(r["media_count"] or 0),
                 "updatedAt": r["updated_at"],
             } for r in rows]

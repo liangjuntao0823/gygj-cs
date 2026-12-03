@@ -523,7 +523,7 @@ final class HouseSyncEngine: ObservableObject {
                 if local == nil || metaMismatch || uidMismatch || mediaStale || countMismatch {
                     summaries.append(RemoteHouseChange(
                         roomKey: k.roomKey, houseUid: k.houseUid,
-                        revision: k.revision, isDeleted: false,
+                        revision: k.revision, isDeleted: k.isDeleted ?? false,
                         mediaCount: k.mediaCount, updatedAt: k.updatedAt,
                         updatedBy: nil))
                 }
@@ -782,6 +782,7 @@ final class HouseSyncEngine: ObservableObject {
         for r in snapshot.houses {
             if pendingRenameOlds.contains(r.roomKey) { continue }
             if HouseLocalDeletionStore.contains(r.roomKey) { continue }
+            if r.isDeleted == true { continue }
             guard let local = localByKey[r.roomKey] else {
                 newKeys.append(r.roomKey)
                 continue
