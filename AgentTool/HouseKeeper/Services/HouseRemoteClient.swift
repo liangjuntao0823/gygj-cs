@@ -30,6 +30,10 @@ struct RemoteHouse: Codable, Identifiable, Hashable {
     let updatedAt: String?
     let updatedBy: String?
     let media: [RemoteMedia]?
+    /// 同房号并发新增时服务端合并了本次提交：字段未覆盖，媒体已并集。
+    let mergedDuplicate: Bool?
+    /// 合并时服务器保留/未覆盖了哪些字段，直接给用户看。
+    let mergeSummary: String?
     var id: String { roomKey }
     var trashed: Bool { isDeleted ?? false }
 }
@@ -189,17 +193,22 @@ struct RemoteHouseKeys: Codable {
     let currentTopRevision: Int?
     let houses: [RemoteHouseKey]
     let count: Int?
+    let complete: Bool?
+    let nextCursor: String?
     let notModified: Bool?
 
     init(ok: Bool, serverTime: String?, topRevision: Int,
          currentTopRevision: Int?, houses: [RemoteHouseKey],
-         count: Int? = nil, notModified: Bool? = false) {
+         count: Int? = nil, complete: Bool? = true,
+         nextCursor: String? = "", notModified: Bool? = false) {
         self.ok = ok
         self.serverTime = serverTime
         self.topRevision = topRevision
         self.currentTopRevision = currentTopRevision
         self.houses = houses
         self.count = count
+        self.complete = complete
+        self.nextCursor = nextCursor
         self.notModified = notModified
     }
 }
@@ -720,17 +729,43 @@ final class HouseRemoteClient {
     }
 
     /// b79：启动/24 小时兜底的全量房号快照（无密码、无媒体数组）。
+    /// 大房源量时服务端分页，这里自动翻到 complete=true 才返回，绝不能用半份快照做删除对账。
     func houseKeys() async throws -> RemoteHouseKeys {
-        let (data, http) = try await makeRequest("/api/house/keys", method: "GET")
-        guard http.statusCode == 200 else {
-            throw HouseAPIError(message: "读取房号快照失败（服务器 \(http.statusCode)）")
+        var all: [RemoteHouseKey] = []
+        var cursor: String?
+        var top = 0
+        var currentTop = 0
+        while true {
+            var comps = URLComponents()
+            var items = [URLQueryItem(name: "pageSize", value: "500")]
+            if let cursor, !cursor.isEmpty {
+                items.append(URLQueryItem(name: "cursor", value: cursor))
+            }
+            comps.queryItems = items
+            let path = "/api/house/keys" + (comps.percentEncodedQuery.map { "?" + $0 } ?? "")
+            let (data, http) = try await makeRequest(path, method: "GET")
+            guard http.statusCode == 200 else {
+                throw HouseAPIError(message: "读取房号快照失败（服务器 \(http.statusCode)）")
+            }
+            let part = try decode(RemoteHouseKeys.self, data: data)
+            if let count = part.count, count != part.houses.count {
+                throw HouseAPIError(message: "房号快照不完整（\(part.houses.count)/\(count)），本次不改本机，请稍后重试")
+            }
+            all.append(contentsOf: part.houses)
+            top = max(top, part.topRevision)
+            currentTop = max(currentTop, part.currentTopRevision ?? part.topRevision)
+            if part.complete == false {
+                if let next = part.nextCursor, !next.isEmpty {
+                    cursor = next
+                    continue
+                }
+                throw HouseAPIError(message: "房号快照未翻完，本次不改本机，请稍后重试")
+            }
+            return RemoteHouseKeys(ok: true, serverTime: part.serverTime,
+                                   topRevision: top, currentTopRevision: currentTop,
+                                   houses: all, count: all.count,
+                                   complete: true, nextCursor: "", notModified: false)
         }
-        let snapshot = try decode(RemoteHouseKeys.self, data: data)
-        // 快照少一套都不能当成“服务器删了这套”，否则会误删本机房源。
-        if let count = snapshot.count, count != snapshot.houses.count {
-            throw HouseAPIError(message: "房号快照不完整（\(snapshot.houses.count)/\(count)），本次不改本机，请稍后重试")
-        }
-        return snapshot
     }
 
     func ledger(_ roomKey: String) async throws -> [RemoteLedgerEvent] {
@@ -1786,11 +1821,13 @@ final class HouseRemoteClient {
 
     /// 硬删房源（服务器库物理移除，不进回收站）；成功只校验状态码，不再解码房源体
     func delete(_ roomKey: String, houseUid: String? = nil,
-                expectedRevision: Int? = nil) async throws {
+                expectedRevision: Int? = nil,
+                forceDelete: Bool = false) async throws {
         var body: [String: Any] = ["operator": operatorName,
                                    "originDeviceId": originDeviceId]
         if let houseUid, !houseUid.isEmpty { body["houseUid"] = houseUid }
         if let expectedRevision { body["expectedRevision"] = expectedRevision }
+        if forceDelete { body["forceDelete"] = true }
         let path = "/api/house/houses/\(encodedRoomKey(roomKey))"
         let (data, http) = try await makeRequest(path, method: "DELETE", body: body)
         guard http.statusCode == 200 else {
@@ -1799,6 +1836,14 @@ final class HouseRemoteClient {
                 if obj?["error"] as? String == "stale_house" {
                     throw HouseAPIError(message: "这套房已被其他账号删除并重新收录，旧页面不能再删",
                                         staleHouse: true)
+                }
+                if obj?["error"] as? String == "revision_conflict" {
+                    let who = obj?["updatedBy"] as? String ?? ""
+                    let when = obj?["updatedAt"] as? String ?? ""
+                    let detail = [who, when].filter { !$0.isEmpty }.joined(separator: " ")
+                    throw HouseAPIError(
+                        message: "这套房刚被\(detail.isEmpty ? "其他设备" : detail)改过；确认仍要删除，会一并删掉他的修改",
+                        revisionConflict: true)
                 }
             }
             throw HouseAPIError(message: "删除失败（服务器 \(http.statusCode)）")
@@ -1862,6 +1907,8 @@ private struct WriteItem: Codable {
     let detail: String?
     let house: RemoteHouse?
     let conflicts: [HouseFieldConflict]?
+    let mergedDuplicate: Bool?
+    let mergeSummary: String?
 }
 
 private struct RemoteMediaUpload: Codable {

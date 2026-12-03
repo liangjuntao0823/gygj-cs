@@ -91,6 +91,9 @@ struct HouseListView: View {
     @State private var deleteDone = 0
     @State private var deleteTotal = 0
     @State private var deleteCurrentRoom = ""
+    /// 批量/单套删除撞上别人刚改过：记住冲突房号，用户确认后强制删。
+    @State private var deleteConflictKeys: [String] = []
+    @State private var deleteConflictMessage = ""
     // b68：列表左滑改状态也走同一条「修改房源」任务，期间提示不要退出
     @State private var isUpdatingStatus = false
     /// v2.24：只看无媒体 = 沙盒 media/<房号>/ 目录里实际没有媒体文件（与卡片「无实拍图」同口径）
@@ -489,6 +492,19 @@ struct HouseListView: View {
                 Button("取消", role: .cancel) { deleteTarget = nil }
             } message: {
                 Text(deleteConfirmMessage)
+            }
+            .alert("有房源刚被别人改过", isPresented: Binding(
+                get: { !deleteConflictKeys.isEmpty },
+                set: { if !$0 { deleteConflictKeys = [] } }
+            )) {
+                Button("取消", role: .cancel) { deleteConflictKeys = [] }
+                Button("仍然删除", role: .destructive) {
+                    let keys = deleteConflictKeys
+                    deleteConflictKeys = []
+                    runServerDelete(keys: keys, force: true)
+                }
+            } message: {
+                Text(deleteConflictMessage + "\n\n仍然删除会连同对方的修改一起永久删掉。")
             }
             // 点左上角总刷新才触发；自动对账（进页/45 秒）不弹，避免打断当前操作。
             .alert(item: $refreshPrompt) { prompt in
@@ -1269,7 +1285,7 @@ struct HouseListView: View {
     /// 「删云端」任务标注失败环节，retryCloudDelete 成功后自动清掉本地残留。
     /// 服务器模式双端硬删：逐套删服务器权威库，成功一套删一套本地；不进回收站；失败的房本地保留可重试
     @MainActor
-    private func runServerDelete(keys: [String]) {
+    private func runServerDelete(keys: [String], force: Bool = false) {
         deleteTotal = keys.count
         deleteDone = 0
         deleteRunning = true
@@ -1284,11 +1300,13 @@ struct HouseListView: View {
             var localDeleted: [House] = []
             var failedKeys: [String] = []
             var failureReasons: [String] = []
+            var conflictKeys: [String] = []
+            var conflictDetails: [String] = []
             for key in keys {
                 await MainActor.run { deleteCurrentRoom = key }
                 if let h = houses.first(where: { $0.mediaRoomKey == key }) {
                     do {
-                        try await HouseRepository.shared.pushDelete(h)
+                        try await HouseRepository.shared.pushDelete(h, force: force)
                         HouseLocalDeletionStore.remove(key)
                         BackupLogStore.log(category: "房源", action: "删除双端房源", result: "成功",
                                            detail: "服务器与本地永久删除，不可恢复",
@@ -1299,9 +1317,14 @@ struct HouseListView: View {
                         BackupLogStore.log(category: "房源", action: "删除双端房源", result: "失败",
                                            detail: "服务器删除失败：\(error.localizedDescription)，本机记录保留",
                                            room: key, cloud: true)
-                        failedKeys.append(key)
-                        failureReasons.append("\(key)：\(error.localizedDescription)")
-                        showToast("删除失败 \(key)：\(error.localizedDescription)", isError: true)
+                        if let api = error as? HouseAPIError, api.revisionConflict {
+                            conflictKeys.append(key)
+                            conflictDetails.append("\(key)：\(api.message)")
+                        } else {
+                            failedKeys.append(key)
+                            failureReasons.append("\(key)：\(error.localizedDescription)")
+                            showToast("删除失败 \(key)：\(error.localizedDescription)", isError: true)
+                        }
                     }
                 } else {
                     failedKeys.append(key)
@@ -1340,6 +1363,10 @@ struct HouseListView: View {
                 }
                 NotificationCenter.default.post(name: Self.houseStoreChanged, object: nil)
                 if ok > 0 { showToast("已删除 \(ok) 套（服务器与本地）") }
+                if !conflictKeys.isEmpty {
+                    deleteConflictKeys = conflictKeys
+                    deleteConflictMessage = conflictDetails.joined(separator: "\n")
+                }
             }
         }
     }

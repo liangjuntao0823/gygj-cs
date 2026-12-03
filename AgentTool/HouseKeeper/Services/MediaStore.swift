@@ -77,6 +77,35 @@ enum MediaStore {
         return dir
     }
 
+    /// b80：一次目录枚举拿到「房号 → 文件数」。
+    /// 手动刷新/深度核对有几百套房，逐套 existingFileNames() 会列三次目录；
+    /// 这里只做一次 IO，数量一致的房直接跳过细查。
+    static func fileCountsByRoom() -> [String: Int] {
+        let fm = FileManager.default
+        var counts: [String: Int] = [:]
+        var roots = [mediaDirectory(), legacyMediaDirectory]
+        if let shared = sharedMediaDirectory { roots.append(shared) }
+        var seen = Set<String>()
+        for root in roots {
+            let rootPath = root.standardizedFileURL.path
+            guard seen.insert(rootPath).inserted else { continue }
+            guard let e = fm.enumerator(at: root,
+                                        includingPropertiesForKeys: [.isRegularFileKey],
+                                        options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
+            for case let url as URL in e {
+                guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey]),
+                      values.isRegularFile == true else { continue }
+                // 只认「<媒体根>/<房号>/<文件>」这一层，避免把子目录里的东西算进来。
+                let parent = url.deletingLastPathComponent().standardizedFileURL
+                guard parent.deletingLastPathComponent().path == rootPath else { continue }
+                let room = parent.lastPathComponent
+                guard !room.isEmpty else { continue }
+                counts[room, default: 0] += 1
+            }
+        }
+        return counts
+    }
+
     /// v1.41：8 位短唯一 ID（UUID 前缀），保证每次新增文件的云端对象名不同，同步时可区分新旧
     private static func uniqueID() -> String {
         String(UUID().uuidString.prefix(8)).lowercased()

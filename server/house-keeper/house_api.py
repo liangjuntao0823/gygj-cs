@@ -1238,10 +1238,22 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
             return handler._send(envelope, 200, {"ETag": etag, "Cache-Control": "no-store"})
 
         # b79：启动/24h 兜底房号快照；只回 roomKey/revision/houseUid/mediaCount。
+        # pageSize/cursor 可选：不传保持旧行为，传了客户端必须翻到 complete=true。
         if path == f"{PREFIX}/keys" and method == "GET":
             if not auth_house():
                 return True
-            payload = store.keys_snapshot()
+            q = _q(handler)
+            try:
+                page_size = int(q.get("pageSize") or 0)
+            except ValueError:
+                page_size = 0
+            limit = page_size if page_size > 0 else None
+            try:
+                payload = store.keys_snapshot(limit=limit,
+                                              cursor=q.get("cursor") or None)
+            except ValueError:
+                return send(400, {"ok": False, "error": "bad_cursor",
+                                  "detail": "房号快照游标无效，请重新从第一页拉取"})
             envelope = {"ok": True, **payload}
             canonical = {k: v for k, v in envelope.items() if k != "serverTime"}
             raw = json.dumps(canonical, ensure_ascii=False, sort_keys=True).encode("utf-8")
@@ -1427,12 +1439,22 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
                     segs[0], operator, origin,
                     expected_house_uid=str(body.get("houseUid") or ""),
                     expected_revision=(int(body["expectedRevision"])
-                                       if isinstance(body.get("expectedRevision"), int) else None))
+                                       if isinstance(body.get("expectedRevision"), int) else None),
+                    force=bool(body.get("forceDelete") or body.get("force") or False))
             except Exception as e:
                 if "StaleHouse" in type(e).__name__:
                     return send(409, {"ok": False, "error": "stale_house",
                                       "detail": "房源已在其他设备删除并重新收录，旧删除请求已拒绝",
                                       "house": getattr(e, "existing", None) or None})
+                if "RevisionConflict" in type(e).__name__:
+                    current = store.get_house(segs[0], with_media=False) or {}
+                    return send(409, {
+                        "ok": False, "error": "revision_conflict",
+                        "detail": "房源刚被其他设备改过；如仍要删除，请确认后再次提交",
+                        "currentRevision": int(getattr(e, "actual", 0) or 0),
+                        "updatedBy": current.get("updatedBy", ""),
+                        "updatedAt": current.get("updatedAt", ""),
+                        "house": current or None})
                 raise
             _spawn_deliver(store, hub)
             return send(200, {"ok": True, **doc})

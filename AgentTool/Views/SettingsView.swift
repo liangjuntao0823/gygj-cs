@@ -1260,6 +1260,16 @@ struct VersionHistoryView: View {
     @State private var cloudFailed = false
     @State private var didLoadCloud = false
     let versions: [(version: String, date: String, changes: [String])] = [
+        ("v1.1-b80", "2026-12-04", [
+            "修复：【304 提前返回导致媒体补不回来】服务器摘要没变化、但本机还有未下载完的媒体 / 待补传 / 冲突房时，不再直接提示“无变化”，这些房会继续补拉；单房刷新后媒体数量与服务器对齐",
+            "修复：【删除被别人的修改误判冲突】删除仍校验代际 UID，但服务器改过租金不再直接 409；真遇到并发修改会弹确认，确认后强制删除，A 的修改不会被静默丢掉",
+            "修复：【两人同时录同一房号被判成“删除后重录”】真新建撞同房号改为自动合并：服务器保留已有字段，媒体取并集，App 提示“同房号已自动合并”；编辑旧页面撞代际仍拒绝，不会覆盖新房",
+            "修复：【服务端写一半失败不回滚】新增/修改/删除/媒体替换统一走事务，任何一步抛异常整体回滚；媒体 kind、sortOrder 在写库前校验，不再出现房源已改、媒体已删但接口报错",
+            "优化：【手动刷新不再全量扫磁盘】一次目录枚举拿到所有房号的文件数，只有数量不一致的房才细查；房号快照支持分页，大房源量不再一次拉几百 KB",
+            "优化：【同步中手动刷新不再卡 30 秒】自动同步正在跑时立即提示“已排队”，不再静默等待；回网后自动补传最多 3 套，指数退避，失败不弹通知",
+            "性能：【房源变化摘要】mediaCount 改为一次聚合；账本审计日志批量写入；全量同步复用同一个时间格式化器",
+            "版本：从本版起版本号每次升 0.1（1.0 → 1.1），构建号 80；v2.72 及更早记录折叠进“旧版本更新历史”",
+        ]),
         ("v1.0-b64", "2026-12-01", [
             "调整：【推送通道】BARK 为主通道，微信公众号和企业微信改为独立副本通道——各自开关打开就接收，不再依赖 Bark 是否开启；企微去掉单独的「系统通知」开关，默认随通道开启，电表/待办/经营/房源四个板块保留小开关",
             "调整：【后台测试推送】管理后台所有测试推送只发给管理员，不再按普通用户或手填 UserID 发送",
@@ -1794,6 +1804,13 @@ struct VersionHistoryView: View {
             return lhs.version > rhs.version
         }
     }
+    /// 1.1 起：v1.x 正常展开，v2.72 及更早统一折叠到“旧版本更新历史”，设置页不再一屏几十条旧记录。
+    var currentVersions: [(version: String, date: String, changes: [String])] {
+        displayVersions.filter { $0.version.hasPrefix("v1.") }
+    }
+    var legacyVersions: [(version: String, date: String, changes: [String])] {
+        displayVersions.filter { !$0.version.hasPrefix("v1.") }
+    }
     /// v2.31：拉云端更新记录——成功写进页面状态；失败给一行可点的重试提示，不再永远卡在「正在同步」
     private func loadCloud(force: Bool = false) async {
         if cloudLoading { return }
@@ -1810,7 +1827,7 @@ struct VersionHistoryView: View {
     var body: some View {
         NavigationStack {
             List {
-                ForEach(displayVersions, id: \.version) { ver in
+                ForEach(currentVersions, id: \.version) { ver in
                     Section(header: HStack {
                         Text(ver.version)
                             .font(.system(size: 16, weight: .bold))
@@ -1832,6 +1849,47 @@ struct VersionHistoryView: View {
                                     .fontWeight(.semibold)
                             }
                             .padding(.vertical, 4)
+                        }
+                    }
+                }
+                if !legacyVersions.isEmpty {
+                    Section {
+                        DisclosureGroup {
+                            ForEach(legacyVersions, id: \.version) { ver in
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack {
+                                        Text(ver.version)
+                                            .font(.system(size: 15, weight: .bold))
+                                            .foregroundColor(.themeAccent)
+                                        Spacer()
+                                        Text(ver.date)
+                                            .font(.system(size: 12))
+                                            .foregroundColor(.black)
+                                    }
+                                    ForEach(ver.changes, id: \.self) { change in
+                                        HStack(alignment: .top, spacing: 8) {
+                                            Image(systemName: "circle.fill")
+                                                .font(.system(size: 5))
+                                                .foregroundColor(.themeAccent)
+                                                .padding(.top, 6)
+                                            Text(change)
+                                                .font(.system(size: 13))
+                                                .foregroundColor(.black)
+                                        }
+                                    }
+                                }
+                                .padding(.vertical, 6)
+                            }
+                        } label: {
+                            HStack {
+                                Text("旧版本更新历史")
+                                    .font(.system(size: 16, weight: .bold))
+                                    .foregroundColor(.themeAccent)
+                                Spacer()
+                                Text("v2.72 及更早")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(.black)
+                            }
                         }
                     }
                 }

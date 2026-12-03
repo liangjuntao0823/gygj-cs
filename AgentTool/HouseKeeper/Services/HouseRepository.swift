@@ -195,8 +195,8 @@ final class HouseRepository {
         return try await HouseSyncEngine.shared.preview(context: context)
     }
 
-    func pushDelete(_ house: House) async throws {
-        try await HouseSyncEngine.shared.pushDelete(house)
+    func pushDelete(_ house: House, force: Bool = false) async throws {
+        try await HouseSyncEngine.shared.pushDelete(house, force: force)
     }
 
     func purgeLocal(_ roomKeys: [String]) -> Int {
@@ -209,6 +209,17 @@ final class HouseRepository {
     func flushPending() async -> Int {
         guard let context = requireContext() else { return 0 }
         return await HousePendingUploader.shared.flush(context: context)
+    }
+
+    /// 回网/回前台的温和补传：一次最多几套，避免一联网就把几十套一起猛冲。
+    func flushPending(maxHouses: Int) async -> Int {
+        guard let context = requireContext(), maxHouses > 0 else { return 0 }
+        var keys = HousePendingUploader.shared.pendingKeys
+        let mediaOnly = Set(HouseMediaUploadQueue.pendingItems().map { $0.roomKey })
+        for key in mediaOnly where !keys.contains(key) { keys.append(key) }
+        guard !keys.isEmpty else { return 0 }
+        let picked = Set(keys.sorted().prefix(maxHouses))
+        return await HousePendingUploader.shared.flush(context: context, onlyKeys: picked)
     }
 
     // MARK: - 服务器基础操作
@@ -352,14 +363,18 @@ final class HouseRepository {
     }
 
     /// b42：删云端也统一走任务中心；失败留在任务中心可重试。
-    func deleteRemoteTask(_ roomKey: String, title: String = "删云端房源") async throws {
+    func deleteRemoteTask(_ roomKey: String, houseUid: String? = nil,
+                          expectedRevision: Int? = nil, force: Bool = false,
+                          title: String = "删云端房源") async throws {
         let taskID = SyncTaskCenter.shared.begin(kind: .cloudDelete, title: title,
                                                  roomKeys: [roomKey], total: 1,
                                                  note: "准备删除服务器房源",
                                                  subject: roomKey, detail: "硬删除服务器房源及其媒体",
                                                  source: "用户删除")
         do {
-            try await HouseRemoteClient.shared.delete(roomKey)
+            try await HouseRemoteClient.shared.delete(roomKey, houseUid: houseUid,
+                                                      expectedRevision: expectedRevision,
+                                                      forceDelete: force)
             SyncTaskCenter.shared.finish(id: taskID, success: true, note: "服务器已删除",
                                          result: "房源和媒体已从服务器移除")
         } catch {

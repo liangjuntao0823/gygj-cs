@@ -24,6 +24,7 @@ import shutil
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any
@@ -421,6 +422,22 @@ class HouseStore:
             "updatedBy": row["updated_by"],
         }
 
+    @contextmanager
+    def _transaction(self):
+        """把一次写操作包在锁内事务里：任何异常先回滚，绝不把半截改动留给下一次写入。
+
+        方法内部仍保留显式 commit()：正常路径提交；异常路径由这里统一 rollback。
+        """
+        try:
+            yield
+        except Exception:
+            try:
+                if self._conn.in_transaction:
+                    self._conn.rollback()
+            except Exception:
+                pass
+            raise
+
     def _check_generation(self, room_key: str, existing: sqlite3.Row,
                           expected_house_uid: str = "",
                           expected_revision: int | None = None) -> None:
@@ -534,17 +551,19 @@ class HouseStore:
             since_i = int(since)
             effective_until = int(until) if until is not None else current_top
             cursor_value = self._decode_change_cursor(cursor)
-            cond = ["revision > ?", "revision <= ?"]
+            cond = ["h.revision > ?", "h.revision <= ?"]
             params: list[Any] = [since_i, effective_until]
             if cursor_value is not None:
                 cr, ck = cursor_value
-                cond.append("(revision > ? OR (revision = ? AND room_key > ?))")
+                cond.append("(h.revision > ? OR (h.revision = ? AND h.room_key > ?))")
                 params.extend([cr, cr, ck])
             sql = (
                 "SELECT h.room_key, h.house_uid, h.revision, h.is_deleted, "
-                "h.updated_at, h.updated_by, "
-                "(SELECT COUNT(*) FROM media_refs m WHERE m.room_key=h.room_key) AS media_count "
-                "FROM houses h WHERE " + " AND ".join(cond) +
+                "h.updated_at, h.updated_by, COALESCE(m.media_count, 0) AS media_count "
+                "FROM houses h LEFT JOIN ("
+                "  SELECT room_key, COUNT(*) AS media_count FROM media_refs GROUP BY room_key"
+                ") m ON m.room_key = h.room_key "
+                "WHERE " + " AND ".join(cond) +
                 " ORDER BY h.revision, h.room_key LIMIT ?")
             fetched = self._conn.execute(sql, params + [limit + 1]).fetchall()
             has_extra = len(fetched) > limit
@@ -589,20 +608,37 @@ class HouseStore:
                     "complete": not has_extra and not deleted_has_more,
                     "resetRequired": False, "count": len(houses)}
 
-    def keys_snapshot(self) -> dict[str, Any]:
+    def keys_snapshot(self, limit: int | None = None,
+                      cursor: str | None = None) -> dict[str, Any]:
         """全量房号 + 每套 revision 的轻量快照，用于启动/24h 兜底核对。
 
-        不含密码、不含媒体数组；245 套也只有几十 KB。客户端拿它和本地
-        revMap/房号集合对比，能发现“墓碑过期、游标跳号、同房号重建”。
+        不含密码、不含媒体数组；245 套也只有几十 KB。limit/cursor 用于大房源量时分页，
+        不传 limit 保持旧行为（一次返回全部）。客户端必须翻到 complete=true 才能做删除对账。
         """
         with self._lock:
             current_top = self._top_revision(self._conn)
-            rows = self._conn.execute(
+            params: list[Any] = []
+            where = ""
+            if cursor:
+                tower, room_no, room_key = self._decode_cursor(cursor)
+                where = ("WHERE (h.tower > ? OR (h.tower = ? AND h.room_no > ?) "
+                         "OR (h.tower = ? AND h.room_no = ? AND h.room_key > ?))")
+                params = [tower, tower, room_no, tower, room_no, room_key]
+            page_limit = None if limit is None else max(1, min(500, int(limit)))
+            sql = (
                 "SELECT h.room_key, h.house_uid, h.revision, h.is_deleted, "
-                "h.updated_at, "
-                "(SELECT COUNT(*) FROM media_refs m WHERE m.room_key=h.room_key) AS media_count "
-                "FROM houses h "
-                "ORDER BY h.tower, h.room_no, h.room_key").fetchall()
+                "h.updated_at, h.tower, h.room_no, COALESCE(m.media_count, 0) AS media_count "
+                "FROM houses h LEFT JOIN ("
+                "  SELECT room_key, COUNT(*) AS media_count FROM media_refs GROUP BY room_key"
+                ") m ON m.room_key = h.room_key "
+                + where +
+                " ORDER BY h.tower, h.room_no, h.room_key")
+            if page_limit is not None:
+                sql += " LIMIT ?"
+                params.append(page_limit + 1)
+            rows = self._conn.execute(sql, params).fetchall()
+            has_more = page_limit is not None and len(rows) > page_limit
+            page_rows = rows[:page_limit] if page_limit is not None else rows
             houses = [{
                 "roomKey": r["room_key"],
                 "houseUid": r["house_uid"] if "house_uid" in r.keys() else "",
@@ -610,10 +646,16 @@ class HouseStore:
                 "isDeleted": bool(r["is_deleted"]),
                 "mediaCount": int(r["media_count"] or 0),
                 "updatedAt": r["updated_at"],
-            } for r in rows]
+            } for r in page_rows]
+            next_cursor = ""
+            if has_more and page_rows:
+                last = page_rows[-1]
+                next_cursor = self._encode_cursor(
+                    int(last["tower"]), str(last["room_no"]), str(last["room_key"]))
             return {"serverTime": iso(now_local()), "topRevision": current_top,
                     "currentTopRevision": current_top, "houses": houses,
-                    "count": len(houses)}
+                    "count": len(houses), "complete": not has_more,
+                    "nextCursor": next_cursor}
 
     @staticmethod
     def _encode_cursor(tower: int, room_no: str, room_key: str) -> str:
@@ -898,20 +940,22 @@ class HouseStore:
         removed_media = {
             str(x) for x in (payload.get("removedMedia") or []) if str(x or "")
         }
-        with self._lock:
+        with self._lock, self._transaction():
             conn = self._conn
             existing = conn.execute(
                 "SELECT * FROM houses WHERE room_key=?", (room_key,)).fetchone()
             now = now_local()
             if existing is not None and create_only:
                 # 两个账号同时新增同一房号：默认合并到服务器已有房源。
-                # 服务器已有值优先，本机只补服务器为空的字段并合并媒体；
-                # 这样不会把 B 刚录的租金/房东覆盖成 A 的旧值。
+                # 只有“真新建”才允许跨代合并；编辑旧页面拿旧 UID 仍必须 409。
                 if merge_duplicate:
                     actual_uid = str(existing["house_uid"] or "")
                     if client_uid and actual_uid and client_uid != actual_uid:
-                        raise StaleHouse(room_key, client_uid, actual_uid,
-                                         self._row_to_dict(existing))
+                        true_create = (base is None and base_revision is None
+                                       and expected_revision is None)
+                        if not true_create:
+                            raise StaleHouse(room_key, client_uid, actual_uid,
+                                             self._row_to_dict(existing))
                     return self._merge_duplicate(
                         conn, existing, room_key, fields, media, operator,
                         origin_device_id, now, notify_scope, notify_user_token)
@@ -987,7 +1031,17 @@ class HouseStore:
                            operator, origin_device_id, now, None,
                            notify_scope, notify_user_token,
                            action="合并同房号新增")
+        diffs: list[str] = []
+        for key in ("roomNo", "tower", "landlord", "layout", "price",
+                    "password", "remark", "status"):
+            server_val = existing[HouseStore._column(key)]
+            local_val = fields[key]
+            if server_val != local_val and server_val not in ("", 0, None):
+                diffs.append(f"{FIELD_LABELS.get(key, key)}：服务器「{_display(key, server_val)}」"
+                             f" / 本机「{_display(key, local_val)}」")
         doc["mergedDuplicate"] = True
+        doc["mergeSummary"] = ("同房号已有房源，服务器保留现有信息；本机只补空字段，图片视频已合并"
+                               + ("；" + "；".join(diffs[:6]) if diffs else ""))
         return doc
 
     @staticmethod
@@ -1119,11 +1173,21 @@ class HouseStore:
         return merged
 
     def _validate_media_refs(self, room_key: str, media: list[dict[str, Any]]) -> None:
-        """只允许 houses/<roomKey>/<fileName>，拒绝越界引用。"""
+        """只允许 houses/<roomKey>/<fileName>，拒绝越界引用；排序/类型也在任何 DML 前校验。"""
         prefix = f"houses/{ms.safe_room_key(room_key)}/"
-        for m in media:
+        for idx, m in enumerate(media):
             if not isinstance(m, dict):
                 continue
+            kind = str(m.get("kind") or "image")
+            if kind not in ("image", "video"):
+                raise ValueError(f"invalid media kind: {kind}")
+            raw_sort = m.get("sortOrder", idx)
+            try:
+                sort_order = int(raw_sort)
+            except (TypeError, ValueError):
+                raise ValueError(f"invalid media sortOrder: {raw_sort!r}")
+            if sort_order < 0 or sort_order > 1_000_000:
+                raise ValueError(f"invalid media sortOrder: {sort_order}")
             key = str(m.get("objectKey") or "")
             if not key:
                 continue
@@ -1211,7 +1275,7 @@ class HouseStore:
         updated_at = str(payload.get("updatedAt") or "") or created_at
         updated_by = str(payload.get("updatedBy") or operator)
         import_uid = str(payload.get("houseUid") or payload.get("house_uid") or "").strip()
-        with self._lock:
+        with self._lock, self._transaction():
             conn = self._conn
             existing = conn.execute(
                 "SELECT * FROM houses WHERE room_key=?", (room_key,)).fetchone()
@@ -1359,13 +1423,19 @@ class HouseStore:
                 "INSERT INTO field_changes (event_id,field,old_value,new_value) "
                 "VALUES (?,?,?,?)",
                 (event_id, key, old_display, new_display))
-            # 字段级审计独立于账本保留：硬删房源后 ledger_events 会清掉，
-            # house_audit_log 仍可用于追查“谁在什么时候把哪个字段改成了什么”。
-            conn.execute(
+        # 字段级审计独立于账本保留：硬删房源后 ledger_events 会清掉，
+        # house_audit_log 仍可用于追查“谁在什么时候把哪个字段改成了什么”。
+        # 批量写入，避免一次 8 字段编辑产生 8 条 INSERT 往返。
+        audit_rows = [
+            (event_id, room_key, key, _display(key, old_val),
+             _display(key, new_val), operator, iso(now), origin_device_id)
+            for key, old_val, new_val in changes
+        ]
+        if audit_rows:
+            conn.executemany(
                 "INSERT INTO house_audit_log (event_id,room_key,field,old_value,"
                 "new_value,operator,ts,origin_device_id) VALUES (?,?,?,?,?,?,?,?)",
-                (event_id, room_key, key, old_display, new_display,
-                 operator, iso(now), origin_device_id))
+                audit_rows)
         title, body = self._compose_update(room_key, changes, media_changed,
                                           operator, now)
         data = {"fieldChanges": [{"field": k, "oldValue": _display(k, o),
@@ -1393,7 +1463,7 @@ class HouseStore:
                     notify_user_token: str = "",
                     expected_house_uid: str = "",
                     expected_revision: int | None = None) -> dict[str, Any]:
-        with self._lock:
+        with self._lock, self._transaction():
             conn = self._conn
             existing = conn.execute(
                 "SELECT * FROM houses WHERE room_key=?", (room_key,)).fetchone()
@@ -1435,11 +1505,12 @@ class HouseStore:
                     origin_device_id: str = "", notify_scope: str = "all",
                     notify_user_token: str = "",
                     expected_house_uid: str = "",
-                    expected_revision: int | None = None) -> dict[str, Any]:
+                    expected_revision: int | None = None,
+                    force: bool = False) -> dict[str, Any]:
         """彻底删除房源：级联清掉账本事件、字段变更、媒体引用/哈希、审计、
         分享记录与访问统计、房源行和媒体目录；outbox 仍写一条删除事件，
         供其他接入设备同步本地删除。删房后重录同一房号视为全新房源。"""
-        with self._lock:
+        with self._lock, self._transaction():
             conn = self._conn
             existing = conn.execute(
                 "SELECT * FROM houses WHERE room_key=?", (room_key,)).fetchone()
@@ -1449,7 +1520,7 @@ class HouseStore:
                 return {"ok": True, "roomKey": room_key, "hardDelete": True,
                         "alreadyDeleted": True}
             self._check_generation(room_key, existing, expected_house_uid,
-                                   expected_revision)
+                                   None if force else expected_revision)
             existing_uid = str(existing["house_uid"] or "")
             now = now_local()
             delete_rev = self._top_revision(conn) + 1
@@ -1849,7 +1920,7 @@ class HouseStore:
         action = ""
         summary = ""
         revision: int | None = None
-        with self._lock:
+        with self._lock, self._transaction():
             conn = self._conn
             existing = conn.execute(
                 "SELECT * FROM houses WHERE room_key=?", (room_key,)).fetchone()
@@ -1922,12 +1993,15 @@ class HouseStore:
         return bool(result.get("ok"))
 
     def _replace_media(self, conn, room_key: str, media: list[dict[str, Any]]) -> None:
-        # 落库前只认 houses/<roomKey>/<file>。
+        # 落库前只认 houses/<roomKey>/<file>；排序值先转换校验，绝不能删完旧引用才报错。
         self._validate_media_refs(room_key, media)
+        normalized: list[tuple[dict[str, Any], int]] = []
+        for idx, m in enumerate(media):
+            normalized.append((m, int(m.get("sortOrder", idx))))
         conn.execute("DELETE FROM media_refs WHERE room_key=?", (room_key,))
         seen: set[str] = set()
         idx = 0
-        for m in media:
+        for m, sort_order in normalized:
             object_key = str(m.get("objectKey") or "")
             if not object_key or object_key in seen:
                 continue  # 防御性去重，避免同实体重复引用撞唯一约束
@@ -1936,7 +2010,7 @@ class HouseStore:
                 "INSERT INTO media_refs (room_key,object_key,file_name,kind,sort_order) "
                 "VALUES (?,?,?,?,?)",
                 (room_key, object_key, str(m.get("fileName") or ""),
-                 str(m.get("kind") or "image"), int(m.get("sortOrder") or idx)))
+                 str(m.get("kind") or "image"), int(sort_order)))
             idx += 1
 
     def _media_changed(self, conn, room_key: str, media: list[dict[str, Any]]) -> dict | None:

@@ -51,6 +51,7 @@ struct HouseDetailView: View {
     // v1.19：纯云端房源下载到本地
     @State private var isDownloading = false
     @State private var cloudDeleteMessage: String?
+    @State private var deleteConflictMessage: String?
     @State private var deleteResultMessage: String?   // v1.19 补全：删除成功提示（区分 本地/本地+云端/云端）
     // v1.44：媒体区刷新信号——自动补缺/下载完成后 post houseStoreChanged，用 .id() 强制重建媒体区，
     //        修复「文件已下载但详情页仍显示空白占位，需重进 App 才显示」的问题
@@ -317,6 +318,20 @@ struct HouseDetailView: View {
             Button("好") {}
         } message: {
             Text(cloudDeleteMessage ?? "")
+        }
+        // 删除时别人刚改过：先说明会连带删掉对方的修改，用户确认后再强制删。
+        .alert("这套房刚被别人改过", isPresented: Binding(
+            get: { deleteConflictMessage != nil },
+            set: { if !$0 { deleteConflictMessage = nil } }
+        )) {
+            Button("取消", role: .cancel) {}
+            Button("仍然删除", role: .destructive) {
+                let msg = deleteConflictMessage
+                deleteConflictMessage = nil
+                if msg != nil { deleteHouse(force: true) }
+            }
+        } message: {
+            Text((deleteConflictMessage ?? "") + "\n\n仍然删除会连同对方的修改一起永久删掉。")
         }
         .alert("无法保存", isPresented: Binding(
             get: { statusErrorMessage != nil },
@@ -1161,7 +1176,7 @@ struct HouseDetailView: View {
         }
     }
 
-    private func deleteHouse() {
+    private func deleteHouse(force: Bool = false) {
         // 删除：服务器模式先删服务器权威库、成功后删本机记录；未接入仅删本地。
         // 服务器模式删除服务器权威库与磁盘媒体。
         let roomKey = house.mediaRoomKey
@@ -1173,7 +1188,10 @@ struct HouseDetailView: View {
             Task {
                 do {
                     // 走任务中心：成功也留一条“删除服务器房源”，失败自动进待处理可重试。
-                    try await HouseRepository.shared.deleteRemoteTask(roomKey, title: "删除服务器房源")
+                    try await HouseRepository.shared.deleteRemoteTask(
+                        roomKey, houseUid: house.houseUid,
+                        expectedRevision: HouseSyncEngine.shared.serverRevision(forKey: roomKey),
+                        force: force)
                     HouseSyncEngine.shared.clearGenerationState(roomKey: roomKey)
                     HouseLocalDeletionStore.remove(roomKey)
                     await MainActor.run {
@@ -1197,7 +1215,11 @@ struct HouseDetailView: View {
                                        room: roomKey, cloud: true)
                     await MainActor.run {
                         isDeletingCloud = false
-                        cloudDeleteMessage = "删除失败：\(error.localizedDescription)，本机记录保留"
+                        if let api = error as? HouseAPIError, api.revisionConflict {
+                            deleteConflictMessage = api.message
+                        } else {
+                            cloudDeleteMessage = "删除失败：\(error.localizedDescription)，本机记录保留"
+                        }
                     }
                 }
             }

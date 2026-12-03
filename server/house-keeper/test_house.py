@@ -655,6 +655,91 @@ class IncrementalSyncTests(unittest.TestCase):
         self.assertNotIn("password", keys["1-1201"])
         self.assertNotIn("media", keys["1-1201"])
 
+    def test_keys_snapshot_pagination_walks_all_and_reports_complete(self):
+        for i in range(5):
+            self.store.upsert_house(make_house(f"1-12{i:02d}"), operator="涛(iPhone)")
+        seen = []
+        cursor = None
+        pages = 0
+        while True:
+            out = self.store.keys_snapshot(limit=2, cursor=cursor)
+            pages += 1
+            seen.extend(h["roomKey"] for h in out["houses"])
+            self.assertLessEqual(len(out["houses"]), 2)
+            if out["complete"]:
+                self.assertEqual(out["nextCursor"], "")
+                break
+            self.assertTrue(out["nextCursor"])
+            cursor = out["nextCursor"]
+        self.assertEqual(sorted(seen), [f"1-12{i:02d}" for i in range(5)])
+        self.assertGreaterEqual(pages, 3)
+
+    def test_keys_snapshot_bad_cursor_is_value_error(self):
+        self.store.upsert_house(make_house("1-1250"), operator="涛(iPhone)")
+        with self.assertRaises(ValueError):
+            self.store.keys_snapshot(limit=1, cursor="not-a-cursor")
+
+    def test_same_room_create_merges_when_true_create(self):
+        first = make_house("1-1260", price=1000, landlord="康")
+        first["houseUid"] = "uid-first"
+        saved = self.store.upsert_house(first, operator="康(iPhone)", create_only=True)
+        second = make_house("1-1260", price=1200, landlord="业主")
+        second["houseUid"] = "uid-second"
+        merged = self.store.upsert_house(second, operator="业主(iPhone)",
+                                         create_only=True, merge_duplicate=True)
+        self.assertTrue(merged.get("mergedDuplicate"))
+        self.assertEqual(merged["houseUid"], saved["houseUid"])
+        self.assertEqual(merged["price"], 1000)  # 服务器已有值优先
+        self.assertIn("租金", merged.get("mergeSummary", ""))
+
+    def test_same_room_edit_with_other_uid_still_stale(self):
+        first = make_house("1-1261")
+        first["houseUid"] = "uid-first"
+        self.store.upsert_house(first, operator="康(iPhone)", create_only=True)
+        second = make_house("1-1261")
+        second["houseUid"] = "uid-second"
+        with self.assertRaises(hs_mod.StaleHouse):
+            self.store.upsert_house(second, operator="业主(iPhone)",
+                                    create_only=True, merge_duplicate=True,
+                                    expected_revision=1)
+
+    def test_hard_delete_force_skips_revision_but_not_uid(self):
+        first = make_house("1-1270")
+        first["houseUid"] = "uid-1270"
+        saved = self.store.upsert_house(first, operator="康(iPhone)", create_only=True)
+        self.store.upsert_house(make_house("1-1270", price=1200),
+                                operator="业主(iPhone)",
+                                expected_revision=saved["revision"])
+        with self.assertRaises(hs_mod.RevisionConflict):
+            self.store.hard_delete("1-1270", operator="康(iPhone)",
+                                   expected_house_uid="uid-1270",
+                                   expected_revision=saved["revision"])
+        with self.assertRaises(hs_mod.StaleHouse):
+            self.store.hard_delete("1-1270", operator="康(iPhone)",
+                                   expected_house_uid="uid-other",
+                                   force=True)
+        out = self.store.hard_delete("1-1270", operator="康(iPhone)",
+                                     expected_house_uid="uid-1270",
+                                     expected_revision=saved["revision"],
+                                     force=True)
+        self.assertTrue(out.get("hardDelete"))
+        self.assertIsNone(self.store.get_house("1-1270"))
+
+    def test_invalid_media_sort_order_rolls_back_before_any_dml(self):
+        saved = self.store.upsert_house(make_house("1-1280", price=1000),
+                                        operator="康(iPhone)")
+        before = self.store.get_house("1-1280")
+        bad = make_house("1-1280", price=2000, media=[
+            {"objectKey": "", "fileName": "", "kind": "image", "sortOrder": "abc"}
+        ])
+        with self.assertRaises(ValueError):
+            self.store.upsert_house(bad, operator="康(iPhone)",
+                                    expected_revision=saved["revision"])
+        after = self.store.get_house("1-1280")
+        self.assertEqual(after["revision"], before["revision"])
+        self.assertEqual(after["price"], 1000)
+        self.assertEqual(len(after.get("media", [])), 0)
+
     def test_changes_reset_required_when_cursor_ahead(self):
         self.store.upsert_house(make_house("1-1301"), operator="涛(iPhone)")
         out = self.store.changes(since=999999)
