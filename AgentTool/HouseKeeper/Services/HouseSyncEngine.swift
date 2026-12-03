@@ -476,9 +476,9 @@ final class HouseSyncEngine: ObservableObject {
         // 首次装 App / 从旧版迁移：本机没有任何可对照的 revision，也没有游标。
         // 这种一次性场景走原全量详情（服务端本来就要把每套内容给客户端），
         // 之后永远走摘要增量；单房刷新不触发这条。
-        if filterKeys == nil && trigger != .keyCheck,
-           localByKey.isEmpty, topRevision == 0,
-           !defaults.bool(forKey: incrementalReadyKey) {
+        if filterKeys == nil && trigger != .keyCheck, localByKey.isEmpty {
+            // 本机一套都没有就必须走一次全量：不管是首次安装、换账号新库，
+            // 还是本机 SwiftData 被清掉但游标还停在高位，都不能让 App 空着。
             var result = try await pull(context: context, reportMediaTask: false,
                                          deep: trigger == .deep, forceFull: true,
                                          taskID: taskID,
