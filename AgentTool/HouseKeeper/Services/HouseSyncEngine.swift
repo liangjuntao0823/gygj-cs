@@ -1133,6 +1133,9 @@ final class HouseSyncEngine: ObservableObject {
                 hiddenCloudCount += 1
                 if let local = byKey[r.roomKey] {
                     context.delete(local)
+                    byKey.removeValue(forKey: r.roomKey)
+                    // “仅删本地”也要把磁盘媒体清掉，否则列表没了、文件还在。
+                    MediaStore.deleteHouseDirectory(roomKey: r.roomKey)
                     changed += 1
                 }
                 await settleProgress(token: cardToken, key: r.roomKey, applied: false)
@@ -1256,6 +1259,9 @@ final class HouseSyncEngine: ObservableObject {
                 removeServerRevision(forKey: key)
                 HouseBaseSnapshotStore.remove(key)
                 HouseMediaNameMap.removeRoom(key)
+                HouseSyncDeltaStore.removeMediaRev(key)
+                HouseSyncDeltaStore.clear(key)
+                MediaStore.deleteHouseDirectory(roomKey: key)
                 changed += 1
             } else if h.cloudStatus != .local {
                 h.cloudStatus = .local
