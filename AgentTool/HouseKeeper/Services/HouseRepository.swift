@@ -142,7 +142,7 @@ final class HouseRepository {
     }
 
     func pull(reportMediaTask: Bool = false, deep: Bool = false,
-              forceFull: Bool = false,
+              forceFull: Bool = false, seedKeys: Set<String> = [],
               taskID: UUID? = nil, resumeKeys: Set<String> = [],
               onHouseProgress: ((_ done: Int, _ total: Int, _ roomKey: String) -> Void)? = nil) async throws -> HousePullResult {
         guard let context = requireContext() else {
@@ -151,6 +151,7 @@ final class HouseRepository {
         }
         return try await HouseSyncEngine.shared.pull(context: context, reportMediaTask: reportMediaTask,
                                                      deep: deep, forceFull: forceFull,
+                                                     seedKeys: seedKeys,
                                                      taskID: taskID,
                                                      resumeKeys: resumeKeys,
                                                      onHouseProgress: onHouseProgress)
