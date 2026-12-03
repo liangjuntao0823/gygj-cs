@@ -38,7 +38,9 @@ struct HouseSyncDirtyRecord: Codable {
 }
 
 enum HouseSyncDeltaStore {
-    private static var userKey: String { CloudUser.safeName }
+    /// 必须按服务器账号隔离，不能按用户名：改名/切账号时用户名可能相同，
+    /// 共用 mediaRev 会让 B 账号误以为 A 账号的房已经对过账，直接跳过详情。
+    private static var userKey: String { CloudUser.storeFileComponent }
     private static var dirtyKey: String { "house.sync.dirty.v1.\(userKey)" }
     private static var mediaRevKey: String { "house.sync.mediaRev.v1.\(userKey)" }
     private static var keyCheckKey: String { "house.sync.lastKeyCheck.v1.\(userKey)" }

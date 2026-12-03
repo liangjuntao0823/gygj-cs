@@ -97,12 +97,12 @@ final class HouseSyncEngine: ObservableObject {
     /// 手动刷新用它做恢复确认；自动对账只跳过，不弹窗、不自动带回。
     @Published private(set) var hiddenCloudCount = 0
 
-    // 账号隔离：revMap/topRevision 必须跟 CloudUser.safeName 绑定；
-    // 否则切账号后会把上个账号的修订号当成自己的，漏拉/误判删除。
-    private var topKey: String { "house.sync.topRevision.v1." + CloudUser.safeName }
-    private var revMapKey: String { "house.sync.revMap.v1." + CloudUser.safeName }
+    // 账号隔离：revMap/topRevision 必须跟服务器账号（令牌哈希）绑定，不能按用户名。
+    // 用户名相同不代表同一个账号；按用户名会漏拉/误判删除。
+    private var topKey: String { "house.sync.topRevision.v2." + CloudUser.storeFileComponent }
+    private var revMapKey: String { "house.sync.revMap.v2." + CloudUser.storeFileComponent }
     /// b41：服务器墓碑上线后，先做一次全量对账吃掉历史删除；之后才允许增量。
-    private var incrementalReadyKey: String { "house.sync.incrementalReady.v1." + CloudUser.safeName }
+    private var incrementalReadyKey: String { "house.sync.incrementalReady.v2." + CloudUser.storeFileComponent }
     private let defaults = UserDefaults.standard
 
     private init() {
@@ -113,16 +113,39 @@ final class HouseSyncEngine: ObservableObject {
     /// 的历史进度迁到新键，避免一升级就全量重拉或把待传改动当成“无修订号新房价”。
     private static func migrateAccountScopedKeys() {
         let d = UserDefaults.standard
-        let topLegacy = "house.sync.topRevision.v1"
-        let revLegacy = "house.sync.revMap.v1"
-        let topNew = "house.sync.topRevision.v1." + CloudUser.safeName
-        let revNew = "house.sync.revMap.v1." + CloudUser.safeName
-        if d.object(forKey: topNew) == nil, let old = d.object(forKey: topLegacy) {
-            d.set(old, forKey: topNew)
+        let current = CloudUser.storeFileComponent
+        let markerKey = "house.sync.accountScope.v2"
+        let marker = d.string(forKey: markerKey)
+        // 首次跑 v2：把旧版（按用户名/无前缀）的进度迁到当前账号。
+        // 之后如果换了账号（marker 与 current 不同），绝不把别的账号游标搬过来。
+        if marker == nil {
+            let safe = CloudUser.safeName
+            let topCandidates = ["house.sync.topRevision.v1." + safe,
+                                 "house.sync.topRevision.v1"]
+            let revCandidates = ["house.sync.revMap.v1." + safe,
+                                 "house.sync.revMap.v1"]
+            let readyCandidates = ["house.sync.incrementalReady.v1." + safe,
+                                   "house.sync.incrementalReady.v1"]
+            let topNew = "house.sync.topRevision.v2." + current
+            let revNew = "house.sync.revMap.v2." + current
+            let readyNew = "house.sync.incrementalReady.v2." + current
+            if d.object(forKey: topNew) == nil {
+                for key in topCandidates {
+                    if let old = d.object(forKey: key) { d.set(old, forKey: topNew); break }
+                }
+            }
+            if d.object(forKey: revNew) == nil {
+                for key in revCandidates {
+                    if let old = d.dictionary(forKey: key) { d.set(old, forKey: revNew); break }
+                }
+            }
+            if d.object(forKey: readyNew) == nil {
+                for key in readyCandidates {
+                    if let old = d.object(forKey: key) { d.set(old, forKey: readyNew); break }
+                }
+            }
         }
-        if d.object(forKey: revNew) == nil, let old = d.dictionary(forKey: revLegacy) {
-            d.set(old, forKey: revNew)
-        }
+        d.set(current, forKey: markerKey)
     }
 
     // MARK: - 版本号管理
