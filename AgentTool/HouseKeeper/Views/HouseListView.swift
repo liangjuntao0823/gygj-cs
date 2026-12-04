@@ -603,6 +603,8 @@ struct HouseListView: View {
             autoSyncBannerDetail = (note.userInfo?["detail"] as? String)
                 ?? UserDefaults.standard.string(forKey: HouseAutoSyncNotice.bannerDetailKey) ?? ""
             autoSyncFailureText = ""
+            // 成功回调可能早于 isSyncing 落回 false，立即收起黄色进度，保证屏幕上只剩绿条。
+            autoSyncProgressDismissed = true
             withAnimation(.easeInOut(duration: 0.18)) {
                 cloudUpdateBannerVisible = false
                 autoSyncBannerVisible = true
@@ -612,14 +614,16 @@ struct HouseListView: View {
         .onReceive(NotificationCenter.default.publisher(for: .houseAutoSyncInterrupted)) { note in
             autoSyncFailureText = (note.userInfo?["reason"] as? String)
                 ?? "自动同步没完成，请点左上角刷新重试"
+            // 失败/暂停立即收起进度态，直接显示可处理的黄色提示。
+            autoSyncProgressDismissed = true
             withAnimation(.easeInOut(duration: 0.18)) {
                 autoSyncBannerVisible = false
                 cloudUpdateBannerVisible = true
             }
         }
-        // 新一轮自动同步开始时，允许进度横幅重新出现。
-        .onChange(of: autoSync.isSyncing) { _, running in
-            if running {
+        // 新一轮真正有房要同步时，允许进度横幅重新出现；空轮询不覆盖失败提示。
+        .onChange(of: autoSync.syncedTotal) { _, total in
+            if total > 0, autoSync.isSyncing {
                 autoSyncProgressDismissed = false
                 autoSyncFailureText = ""
             }
