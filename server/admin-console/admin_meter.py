@@ -105,7 +105,18 @@ class MeterConsole:
         recent = list(user.get("events", []) or [])[-3:]
         push_enabled = prefs.get("enabled", True) is not False
         meter_enabled = modules.get("meter", True) is not False
-        push_ok = push_enabled and meter_enabled and len(devices) > 0
+        # b75：推送是否正常不能只看 Bark 总开关。Bark 关闭但企业微信/公众号
+        # 仍可用时，电表照样能送达；按聚合通道的实际可用状态判定。
+        channel_view: dict[str, Any] = {}
+        try:
+            channel_view = self.hub.channels_status(notify_token)
+        except Exception:
+            channel_view = {}
+        active_channels = [str(x) for x in (channel_view.get("active") or []) if x]
+        if channel_view.get("ok"):
+            push_ok = meter_enabled and bool(active_channels)
+        else:
+            push_ok = push_enabled and meter_enabled and len(devices) > 0
         return {
             "bound": True,
             "username": user.get("username", ""),
@@ -113,6 +124,8 @@ class MeterConsole:
             "pushEnabled": bool(push_enabled),
             "meterModuleEnabled": bool(meter_enabled),
             "devicesCount": len(devices),
+            "activeChannels": active_channels,
+            "channels": channel_view.get("channels") or [],
             "devices": [{
                 "name": d.get("name", ""), "platform": d.get("platform", ""),
                 "keyMasked": d.get("keyMasked") if "keyMasked" in d else "",

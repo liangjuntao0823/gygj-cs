@@ -12,11 +12,13 @@
     * bark-server（8081，v2.4.0）：只读展示状态，不提供启停/重启。
     * wecom-push（8090，企业微信中继）：允许 start / restart / stop。
     * jianli-majiang（8878）：后台完全不出现，不读取也不操作。
-- 所有控制动作写入审计记录（内存环形表），供后台「操作日志」查看。
+- 所有控制动作与后台写操作写入审计记录，落盘到 admin_audit.json，
+  跨服务重启保留，供后台「操作日志」查看。
 """
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -46,7 +48,8 @@ SERVICES: dict[str, dict[str, Any]] = {
 
 SYSTEMCTL_TIMEOUT = 10.0
 NET_SAMPLE_SEC = 0.25
-AUDIT_CAP = 200
+AUDIT_CAP = 500
+AUDIT_FILE = "admin_audit.json"
 
 
 def _read_lines(path: str) -> list[str]:
@@ -120,23 +123,82 @@ def _cpu_percent() -> float:
 
 
 class SystemBoard:
-    def __init__(self) -> None:
+    def __init__(self, audit_path: str | os.PathLike[str] | None = None) -> None:
         self._audit_lock = threading.Lock()
-        self._audit: list[dict[str, Any]] = []
+        self._audit_path = Path(audit_path) if audit_path else None
+        self._audit: list[dict[str, Any]] = self._load_audit()
 
-    # ---- 审计 ----
-    def _record_audit(self, actor: str, action: str, target: str, detail: str) -> None:
+    # ---- 审计（落盘，跨重启保留）----
+    def _load_audit(self) -> list[dict[str, Any]]:
+        path = self._audit_path
+        if path is None:
+            return []
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return []
+        rows = raw.get("items") if isinstance(raw, dict) else raw
+        if not isinstance(rows, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            item = {
+                "ts": str(row.get("ts") or ""),
+                "actor": str(row.get("actor") or ""),
+                "action": str(row.get("action") or ""),
+                "target": str(row.get("target") or ""),
+                "detail": str(row.get("detail") or ""),
+            }
+            if item["ts"] or item["action"] or item["actor"]:
+                out.append(item)
+        return out[-AUDIT_CAP:]
+
+    def _save_audit_locked(self) -> None:
+        path = self._audit_path
+        if path is None:
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps({"version": 1, "items": self._audit},
+                                      ensure_ascii=False, indent=2),
+                           encoding="utf-8")
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, path)
+        except OSError:
+            # 审计落盘失败不能影响后台主流程；内存记录仍然可用。
+            pass
+
+    def record(self, actor: str, action: str, target: str = "", detail: str = "") -> None:
+        """写一条后台操作审计。actor 为登录用户名；不得写入密码/令牌/正文。"""
+        item = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "actor": str(actor or "system")[:80],
+            "action": str(action or "update")[:32],
+            "target": str(target or "")[:160],
+            "detail": str(detail or "")[:300],
+        }
         with self._audit_lock:
-            self._audit.append({
-                "ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "actor": actor,
-                "action": action, "target": target, "detail": detail,
-            })
+            self._audit.append(item)
             if len(self._audit) > AUDIT_CAP:
                 self._audit = self._audit[-AUDIT_CAP:]
+            self._save_audit_locked()
 
-    def audit_log(self) -> list[dict[str, Any]]:
+    def _record_audit(self, actor: str, action: str, target: str, detail: str) -> None:
+        self.record(actor, action, target, detail)
+
+    def audit_log(self, limit: int = 200) -> list[dict[str, Any]]:
+        try:
+            limit = max(1, min(int(limit), AUDIT_CAP))
+        except (TypeError, ValueError):
+            limit = 200
         with self._audit_lock:
-            return list(reversed(self._audit))
+            return list(reversed(self._audit[-limit:]))
 
     # ---- 看板 ----
     def overview(self) -> dict[str, Any]:

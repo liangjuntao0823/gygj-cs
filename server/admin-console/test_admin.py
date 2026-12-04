@@ -289,6 +289,22 @@ class HouseConsoleTests(unittest.TestCase):
         self.assertEqual(len(self.console.list(status="rented")["houses"]), 1)
         self.assertEqual(len(self.console.list(q="2059")["houses"]), 1)
 
+    def test_list_pagination(self) -> None:
+        page = self.console.list(page=1, page_size=1)
+        self.assertEqual(page["total"], 2)
+        self.assertEqual(page["returned"], 1)
+        self.assertEqual(page["totalPages"], 2)
+        self.assertEqual(len(page["houses"]), 1)
+
+    def test_create_new_and_reject_duplicate(self) -> None:
+        res = self.console.create("1-1888", {"landlord": "康", "layout": "单间",
+                                              "price": 900, "status": "available"})
+        self.assertTrue(res["ok"])
+        self.assertIsNotNone(self.console.detail("1-1888"))
+        dup = self.console.create("1-1888", {"landlord": "康"})
+        self.assertFalse(dup["ok"])
+        self.assertEqual(dup["error"], "exists")
+
     def test_detail_has_ledger(self) -> None:
         doc = self.console.detail("1-2059")
         self.assertIsNotNone(doc)
@@ -410,6 +426,52 @@ class FakeHandler:
         return json.loads(self._buf.getvalue().decode("utf-8"))
 
 
+class AdminAuditTests(unittest.TestCase):
+    def test_audit_survives_reload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "admin_audit.json"
+            board = asym.SystemBoard(path)
+            board.record("涛", "login", "后台", "登录成功")
+            board.record("涛", "update", "房源 1-2334", "PUT /admin/api/house/houses/1-2334")
+            again = asym.SystemBoard(path)
+            rows = again.audit_log()
+            self.assertEqual([x["action"] for x in rows], ["update", "login"])
+            self.assertEqual(rows[0]["actor"], "涛")
+            self.assertEqual(rows[0]["target"], "房源 1-2334")
+
+    def test_login_and_house_write_are_logged(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        auth = aauth.AdminAuth(tmp.name)
+        store = hs.HouseStore(Path(tmp.name) / "house.db")
+        self.addCleanup(store.close)
+        store.upsert_house({"roomKey": "1-2334", "roomNo": "2334", "tower": 1,
+                            "landlord": "康", "layout": "单间", "price": 1100,
+                            "status": "available"}, operator="t")
+        admin = type("A", (), {"auth": auth, "sys": asym.SystemBoard(),
+                               "meter": None, "house": ahou.HouseConsole(store),
+                               "hub": FakeHub({})})()
+        login = FakeHandler("/admin/api/login", {"username": "admin", "password": "admin"})
+        aw.route_request(login, "POST", "/admin/api/login", admin)
+        cookie = f"admin_session={login.cookies['admin_session']}"
+        h = FakeHandler("/admin/api/house/houses/1-2334",
+                        {"fields": {"price": 1200}, "notifyScope": "none"}, cookie=cookie)
+        aw.route_request(h, "PUT", "/admin/api/house/houses/1-2334", admin)
+        rows = admin.sys.audit_log()
+        self.assertEqual(rows[0]["action"], "update")
+        self.assertEqual(rows[0]["target"], "房源 1-2334")
+        self.assertTrue(any(x["action"] == "login" for x in rows))
+        self.assertFalse(any("1200" in x["detail"] for x in rows))
+
+    def test_write_request_classifies_push_and_backup(self) -> None:
+        admin = type("A", (), {"sys": asym.SystemBoard()})()
+        aw._audit_write_request(admin, "涛", "POST", "/admin/api/push/users/tk/prefs")
+        aw._audit_write_request(admin, "涛", "POST", "/admin/api/backup/create")
+        rows = admin.sys.audit_log()
+        self.assertEqual(rows[0]["action"], "backup")
+        self.assertEqual(rows[1]["target"], "用户推送设置")
+
+
 class RouteTests(unittest.TestCase):
     def _admin(self) -> Any:
         tmp = tempfile.TemporaryDirectory()
@@ -473,6 +535,30 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(hub.broadcast_calls, [])       # 后台不再直接广播
         last = store.pending_outbox()[-1]
         self.assertEqual(last["data"]["notifyScope"], "all")  # 只留一条待发事件
+
+    def test_house_create_route_creates_and_rejects_duplicate(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        auth = aauth.AdminAuth(tmp.name)
+        store = hs.HouseStore(Path(tmp.name) / "house.db")
+        self.addCleanup(store.close)
+        hub = FakeHub({})
+        admin = type("A", (), {"auth": auth, "sys": None, "meter": None,
+                               "house": ahou.HouseConsole(store), "hub": hub})()
+        login = FakeHandler("/admin/api/login", {"username": "admin", "password": "admin"})
+        aw.route_request(login, "POST", "/admin/api/login", admin)
+        cookie = f"admin_session={login.cookies['admin_session']}"
+        body = {"roomKey": "1-3001", "notifyScope": "none",
+                "fields": {"landlord": "康", "layout": "单间", "price": 1000,
+                           "status": "available"}}
+        h = FakeHandler("/admin/api/house/houses", body, cookie=cookie)
+        self.assertTrue(aw.route_request(h, "POST", "/admin/api/house/houses", admin))
+        self.assertEqual(h.status, 200)
+        self.assertEqual(store.get_house("1-3001")["price"], 1000)
+        dup = FakeHandler("/admin/api/house/houses", body, cookie=cookie)
+        aw.route_request(dup, "POST", "/admin/api/house/houses", admin)
+        self.assertEqual(dup.status, 400)
+        self.assertEqual(dup.json_body()["error"], "exists")
 
     def test_house_delete_is_permanent_and_restore_is_gone(self) -> None:
         tmp = tempfile.TemporaryDirectory()

@@ -58,11 +58,34 @@ class HouseConsole:
         ha.deliver_pending(self.store, self.hub)
 
     def list(self, q: str = "", tower: str = "", status: str = "",
-             include_deleted: bool = False) -> dict[str, Any]:
+             include_deleted: bool = False, page: int = 1,
+             page_size: int = 0) -> dict[str, Any]:
         doc = self.store.list_houses(include_deleted=include_deleted)
         houses = [h for h in doc.get("houses", []) if _matches(h, q, tower, status)]
+        total = len(houses)
+        # 管理后台列表默认全量（兼容旧调用）；传 page_size 时按页返回。
+        # 页面分页由服务端切片，避免 241 套之后继续全量渲染拖慢浏览器。
+        page = max(1, int(page or 1))
+        page_size = max(0, int(page_size or 0))
+        if page_size:
+            start = (page - 1) * page_size
+            page_houses = houses[start:start + page_size]
+            total_pages = max(1, (total + page_size - 1) // page_size)
+        else:
+            page_houses = houses
+            total_pages = 1
         stats = self.store.stats()
-        return {"ok": True, "count": len(houses), "stats": stats, "houses": houses}
+        return {
+            "ok": True,
+            "count": total,
+            "total": total,
+            "returned": len(page_houses),
+            "page": page,
+            "pageSize": page_size,
+            "totalPages": total_pages,
+            "stats": stats,
+            "houses": page_houses,
+        }
 
     def detail(self, room_key: str) -> dict[str, Any] | None:
         house = self.store.get_house(room_key)
@@ -70,6 +93,36 @@ class HouseConsole:
             return None
         house["ledger"] = self.store.ledger(room_key)
         return house
+
+    def create(self, room_key: str, fields: dict[str, Any], notify_scope: str = "all",
+               notify_user_token: str = "") -> dict[str, Any]:
+        """后台新增房源：复用 upsert_house，写入账本与 outbox。"""
+        existing = self.store.get_house(room_key)
+        if existing is not None:
+            return {"ok": False, "error": "exists", "detail": "该房号已存在，请直接编辑"}
+        tower = int(fields.get("tower") or (2 if str(room_key).startswith("2-") else 1))
+        payload = {
+            "roomKey": room_key,
+            "roomNo": str(fields.get("roomNo") or str(room_key).replace("1-", "", 1).replace("2-", "", 1)),
+            "tower": tower,
+            "landlord": str(fields.get("landlord") or ""),
+            "layout": str(fields.get("layout") or ""),
+            "price": fields.get("price", 0),
+            "password": str(fields.get("password") or ""),
+            "remark": str(fields.get("remark") or ""),
+            "status": str(fields.get("status") or "available"),
+            "media": [],
+        }
+        try:
+            doc = self.store.upsert_house(
+                payload, operator="admin", origin_device_id="admin-web",
+                notify_scope=notify_scope, notify_user_token=notify_user_token)
+            self.store.append_op(
+                "房源", "后台新增房源", "成功",
+                "新增房号：" + room_key, room_key, "admin")
+            return {"ok": True, "house": doc}
+        except Exception as e:
+            return {"ok": False, "error": type(e).__name__, "detail": str(e)[:200]}
 
     def update(self, room_key: str, fields: dict[str, Any], notify_scope: str = "all",
                notify_user_token: str = "") -> dict[str, Any]:

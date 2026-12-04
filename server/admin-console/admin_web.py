@@ -182,6 +182,74 @@ def _spawn_house_delivery(admin: Any, notify_scope: str) -> None:
     t.start()
 
 
+def _audit_record(admin: Any, actor: str, action: str, target: str,
+                  detail: str = "") -> None:
+    """统一写后台操作日志；审计失败不能影响业务请求。"""
+    board = getattr(admin, "sys", None)
+    record = getattr(board, "record", None)
+    if not callable(record):
+        return
+    try:
+        record(actor, action, target, detail)
+    except Exception:
+        log.exception("write admin audit failed")
+
+
+def _audit_write_request(admin: Any, actor: str, method: str, path: str) -> None:
+    """记录已鉴权的后台写请求。只写路径与用途，绝不写密码、令牌、消息正文。"""
+    if str(method or "").upper() in ("GET", "HEAD", "OPTIONS"):
+        return
+    if path in (PREFIX + "/api/sys/control", PREFIX + "/api/password"):
+        return  # sys/control 由 SystemBoard 记录真实结果；改密单独记录
+    rest = path[len(PREFIX + "/api/"):] if path.startswith(PREFIX + "/api/") else path
+    action, target = "update", "后台设置"
+
+    if rest == "config":
+        target = "远程配置"
+    elif rest == "meter/code/rotate":
+        action, target = "rotate", "接入码"
+    elif rest.startswith("meter/tenants/"):
+        target = "电表值守"
+    elif rest.startswith("house/users/"):
+        target = "房源接入"
+    elif rest == "house/houses":
+        action, target = "create", "房源"
+    elif rest.startswith("house/houses/"):
+        tail = rest[len("house/houses/"):].strip("/")
+        room = urllib.parse.unquote(tail.split("/")[0]) if tail else ""
+        target = "房源 " + room if room else "房源"
+        action = "delete" if tail.endswith("/delete") else "update"
+    elif rest.startswith("push/users/"):
+        if rest.endswith("/role"):
+            target = "用户身份"
+        elif rest.endswith("/prefs"):
+            target = "用户推送设置"
+        elif "/devices" in rest:
+            target = "用户推送设备"
+        else:
+            target = "推送用户"
+        action = "delete" if rest.endswith("/remove") else "update"
+    elif rest.startswith("push/wecom/users/"):
+        target = "企微接入"
+        action = "delete" if rest.endswith("/remove") else "update"
+    elif rest == "push/send" or rest.endswith("/test"):
+        action, target = "send", "推送消息"
+    elif rest.startswith("push/"):
+        target = "推送设置"
+    elif rest == "users" or rest.startswith("users/"):
+        action, target = "delete", "App 用户"
+    elif rest == "backup/create":
+        action, target = "backup", "数据库备份"
+    elif rest.startswith("backup/restore/"):
+        action, target = "restore", "数据库备份"
+    elif rest.startswith("backup/delete/"):
+        action, target = "delete", "数据库备份"
+    elif rest.startswith("backup/"):
+        target = "数据库备份"
+
+    _audit_record(admin, actor, action, target, f"{str(method).upper()} {path}")
+
+
 def route_request(handler: Any, method: str, path: str, admin: Any) -> bool:
     """返回 True 表示已处理；False 表示路径不属于后台，交给上层 404。"""
     if not path.startswith(PREFIX):
@@ -205,14 +273,21 @@ def route_request(handler: Any, method: str, path: str, admin: Any) -> bool:
         body = _read_body(handler)
         res = auth.login(str(body.get("username") or ""), str(body.get("password") or ""))
         if res.get("ok"):
+            _audit_record(admin, str(res.get("username") or body.get("username") or ""),
+                          "login", "后台", "登录成功")
             _send_json(handler, 200, res,
                        cookies={SESSION_COOKIE: res["token"]})
         else:
+            _audit_record(admin, str(body.get("username") or "unknown"),
+                          "login", "后台", "登录失败")
             _send_json(handler, 401, res)
         return True
 
     if path == PREFIX + "/api/logout" and method == "POST":
+        logout_user = auth.verify(token)
         auth.logout(token)
+        if logout_user:
+            _audit_record(admin, logout_user, "logout", "后台", "退出登录")
         _send_json(handler, 200, {"ok": True}, cookies={SESSION_COOKIE: ""})
         return True
 
@@ -233,10 +308,14 @@ def route_request(handler: Any, method: str, path: str, admin: Any) -> bool:
         _send_json(handler, 401, {"ok": False, "error": "unauthorized"})
         return True
 
+    _audit_write_request(admin, username, method, path)
+
     # 改密
     if path == PREFIX + "/api/password" and method == "POST":
         body = _read_body(handler)
         res = auth.change_password(token, str(body.get("newPassword") or ""))
+        if res.get("ok"):
+            _audit_record(admin, username, "password", "后台账号", "修改登录密码")
         _send_json(handler, 200 if res.get("ok") else 400, res)
         return True
 
@@ -535,9 +614,36 @@ def route_request(handler: Any, method: str, path: str, admin: Any) -> bool:
 
     if path == PREFIX + "/api/house/houses" and method == "GET":
         qs = urllib.parse.parse_qs(urllib.parse.urlparse(handler.path).query)
+        def _int(name: str, default: int) -> int:
+            try:
+                return int((qs.get(name) or [str(default)])[0])
+            except (TypeError, ValueError):
+                return default
         _send_json(handler, 200, admin.house.list(
             q=(qs.get("q") or [""])[0], tower=(qs.get("tower") or [""])[0],
-            status=(qs.get("status") or [""])[0]))
+            status=(qs.get("status") or [""])[0],
+            page=_int("page", 1), page_size=_int("limit", 0)))
+        return True
+
+    if path == PREFIX + "/api/house/houses" and method == "POST":
+        body = _read_body(handler)
+        room_key = str(body.get("roomKey") or "").strip()
+        fields = body.get("fields") or {}
+        if not room_key:
+            _send_json(handler, 400, {"ok": False, "error": "room_key_required"})
+            return True
+        scope = str(body.get("notifyScope") or "all").lower()
+        notify_user_token = ""
+        if scope == "self":
+            notify_user_token = _resolve_user_token(admin, body.get("notifyUser", ""))
+            if not notify_user_token:
+                scope = "none"
+        res = admin.house.create(
+            room_key, fields, notify_scope=scope, notify_user_token=notify_user_token)
+        if res.get("ok"):
+            _spawn_house_delivery(admin, scope)
+            res["notify"] = {"queued": scope != "none", "scope": scope}
+        _send_json(handler, 200 if res.get("ok") else 400, res)
         return True
 
     rest = path[len(PREFIX + "/api/house/houses"):]
