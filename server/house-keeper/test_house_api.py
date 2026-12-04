@@ -144,10 +144,14 @@ class SingleFlightTests(unittest.TestCase):
 
 
 class FakeAuthHandler:
-    def __init__(self, tenant):
+    def __init__(self, tenant, body=None):
         self._tenant = tenant
+        self._body = body or {}
         self.sent = []
         self.headers = {}
+
+    def _read_json(self):
+        return self._body
 
     def _require_auth(self):
         if self._tenant is None:
@@ -247,6 +251,35 @@ class FakeShareCreateStore:
 class StatsStore:
     def stats(self):
         return {"total": 1}
+
+
+class WriteStore:
+    """b82：批量写回包必须逐条带 roomKey，失败项也不能丢。"""
+    def __init__(self):
+        self.calls = []
+
+    def upsert_house(self, item, **kwargs):
+        self.calls.append(item.get("roomKey"))
+        if item.get("roomKey") == "1-bad":
+            raise ValueError("bad fields")
+        return {"roomKey": item.get("roomKey"), "revision": 1}
+
+
+class HouseWriteRoomKeyTests(unittest.TestCase):
+    def test_batch_each_result_has_room_key(self):
+        body = {"operator": "A", "houses": [
+            {"roomKey": "1-101", "roomNo": "1-101", "tower": 1, "price": 1000},
+            {"roomKey": "1-bad", "roomNo": "1-bad", "tower": 1, "price": 1000},
+        ]}
+        h = FakeAuthHandler({"house_access": True}, body=body)
+        store = WriteStore()
+        done = house_api.route_request(h, "POST", "/api/house/houses:batch",
+                                       store, None)
+        self.assertTrue(done)
+        code, obj = h.sent[0]
+        self.assertEqual(code, 200)
+        self.assertEqual([r.get("roomKey") for r in obj["results"]], ["1-101", "1-bad"])
+        self.assertFalse(obj["results"][1]["ok"])
 
 
 class HouseAuthTests(unittest.TestCase):
