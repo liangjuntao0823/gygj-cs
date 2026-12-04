@@ -391,7 +391,7 @@ function renderUsers(){
   const summary=STATE.push?.summary||{};
   const hu=STATE.houseUsers||[];
   $('users-summary').innerHTML=`
-    <div class="mini-stat"><b>${summary.users||0}</b><span>推送用户</span></div>
+    <div class="mini-stat"><b>${summary.users||0}</b><span>全部用户</span></div>
     <div class="mini-stat"><b>${hu.filter(x=>x.houseAccess).length}</b><span>房源已开启</span></div>
     <div class="mini-stat"><b>${hu.filter(x=>!x.houseAccess).length}</b><span>房源已关闭</span></div>
     <div class="mini-stat"><b>${(STATE.push?.users||[]).reduce((n,u)=>n+(u.devicesCount||0),0)}</b><span>接收设备</span></div>`;

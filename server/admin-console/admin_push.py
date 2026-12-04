@@ -285,10 +285,10 @@ class PushConsole:
                          "lastOkAt": 0, "lastError": ""},
                 "channelStatus": {"ok": False},
                 "devices": [],
-                "devicesCount": 1,
+                # 纯 App 租户没有推送接收设备；设备数只在“全部用户”行里由房源用户信息补显。
+                "devicesCount": 0,
                 "updatedAt": str(tenant.get("updated_at") or ""),
             })
-            total_devices += 1
         items.sort(key=lambda x: (not x["enabled"], x["username"]))
         channels: dict[str, dict[str, int]] = {}
         for key in ("bark", "wechat", "wecom"):

@@ -735,6 +735,8 @@ class UserListMergeTests(unittest.TestCase):
         self.assertEqual(rows[0]["tokenMasked"], apush._mask(
             "tenant-pc-8f32de1d2effe417e4022dce2385cac9ce11f489aa6ddd3e"))
         self.assertEqual(rows[0]["tenantTokenMasked"], rows[0]["tokenMasked"])
+        self.assertEqual(rows[0]["devicesCount"], 0)
+        self.assertEqual(doc["summary"]["devices"], 0)
 
     def test_remove_bark_user_on_tenant_only_is_idempotent(self):
         hub, pc, tenants = self._build()
