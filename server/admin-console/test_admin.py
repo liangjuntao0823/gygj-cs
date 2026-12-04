@@ -119,6 +119,13 @@ class FakeHub:
         self.broadcast_calls.append({"module": module, "title": title, "body": body})
         return {"ok": True, "sent": 2, "total": 2, "users": 1}
 
+    def clear_bark_devices(self, token):
+        user = self.users.get(str(token or ""))
+        if not isinstance(user, dict):
+            return None
+        user["devices"] = []
+        return {"username": user.get("username", ""), "devices": []}
+
 
 # ---------------------------------------------------------------------------
 # 鉴权
@@ -701,6 +708,52 @@ class PushAdminOnlyTests(unittest.TestCase):
         self.assertEqual(calls[0][0], "hub-normal")
         self.assertIs(calls[0][1].get("push_enabled"), False)
         self.assertNotIn("enabled", calls[0][1])
+
+
+class UserListMergeTests(unittest.TestCase):
+    """纯 App 租户不能在“全部用户”里重复出现，也不能在 Bark 通道里假移除。"""
+
+    def _build(self):
+        tenants = {
+            "tenant-pc-8f32de1d2effe417e4022dce2385cac9ce11f489aa6ddd3e": {
+                "username": "PC端", "device": "Windows", "enabled": False,
+                "house_access": True, "notify_user_token": "",
+                "created_at": "2026-12-04T13:22:01+0800",
+                "updated_at": "2026-12-04T13:22:01+0800",
+            },
+        }
+        meter = type("M", (), {"store": FakeMeterStore(tenants, {"tenants": {}}, {})})()
+        hub = FakeHub({})
+        return hub, apush.PushConsole(hub, meter), tenants
+
+    def test_tenant_only_user_is_marked_unbound_and_listed_once(self):
+        _, pc, _ = self._build()
+        doc = pc.overview()
+        rows = [x for x in doc["users"] if x["username"] == "PC端"]
+        self.assertEqual(len(rows), 1)
+        self.assertFalse(rows[0]["notifyBound"])
+        self.assertEqual(rows[0]["tokenMasked"], apush._mask(
+            "tenant-pc-8f32de1d2effe417e4022dce2385cac9ce11f489aa6ddd3e"))
+        self.assertEqual(rows[0]["tenantTokenMasked"], rows[0]["tokenMasked"])
+
+    def test_remove_bark_user_on_tenant_only_is_idempotent(self):
+        hub, pc, tenants = self._build()
+        res = pc.remove_bark_user("tenant-pc-8f32de1d2effe417e4022dce2385cac9ce11f489aa6ddd3e")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["removed"], 0)
+        self.assertIn("tenant-pc-8f32de1d2effe417e4022dce2385cac9ce11f489aa6ddd3e", tenants)
+        self.assertFalse(hub.users)
+
+    def test_remove_bark_user_still_clears_real_devices(self):
+        hub = FakeHub({"hub-1": {"username": "涛", "devices": [{"device_id": "d1"}]}})
+        pc = apush.PushConsole(hub, None)
+        res = pc.remove_bark_user("hub-1")
+        self.assertTrue(res["ok"])
+        self.assertEqual(hub.users["hub-1"]["devices"], [])
+
+    def test_unknown_bark_user_still_rejected(self):
+        _, pc, _ = self._build()
+        self.assertFalse(pc.remove_bark_user("nope")["ok"])
 
 
 class MeterDetailRoomTests(unittest.TestCase):

@@ -231,6 +231,10 @@ class PushConsole:
                 "modules": user_modules,
                 "houseAccess": bool(house_access),
                 "hasTenant": bool(tenant),
+                "notifyBound": True,
+                # 老租户可能没写 notify_user_token，但令牌本身与推送用户相同；
+                # 这时也要能用租户令牌和用户表对齐，避免再生成一条“未绑定”行。
+                "tenantTokenMasked": _mask(str(tenant.get("tenantToken") or token)) if tenant else "",
                 "wecom": wecom_cfg,
                 "wechat": {
                     "enabled": bool(wx_raw.get("enabled")),
@@ -270,6 +274,11 @@ class PushConsole:
                 "modules": {m["key"]: True for m in catalog},
                 "houseAccess": tenant.get("house_access", True) is not False,
                 "hasTenant": True,
+                # 只有 tenants.json、没有 notify.json 档案的纯 App 用户：
+                # 不是 Bark/微信/企微的推送用户，不能显示成“推送权限开”，
+                # 也不能在 Bark 通道里给一个“移除用户”按钮（没有东西可移除）。
+                "notifyBound": False,
+                "tenantTokenMasked": _mask(token),
                 "wechat": {"enabled": False, "configured": False, "providers": [],
                            "lastOkAt": "", "lastError": ""},
                 "bark": {"enabled": False, "configured": False, "deviceCount": 0,
@@ -748,8 +757,15 @@ class PushConsole:
     def remove_bark_user(self, token: str) -> dict[str, Any]:
         if self.hub is None:
             return {"ok": False, "error": "notify_hub_unavailable"}
-        view = self.hub.clear_bark_devices(str(token or ""))
+        token = str(token or "")
+        view = self.hub.clear_bark_devices(token)
         if view is None:
+            # 纯 App 租户没有 notify 档案，本来就没有 Bark 设备可移除。
+            # 后台历史页面会把它列进 Bark 通道，这里做成幂等成功，避免“点移除报错”；
+            # 不删除租户、不影响房源接入。
+            if token in self._tenants():
+                return {"ok": True, "removed": 0,
+                        "message": "该用户没有绑定 Bark 设备"}
             return {"ok": False, "error": "unauthorized"}
         return {"ok": True, "user": view}
 

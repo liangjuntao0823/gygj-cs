@@ -1954,7 +1954,12 @@ function roleOptions(selected){
   return ['admin','normal','single'].map(k=>`<option value="${k}" ${selected===k?'selected':''}>${roleName(k)}</option>`).join('');
 }
 function findHouseUser(u){
-  return (STATE.houseUsers||[]).find(x=>x.notifyTokenMasked&&x.notifyTokenMasked===u.tokenMasked)||null;
+  return (STATE.houseUsers||[]).find(x=>{
+    // 已绑定推送：用 notify 令牌对齐；未绑定推送的纯 App 租户：用租户令牌对齐。
+    if(x.notifyTokenMasked && x.notifyTokenMasked===u.tokenMasked) return true;
+    if(u.tenantTokenMasked && x.tenantToken===u.tenantTokenMasked) return true;
+    return u.notifyBound===false && x.tenantToken && x.tenantToken===u.tokenMasked;
+  })||null;
 }
 async function loadUsers(){
   const q=($('users-q')?.value||STATE.usersQuery||'').trim();STATE.usersQuery=q;
@@ -1972,12 +1977,23 @@ function renderUsers(){
     if(!q)return true;
     return `${x.u.username||''} ${x.u.tokenMasked||''} ${(x.u.devices||[]).map(d=>d.name||'').join(' ')} ${x.hu?.device||''}`.toLowerCase().includes(q);
   });
-  const houseOnly=(STATE.houseUsers||[]).filter(x=>! (STATE.push?.users||[]).some(u=>u.tokenMasked===x.notifyTokenMasked)).filter(x=>!q||`${x.username||''} ${x.device||''}`.toLowerCase().includes(q));
+  const houseOnly=(STATE.houseUsers||[]).filter(x=>{
+    const pushers=STATE.push?.users||[];
+    if(x.notifyTokenMasked && pushers.some(u=>u.tokenMasked===x.notifyTokenMasked)) return false;
+    // 纯 App 用户已在 push.overview 里以“未绑定推送”出现一次；这里不能再列第二行。
+    // 老租户没有 notify 档案时，用 overview 带回的 tenantTokenMasked 兜底对齐。
+    return !pushers.some(u=>(u.tenantTokenMasked&&u.tenantTokenMasked===x.tenantToken)
+      || (u.notifyBound===false&&u.tokenMasked===x.tenantToken));
+  }).filter(x=>!q||`${x.username||''} ${x.device||''}`.toLowerCase().includes(q));
   const rows=all.map(({u,i,hu})=>{
-    const devices=(u.devices||[]).length;
+    // 纯 App 租户没有 notify 设备数组，设备信息在 houseUsers 里；合并后仍要显示这台设备。
+    const devices=(u.devices||[]).length||hu?.devicesCount||0;
+    const deviceNames=(u.devices||[]).map(d=>cleanDevice(d.name,u.username)).filter(Boolean)
+      .join('、')||(hu?.device?cleanDevice(hu.device,u.username):'')||'—';
     const ch=[];
     const pushEnabled=u.pushEnabled??u.enabled;
-    ch.push({key:'push',label:`推送权限 ${pushEnabled?'开':'关'}`,on:!!pushEnabled});
+    const pushBound=u.notifyBound!==false;
+    ch.push({key:'push',label:pushBound?`推送权限 ${pushEnabled?'开':'关'}`:'未绑定推送',on:pushBound&&!!pushEnabled});
     if(u.bark?.configured)ch.push({key:'bark',label:`Bark ${u.bark?.enabled?'开':'关'}`,on:!!pushEnabled&&!!u.bark?.enabled});
     if(u.wechat?.configured||u.wechat?.enabled)ch.push({key:'wechat',label:`微信 ${u.wechat?.enabled?'开':'关'}`,on:!!pushEnabled&&!!u.wechat?.enabled});
     if(u.wecom?.userId)ch.push({key:'wecom',label:`企微 ${u.wecom?.enabled?'开':'关'}`,on:!!pushEnabled&&!!u.wecom?.enabled});
@@ -1986,12 +2002,12 @@ function renderUsers(){
     return `<tr>
       <td><div class="room-cell"><span class="landlord-avatar" style="width:28px;height:28px">${esc((u.username||'?').slice(-1))}</span><span class="room-txt"><b>${esc(u.username||'未命名')}</b><span>${esc(u.tokenMasked||'')}</span></span></div></td>
       <td>${roleSel}</td>
-      <td>${devices} 台<div class="subtitle">${esc((u.devices||[]).map(d=>cleanDevice(d.name,u.username)).filter(Boolean).join('、')||'—')}</div></td>
+      <td>${devices} 台<div class="subtitle">${esc(deviceNames)}</div></td>
       <td>${access?`<button class="chip green" onclick="toggleHouseAccessByMask('${esc(hu?.tenantToken||'')}',false,'${esc(u.username||u.tokenMasked)}')" title="点击关闭房源接入"><span class="dot"></span>已开启</button>`:`<button class="chip gray" onclick="toggleHouseAccessByMask('${esc(hu?.tenantToken||'')}',true,'${esc(u.username||u.tokenMasked)}')" title="点击开启房源接入"><span class="dot"></span>已关闭</button>`}</td>
       <td>${meterCountOf(u.tokenMasked,hu?.tenantToken)} 块</td>
       <td>${ch.length?ch.map(x=>`<span class="tag ${x.on?(x.key==='wechat'?'b':'g'):'gray'}">${esc(x.label)}</span>`).join(' '):'<span class="tag gray">未配置</span>'}<div class="subtitle">${esc(u.channelStatus?.summary||'')}</div></td>
       <td>${esc(fmtTime(u.updatedAt))}</td>
-      <td><div class="row-actions"><button class="row-btn" onclick="saveUserRole(${i})">保存身份</button><button class="row-btn" onclick="pushUserSettingsById(${i})">推送设置</button><button class="row-btn danger" onclick="deleteUser(${i})">删除</button></div></td>
+      <td><div class="row-actions"><button class="row-btn" onclick="saveUserRole(${i})">保存身份</button>${u.notifyBound===false?'<span class="muted" style="font-size:10.5px">无推送档案</span>':`<button class="row-btn" onclick="pushUserSettingsById(${i})">推送设置</button>`}<button class="row-btn danger" onclick="deleteUser(${i})">删除</button></div></td>
     </tr>`;
   }).join('');
   const orphanRows=houseOnly.map((hu,idx)=>`<tr>
@@ -2282,7 +2298,9 @@ function switchPushChannel(key){
 }
 document.querySelectorAll('#push-tabs button').forEach(b=>b.onclick=()=>switchPushChannel(b.dataset.ch));
 function renderBarkUsers(users){
-  const rows=users.flatMap((u,ui)=>{
+  // 只列真正有 Bark 设备的用户。纯 App 租户（如 PC 端）没有 notify 档案，
+  // 以前会显示一行“未绑定 Bark 设备 + 移除用户”，点了必然报 unauthorized。
+  const rows=users.filter(u=>(u.devices||[]).length>0).flatMap((u,ui)=>{
     const token=esc(u.userToken||'');const devs=u.devices||[];const pushOn=(u.pushEnabled??u.enabled)!==false;const barkOn=u.barkEnabled!==false;
     const userCell=`<td rowspan="${Math.max(1,devs.length)}"><div class="room-cell"><span class="landlord-avatar" style="width:28px;height:28px">${esc((u.username||'?').slice(-1))}</span><span class="room-txt"><b>${esc(u.username||'未命名')}</b><span>${esc(u.tokenMasked||'')}</span></span></div><div style="margin-top:5px"><span class="tag ${pushOn?'g':'r'}">${pushOn?'推送权限开':'推送权限关'}</span> <span class="tag ${barkOn?'gray':'r'}">Bark ${barkOn?'开':'关'}</span> <span class="tag a">${roleName(u.role)}</span></div></td>`;
     if(!devs.length)return [`<tr>${userCell}<td colspan="3" class="muted">未绑定 Bark 设备</td><td><button class="row-btn danger" onclick="removeBarkUser('${token}')">移除用户</button></td></tr>`];
