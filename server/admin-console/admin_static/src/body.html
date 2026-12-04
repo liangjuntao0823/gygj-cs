@@ -166,7 +166,11 @@
           </div>
           <div class="health" id="dash-health"><span class="dot"></span><b>正在读取服务器状态…</b><span>稍候</span><div class="right"></div></div>
           <div class="kpis" id="dash-kpis">
-            <div class="kpi"><div class="skeleton" style="width:60%"></div><div class="skeleton" style="width:35%;height:28px;margin-top:14px"></div></div>
+            <div class="kpi kpi-enroll">
+              <div class="kpi-top"><span class="kpi-label">App 接入码</span><span class="kpi-icon"><svg class="ico"><use href="#i-key"/></svg></span></div>
+              <div class="kpi-value kpi-code-value"><code id="meter-code" class="kpi-code">读取中…</code></div>
+              <div class="kpi-sub kpi-enroll-sub"><span id="meter-code-ttl">读取中…</span><span class="sep"></span><button class="link" id="meter-rotate">立即轮换</button></div>
+            </div>
             <div class="kpi"><div class="skeleton" style="width:60%"></div><div class="skeleton" style="width:35%;height:28px;margin-top:14px"></div></div>
             <div class="kpi"><div class="skeleton" style="width:60%"></div><div class="skeleton" style="width:35%;height:28px;margin-top:14px"></div></div>
             <div class="kpi"><div class="skeleton" style="width:60%"></div><div class="skeleton" style="width:35%;height:28px;margin-top:14px"></div></div>
@@ -188,12 +192,6 @@
                 <button class="quick quick-lg" id="dash-quick-send"><span class="q-ico green"><svg class="ico"><use href="#i-send"/></svg></span><span class="q-txt"><b>发送通知</b><span>Bark / 微信 / 企微</span></span></button>
                 <button class="quick quick-lg" id="dash-quick-export"><span class="q-ico amber"><svg class="ico"><use href="#i-download"/></svg></span><span class="q-txt"><b>导出房源表</b><span>CSV / JSON 一键导出</span></span></button>
                 <button class="quick quick-lg" id="dash-quick-backup"><span class="q-ico purple"><svg class="ico"><use href="#i-database"/></svg></span><span class="q-txt"><b>立即备份</b><span>数据库与媒体引用</span></span></button>
-              </div>
-              <div class="enroll-strip">
-                <span class="enroll-label">App 接入码</span>
-                <code id="meter-code" class="enroll-code">读取中…</code>
-                <span class="muted" id="meter-code-ttl"></span>
-                <button class="btn ghost sm enroll-rotate" id="meter-rotate">立即轮换</button>
               </div>
               <div class="quick-foot"><span>最近使用：房源管理</span><button class="link" data-nav="house">全部功能 <svg class="ico"><use href="#i-arrow-up-right"/></svg></button></div>
             </div>
@@ -348,7 +346,7 @@
                 <div>
                   <details class="guide"><summary>第一次配置，按这 6 步做</summary><ol><li>企业微信管理后台 →「我的企业」→ 复制<b>企业ID</b>。</li><li>「应用管理」→ 自建 → 创建应用，名字随便，比如「公寓管家推送」。</li><li>进应用详情，复制 <b>AgentId</b> 和 <b>Secret</b>。</li><li>应用「可见范围」把自己加进去；「企业可信IP」加入 <span class="mono">114.132.200.210</span>。</li><li>「我的企业」→「微信插件」→ 获取邀请关注二维码，用微信扫码关注。</li><li>「通讯录」里点开自己，复制 <b>UserID</b>（不是姓名、不是手机号），填到下面「接入用户」里。</li></ol><p class="subtitle" style="margin-top:8px">扫了微信插件二维码后，微信通讯录会出现「企业微信」联系人；应用消息会进这个联系人，不需要安装企业微信 App。</p></details>
                   <div class="form-grid" style="margin-top:12px">
-                    <div class="field"><label>通道总开关</label><select id="wecom-enabled"><option value="0">关闭</option><option value="1">开启</option></select></div>
+                    <div class="field"><label>通道总开关</label><label class="chk" style="height:36px;border:1px solid var(--line);border-radius:9px;padding:0 10px"><input type="checkbox" id="wecom-enabled"> 开启企业微信通道</label></div>
                     <div class="field"><label>中继地址</label><input id="wecom-relay-url" placeholder="http://127.0.0.1:8090"></div>
                     <div class="field"><label>企业 ID</label><input id="wecom-corpid" placeholder="已保存则留空"></div>
                     <div class="field"><label>AgentId</label><input id="wecom-agentid" placeholder="应用 AgentId"></div>

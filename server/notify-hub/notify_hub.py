@@ -431,6 +431,8 @@ class HubRuntime:
     def _wecom_ready(self, user: dict[str, Any], module: str | None = None,
                      global_cfg: dict[str, Any] | None = None) -> bool:
         """企微是否可发：全局开 + 用户开 + 有 UserID + 板块开。不检查 Bark 设备。"""
+        if not self._push_allowed(user):
+            return False
         cfg = self._wecom_user_cfg(user)
         g = global_cfg if isinstance(global_cfg, dict) else self._wecom_global()
         if not g.get("enabled") or not cfg["enabled"] or not cfg["userId"]:
@@ -513,15 +515,18 @@ class HubRuntime:
         if not isinstance(user, dict):
             return {"ok": False, "error": "unknown_user"}
         prefs = user.get("prefs") if isinstance(user.get("prefs"), dict) else {}
+        push_allowed = prefs.get("pushEnabled", True) is not False
         devices = [d for d in (user.get("devices") or [])
                    if isinstance(d, dict) and d.get("bark_key")]
         enabled_devices = [d for d in devices if d.get("enabled") is not False]
-        bark_enabled = prefs.get("enabled", True) is not False
+        bark_enabled = push_allowed and prefs.get("enabled", True) is not False
         bark_configured = bool(enabled_devices)
         last_ok = max([float(d.get("last_ok_at") or 0) for d in enabled_devices] or [0])
         bark_error = next((str(d.get("last_error") or "") for d in enabled_devices
                            if d.get("last_error")), "")
-        if not devices:
+        if not push_allowed:
+            bark_state, bark_reason = "gray", "用户推送权限已关闭"
+        elif not devices:
             bark_state, bark_reason = "gray", "未绑定 Bark 接收设备"
         elif not enabled_devices:
             bark_state, bark_reason = "gray", "Bark 接收设备已全部停用"
@@ -542,10 +547,12 @@ class HubRuntime:
                      and wx_providers[k].get("enabled") is True
                      and self._wechat_provider_configured(k, wx_providers[k])]
         wx_configured = bool(wx_active)
-        wx_enabled = wx.get("enabled") is True
+        wx_enabled = push_allowed and wx.get("enabled") is True
         wx_last_ok = str(wx.get("lastOkAt") or "")
         wx_error = str(wx.get("lastError") or "")
-        if not wx_configured:
+        if not push_allowed:
+            wx_state, wx_reason = "gray", "用户推送权限已关闭"
+        elif not wx_configured:
             if any(isinstance(wx_providers.get(k), dict) and wx_providers[k].get("enabled") is True
                    for k in self.WECHAT_PROVIDERS):
                 wx_state, wx_reason = "gray", "已启用微信公众号渠道，但关键参数未填写完整"
@@ -565,10 +572,12 @@ class HubRuntime:
         wc = self._wecom_user_cfg(user)
         wc_global = bool(g.get("enabled"))
         wc_configured = bool(wc_global and wc["userId"])
-        wc_enabled = bool(wc_global and wc["enabled"] and wc["userId"])
+        wc_enabled = bool(push_allowed and wc_global and wc["enabled"] and wc["userId"])
         wc_last_ok = wc.get("lastOkAt") or wc.get("verifiedAt") or ""
         wc_error = wc.get("lastError") or ""
-        if not wc_global:
+        if not push_allowed:
+            wc_state, wc_reason = "gray", "用户推送权限已关闭"
+        elif not wc_global:
             wc_state, wc_reason = "gray", "后台未开启企业微信通道"
         elif not wc["userId"]:
             wc_state, wc_reason = "gray", "未填写企业微信 UserID"
@@ -598,7 +607,9 @@ class HubRuntime:
              "detail": wc_detail, "lastError": wc_error},
         ]
         active = [x["name"] for x in items if x["state"] == "green"]
-        if active:
+        if not push_allowed:
+            summary = "用户推送权限已关闭，Bark / 微信 / 企微全部停止"
+        elif active:
             if active == [CHANNEL_NAMES["wecom"]] and bark_configured and not bark_enabled:
                 summary = "Bark 已关闭，但企业微信仍可单独收"
             elif active == [CHANNEL_NAMES["wechat"]] and bark_configured and not bark_enabled:
@@ -608,7 +619,7 @@ class HubRuntime:
         else:
             summary = "当前没有可用通道，请查看下方原因"
         warnings = [f"{x['name']}：{x['reason']}" for x in items if x["state"] == "red"]
-        return {"ok": True, "channels": items, "active": active,
+        return {"ok": True, "pushEnabled": push_allowed, "channels": items, "active": active,
                 "summary": summary, "warnings": warnings,
                 "serverTime": iso_now()}
 
@@ -627,6 +638,8 @@ class HubRuntime:
             "lastError": d.get("last_error", ""),
         } for d in user.get("devices", []) if isinstance(d, dict)]
         prefs = dict(user.get("prefs") or {}) if isinstance(user.get("prefs"), dict) else {}
+        prefs["pushEnabled"] = prefs.get("pushEnabled", True) is not False
+        prefs["enabled"] = prefs.get("enabled", True) is not False
         # b43：微信分板块开关缺省为开，兼容 b42 之前只有 Bark 模块开关的旧档案。
         wechat_modules = dict(prefs.get("wechatModules") or {}) if isinstance(prefs.get("wechatModules"), dict) else {}
         for module in ("meter", "house", "todo", "business"):
@@ -843,7 +856,8 @@ class HubRuntime:
 
     def set_prefs(self, token: str, enabled: Any = _UNSET, modules: dict | None = None,
                   username: str = _UNSET,
-                  wechat_modules: dict | None = None) -> tuple[dict[str, Any] | None, str | None]:  # type: ignore[assignment]
+                  wechat_modules: dict | None = None,
+                  push_enabled: Any = _UNSET) -> tuple[dict[str, Any] | None, str | None]:  # type: ignore[assignment]
         with self.store.lock:
             doc = self.store.doc()
             user = doc["users"].get(token)
@@ -856,6 +870,8 @@ class HubRuntime:
             prefs = user.setdefault("prefs", {"enabled": True, "modules": {}})
             if enabled is not _UNSET:
                 prefs["enabled"] = bool(enabled)
+            if push_enabled is not _UNSET:
+                prefs["pushEnabled"] = bool(push_enabled)
             if isinstance(modules, dict):
                 cur = prefs.get("modules") if isinstance(prefs.get("modules"), dict) else {}
                 for k, v in list(modules.items())[:32]:
@@ -876,12 +892,13 @@ class HubRuntime:
                 bark_map = prefs.get("modules") if isinstance(prefs.get("modules"), dict) else {}
                 wx_map = prefs.get("wechatModules") if isinstance(prefs.get("wechatModules"), dict) else {}
                 wecom_global = self._wecom_global(doc)
+                push_allowed = prefs.get("pushEnabled", True) is not False
                 bark_global_on = prefs.get("enabled", True) is not False
                 all_rem = user.get("reminders") if isinstance(user.get("reminders"), dict) else {}
                 for off in ("todo", "business"):
-                    bark_active = bark_global_on and bark_map.get(off, True) is not False
-                    wx_active = (wx_map.get(off, True) is not False) and self._wechat_ready(user)
-                    wecom_active = self._wecom_ready(user, off, wecom_global)
+                    bark_active = push_allowed and bark_global_on and bark_map.get(off, True) is not False
+                    wx_active = push_allowed and (wx_map.get(off, True) is not False) and self._wechat_ready(user)
+                    wecom_active = push_allowed and self._wecom_ready(user, off, wecom_global)
                     if not bark_active and not wx_active and not wecom_active:
                         for src in [k for k, v in all_rem.items()
                                     if isinstance(v, list) and v
@@ -969,6 +986,8 @@ class HubRuntime:
                 if not isinstance(user, dict):
                     continue
                 prefs = user.get("prefs") if isinstance(user.get("prefs"), dict) else {}
+                if prefs.get("pushEnabled", True) is False:
+                    continue
                 bark_global_on = prefs.get("enabled", True) is not False
                 modules = prefs.get("modules") if isinstance(prefs.get("modules"), dict) else {}
                 all_rem = user.get("reminders")
@@ -1127,6 +1146,12 @@ class HubRuntime:
         return modules.get(str(module), True) is not False
 
     @staticmethod
+    def _push_allowed(user: dict[str, Any]) -> bool:
+        """用户级推送权限：关闭后 Bark/微信/企微全部停止；缺省开启。"""
+        prefs = user.get("prefs") if isinstance(user.get("prefs"), dict) else {}
+        return prefs.get("pushEnabled", True) is not False
+
+    @staticmethod
     def _module_channels(user: dict[str, Any], module: str) -> tuple[bool, bool]:
         """返回 (Bark 板块开关, 微信板块开关)，缺省均为开。"""
         prefs = user.get("prefs") if isinstance(user.get("prefs"), dict) else {}
@@ -1137,7 +1162,9 @@ class HubRuntime:
 
     @staticmethod
     def _wechat_ready(user: dict[str, Any]) -> bool:
-        """微信公众号总开关已开且至少有一个渠道已启用。"""
+        """用户推送权限开启、微信公众号总开关已开且至少有一个渠道已启用。"""
+        if not HubRuntime._push_allowed(user):
+            return False
         cfg = user.get("wechat") if isinstance(user.get("wechat"), dict) else {}
         if cfg.get("enabled") is not True:
             return False
@@ -1871,6 +1898,10 @@ class HubRuntime:
                 if not self._module_access_allowed(user_token, module):
                     continue
                 prefs = user.get("prefs") if isinstance(user.get("prefs"), dict) else {}
+                if prefs.get("pushEnabled", True) is False:
+                    self._suppressed_locked(doc, user, module, event_type, title, body, data,
+                                            "push_disabled")
+                    continue
                 bark_global_on = prefs.get("enabled", True) is not False
                 bark_on, wechat_on = self._module_channels(user, module)
                 bark_ready = bark_global_on and bark_on
@@ -2041,6 +2072,10 @@ class HubRuntime:
                                                "module_access_denied")
 
             prefs = user.get("prefs") if isinstance(user.get("prefs"), dict) else {}
+            # 用户级推送权限优先：关闭后三通道全部停止，避免只关 Bark 但企微/微信仍发。
+            if prefs.get("pushEnabled", True) is False:
+                return self._suppressed_locked(doc, user, module, event_type, title, body, data,
+                                               "push_disabled")
             # b62：prefs.enabled 只代表 Bark 总开关；微信、企微有各自总开关，
             # Bark 关掉后仍允许企微/显式选择的微信独立投递。
             bark_global_on = prefs.get("enabled", True) is not False
@@ -2456,6 +2491,7 @@ class HubRuntime:
         return {
             "ok": True,
             **cfg,
+            "pushEnabled": self._push_allowed(user),
             "globalEnabled": bool(g.get("enabled")),
             "followQrAvailable": bool(str(g.get("followQrData") or "").strip()
                                       or str(g.get("followQrUrl") or "").strip()),
@@ -2506,14 +2542,15 @@ class HubRuntime:
             # 否则 run_due_reminders 会因为没有可用通道而永远跳过这些待发项。
             g = self._wecom_global(doc)
             prefs = user.get("prefs") if isinstance(user.get("prefs"), dict) else {}
+            push_allowed = prefs.get("pushEnabled", True) is not False
             bark_map = prefs.get("modules") if isinstance(prefs.get("modules"), dict) else {}
             wx_map = prefs.get("wechatModules") if isinstance(prefs.get("wechatModules"), dict) else {}
             all_rem = user.get("reminders") if isinstance(user.get("reminders"), dict) else {}
             for off in ("todo", "business"):
-                wx_active = (wx_map.get(off, True) is not False) and self._wechat_ready(user)
-                wecom_active = (bool(g.get("enabled")) and enabled and bool(user_id)
+                wx_active = push_allowed and (wx_map.get(off, True) is not False) and self._wechat_ready(user)
+                wecom_active = (push_allowed and bool(g.get("enabled")) and enabled and bool(user_id)
                                 and copy_modules.get(off, True) is not False)
-                if ((bark_map.get(off, True) is False) and not wx_active
+                if ((not push_allowed or bark_map.get(off, True) is False) and not wx_active
                         and not wecom_active):
                     for src in [k for k, v in all_rem.items()
                                 if isinstance(v, list) and v
@@ -2534,6 +2571,9 @@ class HubRuntime:
         user = self.store.get_user(user_token)
         if not isinstance(user, dict):
             return {"ok": False, "error": "unknown_user"}
+        if not self._push_allowed(user):
+            return {"ok": False, "configured": False, "error": "push_disabled",
+                    "message": "该用户推送权限已关闭"}
         g = self._wecom_global()
         cfg = self._wecom_user_cfg(user)
         if not g.get("enabled"):
@@ -2959,11 +2999,13 @@ def route_request(handler: Any, method: str, path: str, hub: HubRuntime) -> bool
             if body is None:
                 return send(400, {"ok": False, "error": "bad_json"})
             enabled = body["enabled"] if "enabled" in body else _UNSET
+            push_enabled = body["pushEnabled"] if "pushEnabled" in body else _UNSET
             modules = body.get("modules") if isinstance(body.get("modules"), dict) else None
             wechat_modules = body.get("wechatModules") if isinstance(body.get("wechatModules"), dict) else None
             username = body["username"] if "username" in body else _UNSET
             view, err = hub.set_prefs(token, enabled=enabled, modules=modules,
-                                      username=username, wechat_modules=wechat_modules)
+                                      username=username, wechat_modules=wechat_modules,
+                                      push_enabled=push_enabled)
             if err:
                 return send(400, {"ok": False, "error": err})
             return send(200, view or {"ok": True})

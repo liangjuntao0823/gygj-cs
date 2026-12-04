@@ -538,6 +538,12 @@ tbody td .subtitle{font-size:9.5px;color:var(--faint);margin-top:2px}
 .enroll-label{font-weight:600;color:var(--ink);white-space:nowrap}
 .enroll-code{font-size:12px;letter-spacing:.5px;background:var(--surface-2);border:1px solid var(--line);border-radius:7px;padding:4px 8px;color:var(--ink);white-space:nowrap}
 .enroll-rotate{margin-left:auto}
+.kpi-enroll{display:flex;flex-direction:column}
+.kpi-code-value{margin-top:7px;min-height:29px}
+.kpi-code{font-size:18px;line-height:1.1;letter-spacing:.08em;background:var(--surface-2);border:1px solid var(--line);border-radius:8px;padding:5px 9px;color:var(--ink);white-space:nowrap;font-weight:700;max-width:100%;overflow:hidden;text-overflow:ellipsis}
+.kpi-enroll-sub{margin-top:auto;gap:5px;line-height:1.4}
+.kpi-enroll-sub .link{padding:0;border:0;background:none;font-size:10px;white-space:nowrap;color:var(--blue);cursor:pointer}
+@media(max-width:760px){.kpi-code{font-size:15px;letter-spacing:.04em}.kpi-enroll-sub{font-size:9px}}
 .seg.mini{background:#F4F6FA;border:1px solid var(--line);border-radius:9px;padding:2px}
 .seg.mini button{height:25px;padding:0 9px;font-size:9.5px;border-radius:7px}
 .seg.mini button.on{background:#fff;color:var(--text);box-shadow:0 1px 3px rgba(15,23,42,.08)}

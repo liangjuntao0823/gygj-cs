@@ -526,7 +526,8 @@ def route_request(handler: Any, method: str, path: str, admin: Any) -> bool:
         return True
     if len(segs) == 3 and segs[0] == "users" and segs[2] == "prefs" and method == "POST":
         body = _read_body(handler)
-        res = admin.push.set_user(segs[1], enabled=body.get("enabled"),
+        push_enabled = body["pushEnabled"] if "pushEnabled" in body else body.get("enabled")
+        res = admin.push.set_user(segs[1], push_enabled=push_enabled,
                                   modules=body.get("modules"))
         _send_json(handler, 200 if res.get("ok") else 400, res)
         return True

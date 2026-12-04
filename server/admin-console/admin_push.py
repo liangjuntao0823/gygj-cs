@@ -160,7 +160,9 @@ class PushConsole:
             if not isinstance(user, dict):
                 continue
             prefs = user.get("prefs") if isinstance(user.get("prefs"), dict) else {}
-            user_enabled = prefs.get("enabled", True) is not False
+            push_enabled = prefs.get("pushEnabled", True) is not False
+            bark_enabled = prefs.get("enabled", True) is not False
+            user_enabled = push_enabled
             user_modules = self._modules_for_user(user)
             tenant = tenant_by_hub.get(str(token), {})
             if not tenant and isinstance(tenants.get(str(token)), dict):
@@ -223,7 +225,9 @@ class PushConsole:
                 "tokenMasked": _mask(str(token)),
                 "username": str(user.get("username") or ""),
                 "role": _role(user),
-                "enabled": user_enabled,
+                "enabled": push_enabled,
+                "pushEnabled": push_enabled,
+                "barkEnabled": bark_enabled,
                 "modules": user_modules,
                 "houseAccess": bool(house_access),
                 "hasTenant": bool(tenant),
@@ -236,6 +240,7 @@ class PushConsole:
                     "lastError": str(wx_raw.get("lastError") or "")[:300],
                 },
                 "bark": {
+                    "enabled": bark_enabled,
                     "configured": bool(devices),
                     "deviceCount": len(devices),
                     "lastOkAt": bark_last_ok,
@@ -260,12 +265,14 @@ class PushConsole:
                 "username": str(tenant.get("username") or tenant.get("name") or ""),
                 "role": _role(tenant),
                 "enabled": True,
+                "pushEnabled": True,
+                "barkEnabled": False,
                 "modules": {m["key"]: True for m in catalog},
                 "houseAccess": tenant.get("house_access", True) is not False,
                 "hasTenant": True,
                 "wechat": {"enabled": False, "configured": False, "providers": [],
                            "lastOkAt": "", "lastError": ""},
-                "bark": {"configured": False, "deviceCount": 0,
+                "bark": {"enabled": False, "configured": False, "deviceCount": 0,
                          "lastOkAt": 0, "lastError": ""},
                 "channelStatus": {"ok": False},
                 "devices": [],
@@ -315,11 +322,14 @@ class PushConsole:
         }
 
     # ---- 推送中心控制 ----
-    def set_user(self, token: str, enabled: Any = None,
-                 modules: dict | None = None) -> dict[str, Any]:
+    def set_user(self, token: str, push_enabled: Any = None,
+                 modules: dict | None = None, enabled: Any = None) -> dict[str, Any]:
+        # enabled 仅为兼容旧调用；后台现在管理的是用户级推送权限 pushEnabled。
+        if push_enabled is None and enabled is not None:
+            push_enabled = enabled
         kwargs: dict[str, Any] = {}
-        if enabled is not None:
-            kwargs["enabled"] = bool(enabled)
+        if push_enabled is not None:
+            kwargs["push_enabled"] = bool(push_enabled)
         if isinstance(modules, dict):
             kwargs["modules"] = modules
         view, err = self.hub.set_prefs(str(token or ""), **kwargs)
@@ -592,6 +602,7 @@ class PushConsole:
                 "tokenMasked": _mask(str(token)),
                 "username": str(user.get("username") or ""),
                 "role": _role(user),
+                "pushEnabled": bool((user.get("prefs") or {}).get("pushEnabled", True) is not False),
                 **cfg,
             })
         users.sort(key=lambda x: (not x.get("enabled"), x.get("username") or ""))

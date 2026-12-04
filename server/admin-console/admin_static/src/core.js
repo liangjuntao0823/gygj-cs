@@ -340,11 +340,12 @@ function renderDashboard(d){
   health.innerHTML=`<span class="dot"></span><b>${healthy?'系统运行正常':(badPush?`${badPush} 个推送账户异常`:'有服务需要关注')}</b><span>· ${totalTenants} 个值守账户在线，${ms.meters||0} 块电表数据已同步</span>
     <div class="right"><span>上次同步 ${now}</span><a href="#/sys">查看服务器 →</a></div>`;
 
-  $('dash-kpis').innerHTML=`
+  const kpiHost=$('dash-kpis');
+  kpiHost.querySelectorAll('.kpi:not(.kpi-enroll)').forEach(el=>el.remove());
+  kpiHost.insertAdjacentHTML('beforeend', `
     <div class="kpi"><div class="kpi-top"><span class="kpi-label">房源总数</span><span class="kpi-icon"><svg class="ico"><use href="#i-home"/></svg></span></div><div class="kpi-value"><b>${hs.total||0}</b><small>套</small></div><div class="kpi-sub"><span>1座 ${hs.tower1||0}</span><span class="sep"></span><span>2座 ${hs.tower2||0}</span></div><div class="kpi-foot"><i class="blue" style="width:${hs.total?Math.round((hs.tower1||0)/hs.total*100):0}%"></i><i class="teal" style="width:${hs.total?100-Math.round((hs.tower1||0)/hs.total*100):0}%"></i></div></div>
     <div class="kpi"><div class="kpi-top"><span class="kpi-label">电表总数</span><span class="kpi-icon green"><svg class="ico"><use href="#i-gauge"/></svg></span></div><div class="kpi-value"><b>${ms.meters||0}</b><small>块</small></div><div class="kpi-sub"><span>${ms.tenants||0} 个值守账户</span><span class="sep"></span><span>${ms.paused?'1 个暂停':'全部在线'}</span></div><div class="kpi-foot"><i class="green" style="width:${ms.tenants?Math.round((ms.active||0)/ms.tenants*100):0}%"></i></div></div>
-    <div class="kpi"><div class="kpi-top"><span class="kpi-label">推送通道</span><span class="kpi-icon purple"><svg class="ico"><use href="#i-bell"/></svg></span></div><div class="kpi-value"><b>${okChannels}</b><small>/ ${channelCount} 正常</small></div><div class="kpi-sub"><span>Bark ${ps.barkUsers||0}</span><span class="sep"></span><span>微信 ${ps.wechatUsers||0}</span><span class="sep"></span><span>企微 ${ps.wecomUsers||0}</span></div><div class="kpi-foot"><i class="green" style="width:${channelCount?Math.round(okChannels/channelCount*100):0}%"></i></div></div>
-    <div class="kpi"><div class="kpi-top"><span class="kpi-label">今日待办</span><span class="kpi-icon amber"><svg class="ico"><use href="#i-check-circle"/></svg></span></div><div class="kpi-value"><b>${todoTotal}</b><small>条</small></div><div class="kpi-sub"><span>${todoUp} 条即将到期</span><span class="sep"></span><span>${todoDue} 条待处理</span></div><div class="kpi-foot"><i class="amber" style="width:${todoTotal?Math.round(todoDue/todoTotal*100):0}%"></i></div></div>`;
+    <div class="kpi"><div class="kpi-top"><span class="kpi-label">推送通道</span><span class="kpi-icon purple"><svg class="ico"><use href="#i-bell"/></svg></span></div><div class="kpi-value"><b>${okChannels}</b><small>/ ${channelCount} 正常</small></div><div class="kpi-sub"><span>Bark ${ps.barkUsers||0}</span><span class="sep"></span><span>微信 ${ps.wechatUsers||0}</span><span class="sep"></span><span>企微 ${ps.wecomUsers||0}</span></div><div class="kpi-foot"><i class="green" style="width:${channelCount?Math.round(okChannels/channelCount*100):0}%"></i></div></div>`);
 
   STATE.dashHouse=hs;
   paintDashHouse();

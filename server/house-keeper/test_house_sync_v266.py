@@ -117,10 +117,20 @@ class HouseSyncV266Tests(unittest.TestCase):
         self.assertEqual(merged["price"], 1000)
         self.assertEqual(merged["houseUid"], first["houseUid"])
         self.assertTrue(merged.get("mergedDuplicate"))
-        # 旧页面拿着上一代 uid 来“新增同房号”也不能合并进新一代。
+        # 真新建（没有 base/revision）即使本机 uid 不同，也按“撞房号”合并，不算代际冲突。
+        merged_new = self.store.upsert_house(
+            house("1-501", price=800, uid="new-generation"), operator="C",
+            create_only=True, merge_duplicate=True)
+        self.assertEqual(merged_new["houseUid"], first["houseUid"])
+        self.assertEqual(merged_new["price"], 1000)
+        self.assertTrue(merged_new.get("mergedDuplicate"))
+        # 旧页面带 base/revision 来提交，才是真正的跨代编辑，必须拒绝。
+        stale = house("1-501", price=700, uid="old-generation")
+        stale["base"] = {"price": 1000}
+        stale["baseRevision"] = first["revision"]
         with self.assertRaises(hs.StaleHouse):
-            self.store.upsert_house(house("1-501", price=800, uid="old-generation"),
-                                    operator="A", create_only=True, merge_duplicate=True)
+            self.store.upsert_house(stale, operator="A",
+                                    create_only=True, merge_duplicate=True)
 
 
 if __name__ == "__main__":

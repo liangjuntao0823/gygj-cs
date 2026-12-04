@@ -53,14 +53,14 @@ function switchPushChannel(key){
 document.querySelectorAll('#push-tabs button').forEach(b=>b.onclick=()=>switchPushChannel(b.dataset.ch));
 function renderBarkUsers(users){
   const rows=users.flatMap((u,ui)=>{
-    const token=esc(u.userToken||'');const devs=u.devices||[];
-    const userCell=`<td rowspan="${Math.max(1,devs.length)}"><div class="room-cell"><span class="landlord-avatar" style="width:28px;height:28px">${esc((u.username||'?').slice(-1))}</span><span class="room-txt"><b>${esc(u.username||'未命名')}</b><span>${esc(u.tokenMasked||'')}</span></span></div><div style="margin-top:5px"><span class="tag ${u.enabled?'g':'r'}">${u.enabled?'总开关开':'总开关关'}</span> <span class="tag a">${roleName(u.role)}</span></div></td>`;
+    const token=esc(u.userToken||'');const devs=u.devices||[];const pushOn=(u.pushEnabled??u.enabled)!==false;
+    const userCell=`<td rowspan="${Math.max(1,devs.length)}"><div class="room-cell"><span class="landlord-avatar" style="width:28px;height:28px">${esc((u.username||'?').slice(-1))}</span><span class="room-txt"><b>${esc(u.username||'未命名')}</b><span>${esc(u.tokenMasked||'')}</span></span></div><div style="margin-top:5px"><span class="tag ${pushOn?'g':'r'}">${pushOn?'推送权限开':'推送权限关'}</span> <span class="tag a">${roleName(u.role)}</span></div></td>`;
     if(!devs.length)return [`<tr>${userCell}<td colspan="3" class="muted">未绑定 Bark 设备</td><td><button class="row-btn danger" onclick="removeBarkUser('${token}')">移除用户</button></td></tr>`];
     return devs.map((dv,di)=>{
       const last=dv.lastOkAt?new Date(dv.lastOkAt*1000).toLocaleString():'—';
       const err=dv.lastError?`<div class="subtitle" style="color:var(--red)">${esc(dv.lastError)}</div>`:'';
       return `<tr>${di===0?userCell:''}<td><div class="device-name">${esc(dv.name||'未命名设备')}</div><div class="subtitle">${esc(dv.platform||'—')} · ${esc(dv.deviceId||'')}</div></td>
-        <td><label class="chk" style="padding:3px 7px;margin:0;font-weight:600" title="关闭后这台设备的全部推送停止"><input type="checkbox" ${dv.enabled?'checked':''} onchange="toggleBarkDevice(${ui},${di},this.checked)">${dv.enabled?'设备开':'设备关'}</label>${dv.keyMasked?`<div class="subtitle">${esc(dv.keyMasked)}</div>`:''}</td>
+        <td><label class="chk" style="padding:3px 7px;margin:0;font-weight:600" title="${pushOn?'关闭后这台设备的全部推送停止':'用户推送权限已关闭，本设备暂不投递'}"><input type="checkbox" ${dv.enabled?'checked':''} onchange="toggleBarkDevice(${ui},${di},this.checked)">${pushOn?(dv.enabled?'设备开':'设备关'):'权限关'}</label>${dv.keyMasked?`<div class="subtitle">${esc(dv.keyMasked)}</div>`:''}</td>
         <td>${esc(last)}${err}</td>
         <td><div class="row-actions"><button class="row-btn" onclick="pushDeviceSettings(${ui},${di})">设备设置</button><button class="row-btn danger" onclick="removeBarkDevice('${token}','${esc(dv.deviceId||'')}')">移除</button>${di===0?`<button class="row-btn danger" onclick="removeBarkUser('${token}')">全部</button>`:''}</div></td></tr>`;
     });
@@ -112,7 +112,7 @@ async function loadWeCom(){
   STATE.wecom=d;
   if(!d.ok){$('wecom-status').innerHTML='<span class="muted">读取失败：'+esc(d.error||'未知错误')+'</span>';return}
   const s=d.settings||{},r=d.relay||{};
-  $('wecom-enabled').value=s.enabled?'1':'0';$('wecom-relay-url').value=s.relayUrl||'';
+  $('wecom-enabled').checked=!!s.enabled;$('wecom-relay-url').value=s.relayUrl||'';
   $('wecom-corpid').value='';$('wecom-corpid').placeholder=r.corpid_set?('已保存：'+(r.corpid||'****')):'企业ID';
   $('wecom-agentid').value=r.agentid||'';$('wecom-touser').value=r.touser||'';$('wecom-secret').value='';
   const relayTag=r.ok?`<span class="tag ${r.configured?'g':'a'}">${r.configured?'中继已配置':'中继未配置'}</span>`:`<span class="tag r">中继读取失败</span><span class="muted">${esc(r.message||r.error||'')}</span>`;
@@ -130,26 +130,36 @@ async function loadWeComQR(){
 function renderWeComUsers(users){
   $('wecom-users').querySelector('tbody').innerHTML=users.map((u,i)=>{
     const mods=WECOM_MODULES.map(([k,name])=>`<span class="tag ${u.modules&&u.modules[k]!==false?'g':'gray'}">${name}${u.modules&&u.modules[k]!==false?'✓':'✕'}</span>`).join(' ');
+    const pushOn=u.pushEnabled!==false;
     const st=u.lastError?`<span class="tag r">失败</span><div class="subtitle">${esc(u.lastError)}</div>`:(u.lastOkAt?`<span class="tag g">已联通</span><div class="subtitle">${esc(u.lastOkAt)}</div>`:(u.userId?'<span class="tag a">待测试</span>':'<span class="tag gray">未接入</span>'));
-    return `<tr><td><div class="room-cell"><span class="landlord-avatar" style="width:28px;height:28px">${esc((u.username||'?').slice(-1))}</span><span class="room-txt"><b>${esc(u.username||'未命名')}</b><span>${esc(u.tokenMasked||'')}</span></span></div></td><td>${u.userId?`<code>${esc(u.userId)}</code>`:'<span class="muted">未填写</span>'}</td><td><span class="tag ${u.enabled?'g':'gray'}">${u.enabled?'开':'关'}</span></td><td>${mods}</td><td>${st}</td><td><div class="row-actions"><button class="row-btn" onclick="wecomUserSettings(${i})">设置</button><button class="row-btn danger" onclick="removeWeComUser('${esc(u.userToken)}')">移除</button></div></td></tr>`;
+    return `<tr><td><div class="room-cell"><span class="landlord-avatar" style="width:28px;height:28px">${esc((u.username||'?').slice(-1))}</span><span class="room-txt"><b>${esc(u.username||'未命名')}</b><span>${esc(u.tokenMasked||'')}</span></span></div></td><td>${u.userId?`<code>${esc(u.userId)}</code>`:'<span class="muted">未填写</span>'}</td><td><label class="chk" style="padding:3px 7px;margin:0;font-weight:600" title="${pushOn?'关闭后该用户的企业微信推送停止':'用户推送权限已关闭，本通道暂不投递'}"><input type="checkbox" ${u.enabled?'checked':''} onchange="toggleWeComUser('${esc(u.userToken)}',this.checked)">${pushOn?(u.enabled?'开':'关'):'权限关'}</label></td><td>${mods}</td><td>${st}</td><td><div class="row-actions"><button class="row-btn" onclick="wecomUserSettings(${i})">设置</button><button class="row-btn danger" onclick="removeWeComUser('${esc(u.userToken)}')">移除</button></div></td></tr>`;
   }).join('')||'<tr><td colspan="6"><div class="empty"><svg class="ico"><use href="#i-building"/></svg><div>暂无接入用户</div></div></td></tr>';
+}
+async function toggleWeComUser(token,checked){
+  const list=(STATE.wecom&&STATE.wecom.users)||[];
+  const u=list.find(x=>String(x.userToken)===String(token));
+  if(!u){loadWeCom();return}
+  const r=await api('/admin/api/push/wecom/users/'+encodeURIComponent(token),{method:'POST',body:JSON.stringify({userId:u.userId||'',enabled:!!checked,modules:u.modules||{}})});
+  if(r.ok){toast(checked?'企业微信推送已开启':'企业微信推送已关闭');loadWeCom();loadPush()}
+  else{toast('失败：'+(r.message||r.error||'未知错误'),true);loadWeCom()}
 }
 function wecomUserSettings(i){
   const u=(STATE.wecom&&STATE.wecom.users||[])[i];if(!u)return;
   openModal(`<h3>${esc(u.username||'未命名')} · 企业微信接入</h3>
     <div class="field"><label>企业微信 UserID</label><input id="wu-userid" value="${esc(u.userId||'')}" placeholder="企业微信通讯录里的成员账号"></div>
-    <div class="field"><label>通道开关</label><select id="wu-enabled"><option value="1" ${u.enabled?'selected':''}>开启</option><option value="0" ${!u.enabled?'selected':''}>关闭</option></select></div>
+    <div class="field"><label>通道开关</label><label class="chk"><input type="checkbox" id="wu-enabled" ${u.enabled?'checked':''}> 开启企业微信推送</label></div>
     <div class="field"><label>接收板块</label>${wecomChkBoxes('wu-mod',u.modules)}</div>
+    ${u.pushEnabled===false?'<p class="subtitle" style="color:var(--red)">该用户的推送权限已关闭：企业微信通道即使开启也不会投递，请先到「用户与权限」开启推送权限。</p>':''}
     <p class="subtitle">保存后请在通道顶部点「测试（仅管理员）」；后台测试不会发给普通用户。</p>
     <div class="row"><button class="btn primary" id="m-ok">保存</button><button class="btn ghost" onclick="closeModal()">取消</button></div>`,
     async()=>{
-      const r=await api('/admin/api/push/wecom/users/'+encodeURIComponent(u.userToken),{method:'POST',body:JSON.stringify({userId:$('wu-userid').value.trim(),enabled:$('wu-enabled').value==='1',modules:readWeComChecks('wu-mod')})});
+      const r=await api('/admin/api/push/wecom/users/'+encodeURIComponent(u.userToken),{method:'POST',body:JSON.stringify({userId:$('wu-userid').value.trim(),enabled:$('wu-enabled').checked,modules:readWeComChecks('wu-mod')})});
       closeModal();if(r.ok){toast('企业微信接入已保存');loadWeCom();loadPush()}else toast('失败：'+(r.message||r.error||'未知错误'),true);
     });
 }
 async function saveWeCom(){
   const relay={corpid:$('wecom-corpid').value.trim(),agentid:$('wecom-agentid').value.trim(),secret:$('wecom-secret').value.trim(),touser:$('wecom-touser').value.trim()};
-  const body={enabled:$('wecom-enabled').value==='1',relayUrl:$('wecom-relay-url').value.trim()};
+  const body={enabled:$('wecom-enabled').checked,relayUrl:$('wecom-relay-url').value.trim()};
   if(Object.values(relay).some(v=>v))body.relay=relay;
   const r=await api('/admin/api/push/wecom',{method:'POST',body:JSON.stringify(body)});
   if(r.ok){toast('企业微信配置已保存');loadWeCom()}else toast('保存失败：'+(r.message||r.error||'未知错误'),true);
@@ -200,17 +210,19 @@ $('push-send-user').onchange=fillSendDevices;
 /* ---------- 用户推送设置 ---------- */
 function pushUserSettings(ui){
   const u=STATE.push.users[ui];if(!u)return;
+  const pushEnabled=u.pushEnabled??u.enabled;
   const wechatState=u.wechat?.configured?`已配置${u.wechat?.enabled?' · 开':' · 关'}`:'未配置';
   const wecomState=u.wecom?.userId?`已绑定${u.wecom?.enabled?' · 开':' · 关'}`:'未绑定';
-  openModal(`<h3>${esc(u.username||'未命名用户')} · Bark 推送</h3>
-    <div class="field"><label>该用户是否接收 Bark 推送</label><select id="pu-enabled"><option value="1" ${u.enabled?'selected':''}>开启</option><option value="0" ${!u.enabled?'selected':''}>关闭</option></select></div>
-    <div class="field"><label>Bark 板块开关</label>${chkBoxes('pu-mod',u.modules,u.houseAccess?[]:['house'])}</div>
-    <p class="subtitle">这个开关只控制 Bark，不影响微信/企微。关闭后，该用户名下所有 Bark 设备都收不到对应板块。</p>
-    <div class="hint-box">当前通道：Bark ${u.bark?.configured?'已配置':'未配置'} · 微信 ${esc(wechatState)} · 企微 ${esc(wecomState)}。<br>微信、企微是独立副本通道，要在「推送通道」里分别开关。</div>
+  openModal(`<h3>${esc(u.username||'未命名用户')} · 推送权限</h3>
+    <div class="field"><label>该用户是否有推送权限</label><select id="pu-enabled"><option value="1" ${pushEnabled?'selected':''}>开启</option><option value="0" ${!pushEnabled?'selected':''}>关闭</option></select></div>
+    <p class="subtitle">关闭后，该用户在 Bark、微信公众号、企业微信三个通道全部断开，推送中心不再向其投递任何消息；重新开启后按各通道自己的开关恢复。默认开启。</p>
+    <div class="field"><label>Bark 板块开关（仅影响 Bark）</label>${chkBoxes('pu-mod',u.modules,u.houseAccess?[]:['house'])}</div>
+    <p class="subtitle">Bark 的板块开关只影响 Bark；微信、企微的板块开关在「推送通道」里分别设置。</p>
+    <div class="hint-box">当前通道：Bark ${u.bark?.configured?'已配置':(u.bark?.enabled===false?'已关闭':'未配置')} · 微信 ${esc(wechatState)} · 企微 ${esc(wecomState)}。<br>用户推送权限关闭时，三个通道都会停止；只关某个通道请到「推送通道」。</div>
     <div class="row"><button class="btn primary" id="m-ok">保存</button><button class="btn ghost" onclick="closeModal()">取消</button></div>`,
     async()=>{
       const r=await api(`/admin/api/push/users/${encodeURIComponent(u.userToken)}/prefs`,{method:'POST',body:JSON.stringify({enabled:$('pu-enabled').value==='1',modules:readChecks('pu-mod')})});
-      closeModal();if(r.ok){toast('推送设置已保存');loadPush()}else toast('失败：'+(r.detail||r.error),true);
+      closeModal();if(r.ok){toast('推送权限已保存');loadPush()}else toast('失败：'+(r.detail||r.error),true);
     });
 }
 function pushUserSettingsById(i){pushUserSettings(i)}

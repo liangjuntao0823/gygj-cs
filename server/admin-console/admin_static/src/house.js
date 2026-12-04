@@ -343,9 +343,11 @@ function renderUsers(){
   const rows=all.map(({u,i,hu})=>{
     const devices=(u.devices||[]).length;
     const ch=[];
-    if(u.bark?.configured)ch.push({key:'bark',label:`Bark ${u.enabled?'开':'关'}`,on:!!u.enabled});
-    if(u.wechat?.configured||u.wechat?.enabled)ch.push({key:'wechat',label:`微信 ${u.wechat?.enabled?'开':'关'}`,on:!!u.wechat?.enabled});
-    if(u.wecom?.userId)ch.push({key:'wecom',label:`企微 ${u.wecom?.enabled?'开':'关'}`,on:!!u.wecom?.enabled});
+    const pushEnabled=u.pushEnabled??u.enabled;
+    ch.push({key:'push',label:`推送权限 ${pushEnabled?'开':'关'}`,on:!!pushEnabled});
+    if(u.bark?.configured)ch.push({key:'bark',label:`Bark ${u.bark?.enabled?'开':'关'}`,on:!!pushEnabled&&!!u.bark?.enabled});
+    if(u.wechat?.configured||u.wechat?.enabled)ch.push({key:'wechat',label:`微信 ${u.wechat?.enabled?'开':'关'}`,on:!!pushEnabled&&!!u.wechat?.enabled});
+    if(u.wecom?.userId)ch.push({key:'wecom',label:`企微 ${u.wecom?.enabled?'开':'关'}`,on:!!pushEnabled&&!!u.wecom?.enabled});
     const access=hu?hu.houseAccess:u.houseAccess;
     const roleSel=`<select id="user-role-${i}" style="width:104px;height:30px;font-size:10.5px">${roleOptions(u.role)}</select>`;
     return `<tr>

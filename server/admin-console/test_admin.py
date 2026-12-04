@@ -692,6 +692,16 @@ class PushAdminOnlyTests(unittest.TestCase):
         self.assertEqual(pc.test_template({"key": "meter:low", "channel": "sms"})["error"],
                          "bad_channel")
 
+    def test_set_user_writes_push_permission_not_bark_switch(self):
+        hub, pc = self._build()
+        calls = []
+        hub.set_prefs = lambda token, **kw: (calls.append((token, kw)) or ({"ok": True}, None))
+        res = pc.set_user("hub-normal", push_enabled=False)
+        self.assertTrue(res["ok"])
+        self.assertEqual(calls[0][0], "hub-normal")
+        self.assertIs(calls[0][1].get("push_enabled"), False)
+        self.assertNotIn("enabled", calls[0][1])
+
 
 class MeterDetailRoomTests(unittest.TestCase):
     """b64：后台电表明细的自动房号、最后抄表时间和手动改房号。"""

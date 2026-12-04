@@ -876,6 +876,28 @@ class TestDualChannelModules(unittest.TestCase):
         self.assertTrue(wecom["configured"])
         self.assertTrue(wecom["enabled"])
 
+    def test_push_permission_closes_all_channels(self):
+        """用户级推送权限关闭后，Bark/微信/企微全部停止；重新开启后恢复。"""
+        self.hub.set_prefs(self.token, push_enabled=False)
+        status = self.hub.channels_status(self.token)
+        self.assertFalse(status["pushEnabled"])
+        for ch in status["channels"]:
+            self.assertEqual(ch["state"], "gray")
+            self.assertIn("推送权限", ch["reason"])
+        r = self.hub.dispatch(self.token, "meter", "low", "权限关闭",
+                              "三通道都不应发送", channels=["bark", "wechat", "wecom"])
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["reason"], "push_disabled")
+        self.assertEqual(self.sender.calls, [])
+        self.assertEqual(self.wx_calls, [])
+        self.hub.set_prefs(self.token, push_enabled=True)
+        self.assertTrue(self.hub.channels_status(self.token)["pushEnabled"])
+
+    def test_push_permission_defaults_on(self):
+        """旧档案没有 pushEnabled 时默认开启，不能因升级断掉推送。"""
+        status = self.hub.channels_status(self.token)
+        self.assertTrue(status["pushEnabled"])
+
     def test_channel_configured_requires_credentials(self):
         """b62：渠道开关打开但关键参数为空，不算已配置，板块开关应保持不可用。"""
         self.hub.set_wechat(self.token, {"enabled": True, "providers": {
@@ -1044,6 +1066,9 @@ class TestWeComChannel(unittest.TestCase):
         self.assertTrue(me["wecom"]["globalEnabled"])
         self.assertTrue(me["wecom"]["modules"]["house"])
         self.assertNotIn("secret", str(me["wecom"]).lower())
+        self.assertTrue(self.hub.get_wecom(self.t1)["pushEnabled"])
+        self.hub.set_prefs(self.t1, push_enabled=False)
+        self.assertFalse(self.hub.get_wecom(self.t1)["pushEnabled"])
         self.hub.set_admin_settings({"wecom": {
             "followQrData": "data:image/png;base64,AAAA",
             "followQrUpdatedAt": "2026-11-30 18:00:00"}})
