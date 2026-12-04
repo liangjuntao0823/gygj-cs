@@ -1947,12 +1947,11 @@ final class HouseAutoSyncCoordinator: ObservableObject {
                         userInfo: ["reason": "有 \(max(result.mediaFailed, result.detailFailed)) 套房没同步完，请点刷新重试"])
                 }
             } catch {
-                // 只有本轮确实开始同步房源时才打扰用户；纯网络抖动下的空轮询不挂横幅。
-                if self.syncedTotal > 0 {
-                    NotificationCenter.default.post(
-                        name: .houseAutoSyncInterrupted, object: nil,
-                        userInfo: ["reason": "自动同步失败：\(error.localizedDescription)"])
-                }
+                // 自动同步失败就挂黄色提示，哪怕本轮还没拿到房号也要让用户知道没同步成功；
+                // 空轮询成功时不会走这里，不会每 60 秒打扰。
+                NotificationCenter.default.post(
+                    name: .houseAutoSyncInterrupted, object: nil,
+                    userInfo: ["reason": "自动同步失败：\(error.localizedDescription)"])
             }
             // 下行同步已结束：先收起黄色进度条，再慢慢补传本机待上传；
             // 否则成功绿条出现后，黄色“正在自动同步 100%”还会挂到补传结束。
