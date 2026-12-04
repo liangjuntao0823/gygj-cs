@@ -155,14 +155,13 @@ def deliver_pending(store: Any, hub: Any) -> None:
                 res = hub.dispatch(
                     target, "house", item["action"], item["title"], item["body"],
                     data=public_data,
-                    exclude_device_id=item["originDeviceId"],
-                    exclude_source_device_id=item["originDeviceId"],
                     idem_key=f"house:{event_key}")
             else:
+                # v1.2：房源变更一律广播给所有接入房源板块的用户（含编辑者本人），
+                # 不再按 originDeviceId 排除编辑设备；App 成功路径也不再发本地通知，
+                # 避免编辑者收不到远程推送或本机/远程只响一边。
                 res = hub.broadcast(
                     "house", item["action"], item["title"], item["body"],
-                    exclude_device_id=item["originDeviceId"],
-                    exclude_source_device_id=item["originDeviceId"],
                     data=public_data,
                     idem_key=f"house:{event_key}")
 

@@ -53,6 +53,8 @@ struct HouseListView: View {
     @State private var showTaskCenter = false
     /// v2.16：订阅卡片进度条——正在上传/同步的那套临时置顶，让高楼层的房源不用下滑才看到进度
     @ObservedObject private var syncProgress = HouseSyncProgress.shared
+    /// v1.2：自动同步的逐套进度；只读，驱动黄色横幅文案。
+    @ObservedObject private var autoSync = HouseAutoSyncCoordinator.shared
     // v2.41：快捷指令深链 → 唤起新增房源并自动解析剪贴板
     @ObservedObject private var houseImportIntent = HouseImportIntent.shared
     @State private var autoImportNext = false
@@ -112,6 +114,10 @@ struct HouseListView: View {
     @State private var suppressNextRefreshTap = false
     /// v2.50：云端有更新 → 顶栏常驻横幅，只有手动点 ✕ 才收起（此前 toast 不到 1 秒就消失，容易错过）
     @State private var cloudUpdateBannerVisible = false
+    /// v1.2：自动同步失败/暂停时的黄色横幅文案；空 = 普通“检测到服务器有更新”。
+    @State private var autoSyncFailureText = ""
+    /// v1.2：自动同步进度横幅允许用户临时收起；新一轮同步开始自动重置。
+    @State private var autoSyncProgressDismissed = false
     /// b55：自动同步成功后顶栏横幅；点一下直接进任务中心看「新增了哪套、哪个字段 800→900」。
     @State private var autoSyncBannerVisible = false
     @State private var autoSyncBannerTaskID: UUID?
@@ -596,9 +602,26 @@ struct HouseListView: View {
             if let id = note.userInfo?["taskID"] as? UUID { autoSyncBannerTaskID = id }
             autoSyncBannerDetail = (note.userInfo?["detail"] as? String)
                 ?? UserDefaults.standard.string(forKey: HouseAutoSyncNotice.bannerDetailKey) ?? ""
+            autoSyncFailureText = ""
             withAnimation(.easeInOut(duration: 0.18)) {
                 cloudUpdateBannerVisible = false
                 autoSyncBannerVisible = true
+            }
+        }
+        // v1.2：自动同步失败/暂停/冲突才挂黄色横幅，让用户手动刷新处理。
+        .onReceive(NotificationCenter.default.publisher(for: .houseAutoSyncInterrupted)) { note in
+            autoSyncFailureText = (note.userInfo?["reason"] as? String)
+                ?? "自动同步没完成，请点左上角刷新重试"
+            withAnimation(.easeInOut(duration: 0.18)) {
+                autoSyncBannerVisible = false
+                cloudUpdateBannerVisible = true
+            }
+        }
+        // 新一轮自动同步开始时，允许进度横幅重新出现。
+        .onChange(of: autoSync.isSyncing) { _, running in
+            if running {
+                autoSyncProgressDismissed = false
+                autoSyncFailureText = ""
             }
         }
     }
@@ -656,6 +679,7 @@ struct HouseListView: View {
     /// 与 onAppear 实时检测并发时重复提示；有变化才提示、无变化静默。
     private func showCloudChangeHint() {
         // v2.50：不再用 1 秒就消失的 toast——有变化就常驻顶栏横幅，用户手动关或同步成功后自动收起
+        autoSyncFailureText = ""
         if !cloudUpdateBannerVisible {
             withAnimation(.easeInOut(duration: 0.18)) { cloudUpdateBannerVisible = true }
         }
@@ -1429,7 +1453,9 @@ struct HouseListView: View {
         house.lastUpdatedAt = Date()
         try? HouseRepository.shared.save()
         LocalHouseLedger.save(house)
-        let ev = HouseLedgerStore.append(
+        // v1.2：服务器模式由服务端 upsert 同事务写一条「切换状态」账本；
+        // 本机再预写一条会出现“切换状态 + 编辑保存”两条重复记录。离线模式仍写本机。
+        let ev: HouseLedgerEvent? = HouseServerMode.ready ? nil : HouseLedgerStore.append(
             roomKey: roomKey,
             action: "切换状态",
             fieldChanges: [HouseLedgerFieldChange(field: "状态", oldValue: oldStatus.label, newValue: newStatus.label)],
@@ -1460,43 +1486,36 @@ struct HouseListView: View {
                     price: house.price, password: house.password,
                     remark: house.remark,
                     statusRaw: oldStatus == .rented ? "rented" : "available"),
-                added: [], removed: [], ledgerEventIds: [ev.id],
+                added: [], removed: [], ledgerEventIds: ev.map { [$0.id] } ?? [],
                 stashID: nil),
             subject: "\(house.layout) · \(house.price)元 · \(house.landlord)",
             detail: statusDetail,
             source: "本机房源状态")
         do {
             _ = try await HouseRepository.shared.push(house, changedFields: ["status"])
-            let ledger = await HouseLedgerStore.syncPending(
-                roomKey: roomKey, existingTaskID: taskID, reportProgress: false)
             isUpdatingStatus = false
-            if !ledger.success {
-                SyncTaskCenter.shared.finish(
-                    id: taskID, success: false,
-                    failure: "状态已保存，账本没传完，点重试继续",
-                    result: "本机已保存；服务器账本未更新")
-                return
-            }
             SyncTaskCenter.shared.finish(
                 id: taskID, success: true,
                 note: "已保存到服务器", result: statusDetail)
             BackupLogStore.log(category: "房源", action: "修改房源", result: "成功",
                                detail: statusDetail, room: roomKey, cloud: true)
-            HouseActionNotifier.shared.send(
-                key: "status.\(roomKey)",
-                title: "状态已同步",
-                body: "\(house.displayRoomNo) 已改为\(newStatus.label)，服务器已更新")
         } catch {
             isUpdatingStatus = false
             SyncTaskCenter.shared.finish(
                 id: taskID, success: false,
                 failure: "状态没同步上：\(error.localizedDescription)，点重试继续",
                 result: "本机已保存；服务器未更新")
-            HouseActionNotifier.shared.send(
+            // 断网才挂自动补传，避免业务冲突/403 被反复重试。
+            if HouseActionNotifier.isConnectivityFailure(error) {
+                HouseRepository.shared.markPending(
+                    roomKey, action: "切换状态", detail: statusDetail,
+                    changedFields: ["status"])
+            }
+            HouseActionNotifier.shared.sendOfflineFailureIfNeeded(
+                error: error,
                 key: "statusfail.\(roomKey)",
-                title: "状态同步失败",
-                body: "\(house.displayRoomNo) 已改本机，服务器没同步上：\(error.localizedDescription)",
-                silent: true)
+                title: "状态已存本机，联网后补传",
+                body: "\(house.displayRoomNo) 当前无网络，联网后会自动补传服务器")
         }
     }
 
@@ -1518,12 +1537,7 @@ struct HouseListView: View {
                         BackupLogStore.log(category: "房源", action: action, result: "成功",
                                            detail: changeText, room: roomKey, cloud: true)
                     }
-                    await MainActor.run {
-                        HouseActionNotifier.shared.send(
-                            key: "status.\(roomKey)",
-                            title: "状态已同步",
-                            body: "\(roomNo) 已改为\(house.status.label)，服务器已更新")
-                    }
+                    // v1.2：成功不再发本地通知，服务端广播覆盖所有接入用户。
                 } catch {
                     BackupLogStore.log(category: "房源", action: action, result: "待同步",
                                        detail: "\(changeText)；服务器更新失败，已存本机待补传（\(error.localizedDescription)）",
@@ -1532,11 +1546,11 @@ struct HouseListView: View {
                         HouseRepository.shared.markPending(roomKey, action: action,
                                                             detail: changeText,
                                                             changedFields: ["status"])
-                        HouseActionNotifier.shared.send(
+                        HouseActionNotifier.shared.sendOfflineFailureIfNeeded(
+                            error: error,
                             key: "statusfail.\(roomKey)",
-                            title: "状态同步失败",
-                            body: "\(roomNo) 已改本机，服务器没同步上：\(error.localizedDescription)",
-                            silent: true)
+                            title: "状态已存本机，联网后补传",
+                            body: "\(roomNo) 当前无网络，联网后会自动补传服务器")
                     }
                 }
             }
@@ -1545,22 +1559,47 @@ struct HouseListView: View {
         // 非服务器模式仅本机落库，不上传服务器
     }
 
+    /// v1.2：有真实房源在同步时才显示进度条；60 秒空轮询 total=0，不打扰。
+    private var autoSyncProgressVisible: Bool {
+        autoSync.isSyncing && autoSync.syncedTotal > 0 && !autoSyncProgressDismissed
+    }
+
+    private var cloudUpdateBannerTitle: String {
+        if autoSyncProgressVisible {
+            return "正在自动同步 \(autoSync.currentRoom) \(autoSync.progressPercent)%"
+        }
+        return autoSyncFailureText.isEmpty ? "检测到服务器有更新" : "自动同步未完成"
+    }
+
+    private var cloudUpdateBannerSubtitle: String {
+        if autoSyncProgressVisible { return "同步完成后自动收起" }
+        return autoSyncFailureText.isEmpty ? "点左上角刷新按钮同步" : autoSyncFailureText
+    }
+
     /// v2.50：云端有更新横幅——常驻顶栏，只有点右侧 ✕ 才收起；同步成功后自动收起。
     @ViewBuilder
     private var cloudUpdateBanner: some View {
         Group {
-            if cloudUpdateBannerVisible {
+            if cloudUpdateBannerVisible || autoSyncProgressVisible {
                 HStack(spacing: 8) {
-                    Image(systemName: "icloud.and.arrow.down").font(.footnote)
+                    if autoSyncProgressVisible {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "icloud.and.arrow.down").font(.footnote)
+                    }
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("检测到服务器有更新")
+                        Text(cloudUpdateBannerTitle)
                             .font(.footnote.weight(.semibold))
-                        Text("点左上角刷新按钮同步")
+                        Text(cloudUpdateBannerSubtitle)
                             .font(.caption2).opacity(0.85)
                     }
                     Spacer(minLength: 0)
                     Button {
-                        withAnimation(.easeInOut(duration: 0.18)) { cloudUpdateBannerVisible = false }
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            cloudUpdateBannerVisible = false
+                            autoSyncProgressDismissed = true
+                        }
+                        autoSyncFailureText = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.footnote)
@@ -1788,12 +1827,15 @@ struct HouseListView: View {
             house.status = .rented
             house.lastUpdatedAt = Date()
             // v2.45：批量已租逐房写账本
-            HouseLedgerStore.append(
-                roomKey: house.mediaRoomKey,
-                action: "批量标记已租",
-                detail: "状态：\(HouseStatus.available.label) → \(HouseStatus.rented.label)",
-                fieldChanges: [HouseLedgerFieldChange(field: "状态", oldValue: HouseStatus.available.label, newValue: HouseStatus.rented.label)],
-                writeOpLog: false)
+            // v1.2：服务器模式由服务端 upsert 同事务写「切换状态」，本机不再预写，避免两条重复。
+            if !HouseServerMode.ready {
+                HouseLedgerStore.append(
+                    roomKey: house.mediaRoomKey,
+                    action: "批量标记已租",
+                    detail: "状态：\(HouseStatus.available.label) → \(HouseStatus.rented.label)",
+                    fieldChanges: [HouseLedgerFieldChange(field: "状态", oldValue: HouseStatus.available.label, newValue: HouseStatus.rented.label)],
+                    writeOpLog: false)
+            }
             rentedHouses.append(house)
             changed += 1
         }
@@ -1803,8 +1845,7 @@ struct HouseListView: View {
         if HouseServerMode.ready, !rentedHouses.isEmpty {
             let toPush = rentedHouses
             Task {
-                var okRooms: [String] = []
-                var failRooms: [String] = []
+                var offlineFailRooms: [String] = []
                 for house in toPush {
                     let roomKey = house.mediaRoomKey
                     let roomNo = house.displayRoomNo
@@ -1813,7 +1854,6 @@ struct HouseListView: View {
                         BackupLogStore.log(category: "房源", action: "批量标记已租", result: "成功",
                                            detail: "状态：\(HouseStatus.available.label) → \(HouseStatus.rented.label)",
                                            room: roomKey, cloud: true)
-                        okRooms.append(roomNo)
                     } catch {
                         BackupLogStore.log(category: "房源", action: "批量标记已租", result: "失败",
                                            detail: "服务器更新失败：\(error.localizedDescription)",
@@ -1822,20 +1862,17 @@ struct HouseListView: View {
                             HouseRepository.shared.markPending(roomKey, action: "批量标记已租",
                                                               detail: "状态：\(HouseStatus.available.label) → \(HouseStatus.rented.label)")
                         }
-                        failRooms.append(roomNo)
+                        if HouseActionNotifier.isConnectivityFailure(error) {
+                            offlineFailRooms.append(roomNo)
+                        }
                     }
                 }
-                await MainActor.run {
-                    if failRooms.isEmpty {
+                if !offlineFailRooms.isEmpty {
+                    await MainActor.run {
                         HouseActionNotifier.shared.send(
-                            key: "batch.rented",
-                            title: "批量改已租完成",
-                            body: "\(okRooms.count) 套已改为已租，服务器同步 \(okRooms.count)/\(okRooms.count)")
-                    } else {
-                        HouseActionNotifier.shared.send(
-                            key: "batch.rented",
-                            title: "部分房源没传上",
-                            body: "\(okRooms.count) 套同步成功，\(failRooms.count) 套失败（\(failRooms.joined(separator: "、"))），联网后自动重试",
+                            key: "batch.rented.offline",
+                            title: "批量改已租已存本机",
+                            body: "\(offlineFailRooms.count) 套因无网络未上传（\(offlineFailRooms.joined(separator: "、"))），联网后自动补传",
                             silent: true)
                     }
                 }

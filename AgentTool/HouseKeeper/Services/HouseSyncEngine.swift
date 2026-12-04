@@ -1432,11 +1432,6 @@ final class HouseSyncEngine: ObservableObject {
             BackupLogStore.log(category: "房源", action: "字段冲突", result: "冲突",
                                detail: lines.isEmpty ? error.message : lines,
                                room: newRoomKey, cloud: true)
-            HouseActionNotifier.shared.send(
-                key: "fieldconflict.\(newRoomKey)",
-                title: "有字段被其他设备改过",
-                body: "\(newRoomKey) 本次未上传：\(lines.isEmpty ? "同字段冲突" : lines)",
-                silent: true)
             // 冲突落盘：在用户选“仍然覆盖”或“放弃本机”之前，自动同步必须跳过这套房；
             // 不能只 clearPending 后让下一次拉取把服务器值静默盖掉本机内容。
             HouseConflictStore.save(roomKey: newRoomKey, houseUid: houseUid,
@@ -1502,11 +1497,6 @@ final class HouseSyncEngine: ObservableObject {
             let summary = remote.mergeSummary ?? "同房号已存在，服务器保留原字段，媒体已并集"
             BackupLogStore.log(category: "房源", action: "同房号合并", result: "成功",
                                detail: summary, room: newRoomKey, cloud: true)
-            HouseActionNotifier.shared.send(
-                key: "mergeduplicate.\(newRoomKey)",
-                title: "同房号已自动合并",
-                body: "\(newRoomKey)：\(summary)",
-                silent: true)
         }
         return remote
     }
@@ -1868,6 +1858,16 @@ final class HouseAutoSyncCoordinator: ObservableObject {
     private var timer: Timer?
     private var running = false
     private var pendingSSE = false
+    /// v1.2：自动同步进行中给列表页的实时进度。只有真正有房要同步时 total 才会 >0，
+    /// 每 60 秒空轮询不会弹横幅。
+    @Published private(set) var isSyncing = false
+    @Published private(set) var currentRoom = ""
+    @Published private(set) var syncedDone = 0
+    @Published private(set) var syncedTotal = 0
+    var progressPercent: Int {
+        guard syncedTotal > 0 else { return 0 }
+        return min(100, max(0, Int(Double(syncedDone) / Double(syncedTotal) * 100)))
+    }
     private var eventDebounce: Task<Void, Never>?
     /// 温和补传：一轮最多 3 套；失败退避 1/2/5/15 分钟，成功即复位。
     private var autoUploadBackoff: TimeInterval = 0
@@ -1908,9 +1908,14 @@ final class HouseAutoSyncCoordinator: ObservableObject {
         guard !SyncTaskCenter.shared.hasPausedAutoSync() else { return }
         guard !HouseSyncEngine.shared.busy else { pendingSSE = true; return }
         running = true
+        isSyncing = true
+        currentRoom = ""
+        syncedDone = 0
+        syncedTotal = 0
         Task { @MainActor in
             defer {
                 self.running = false
+                self.isSyncing = false
                 if self.pendingSSE {
                     self.pendingSSE = false
                     // 给上一轮落库留一点时间，再补一次增量
@@ -1921,10 +1926,38 @@ final class HouseAutoSyncCoordinator: ObservableObject {
                 }
             }
             do {
-                _ = try await HouseRepository.shared.autoPull()
+                let result = try await HouseRepository.shared.autoPull { [weak self] done, total, roomKey in
+                    guard let self else { return }
+                    self.syncedDone = done
+                    self.syncedTotal = total
+                    self.currentRoom = roomKey
+                }
+                // 失败/暂停才让列表页挂黄色横幅；成功由 autoPull 自己发绿色横幅。
+                if result.paused {
+                    NotificationCenter.default.post(
+                        name: .houseAutoSyncInterrupted, object: nil,
+                        userInfo: ["reason": "自动同步已暂停，请点左上角刷新继续"])
+                } else if result.conflictCount > 0 {
+                    NotificationCenter.default.post(
+                        name: .houseAutoSyncInterrupted, object: nil,
+                        userInfo: ["reason": "有 \(result.conflictCount) 套房字段冲突，请手动处理"])
+                } else if result.mediaFailed > 0 || result.detailFailed > 0 {
+                    NotificationCenter.default.post(
+                        name: .houseAutoSyncInterrupted, object: nil,
+                        userInfo: ["reason": "有 \(max(result.mediaFailed, result.detailFailed)) 套房没同步完，请点刷新重试"])
+                }
             } catch {
-                // 自动同步失败不打扰用户；任务中心/下次手动刷新继续兜底。
+                // 只有本轮确实开始同步房源时才打扰用户；纯网络抖动下的空轮询不挂横幅。
+                if self.syncedTotal > 0 {
+                    NotificationCenter.default.post(
+                        name: .houseAutoSyncInterrupted, object: nil,
+                        userInfo: ["reason": "自动同步失败：\(error.localizedDescription)"])
+                }
             }
+            // 下行同步已结束：先收起黄色进度条，再慢慢补传本机待上传；
+            // 否则成功绿条出现后，黄色“正在自动同步 100%”还会挂到补传结束。
+            self.isSyncing = false
+            self.currentRoom = ""
             await self.autoFlushPendingIfNeeded()
         }
     }

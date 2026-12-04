@@ -912,12 +912,7 @@ struct HouseBatchImportView: View {
             BackupLogStore.log(category: "房源", action: flowTitle, result: summary.cloudFailed == 0 ? "成功" : "部分失败",
                               detail: resultText(summary).replacingOccurrences(of: "\n", with: "；"), cloud: true)
             showSummary = true
-            // v2.44：批量导入完成系统通知
-            HouseActionNotifier.shared.send(
-                key: "batchimport.\(flowTitle)",
-                title: "批量导入完成",
-                body: "成功 \(summary.created) 套，云端失败 \(summary.cloudFailed) 套" + (summary.skippedDuplicate > 0 ? "，跳过重复 \(summary.skippedDuplicate) 套" : "")
-            )
+            // v1.2：批量导入成功不再发本地通知；服务端逐套广播给所有接入房源板块的用户。
             NotificationCenter.default.post(name: HouseListView.houseStoreChanged, object: nil)
         }
     }

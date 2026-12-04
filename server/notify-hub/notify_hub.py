@@ -1857,10 +1857,9 @@ class HubRuntime:
                   level: str | None = None, subtitle: str = "",
                   exclude_source_device_id: str = "",
                   idem_key: str | None = None) -> dict[str, Any]:
-        """房源板块广播：投给所有 enabled、模块未禁用、有设备的用户名下设备；
-        exclude_device_id 为发起本次修改的设备，exclude_source_device_id 为 App 的本机安装标识；
-        两者任一命中都跳过该设备（本机走本地通知，其他设备走 Bark）。
-        改一条推一条，不做合并。"""
+        """房源板块广播：投给所有 enabled、模块未禁用、有设备的用户名下设备。
+        v1.2 起房源变更默认不排除编辑者设备；编辑者本人也走远程推送，
+        只有其断网/上传失败时 App 才补一条本地通知。改一条推一条，不做合并。"""
         module = str(module or "house")[:32]
         event_type = str(event_type or "change")[:32]
         title = str(title or "通知")[:120]

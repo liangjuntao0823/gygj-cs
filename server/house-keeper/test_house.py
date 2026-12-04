@@ -459,6 +459,16 @@ class HouseStoreTests(unittest.TestCase):
         doc = self.store.import_house(payload)
         self.assertEqual(len(doc["media"]), 1)
 
+    def test_status_only_update_records_switch_action_once(self):
+        """v1.2：只改状态时服务端只落一条「切换状态」，不再要客户端预写一条。"""
+        self.store.upsert_house(make_house(), operator="康(iPhone)")
+        self.store.upsert_house(make_house(status="rented"), operator="康(iPhone)",
+                                expected_revision=1)
+        led = self.store.ledger("1-2059")
+        self.assertEqual([e["action"] for e in led], ["切换状态", "新增房源"])
+        self.assertEqual(sum(1 for e in led if e["action"] == "切换状态"), 1)
+        self.assertEqual(len(led), 2)
+
     def test_append_ledger_event_writes_and_dedupes(self):
         self.store.upsert_house(make_house(), operator="涛(iPhone)")
         before_outbox = len(self.store.pending_outbox())

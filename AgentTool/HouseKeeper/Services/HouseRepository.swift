@@ -12,6 +12,8 @@ import SwiftData
 /// b55：自动同步成功横幅。房源页收到通知后挂横幅，点一下进任务中心看具体新增/更新了哪套房。
 extension Notification.Name {
     static let houseAutoSyncSucceeded = Notification.Name("houseAutoSyncSucceeded")
+    /// v1.2：自动同步失败/暂停/冲突。列表页收到后挂黄色横幅，提示用户手动刷新处理。
+    static let houseAutoSyncInterrupted = Notification.Name("houseAutoSyncInterrupted")
 }
 
 enum HouseAutoSyncNotice {
@@ -261,7 +263,9 @@ final class HouseRepository {
     /// b42：自动增量对账。先查变化，只有真变化才拉取；
     /// b56：60 秒自动检查不再写任务中心「最近完成」，只有手动点同步才建任务记录。
     /// b55：传入 resumeTaskID 表示用户点了「继续」，只用于兼容旧版暂停的自动任务。
-    func autoPull(resumeTaskID: UUID? = nil) async throws -> HousePullResult {
+    func autoPull(resumeTaskID: UUID? = nil,
+                  onHouseProgress: ((_ done: Int, _ total: Int, _ roomKey: String) -> Void)? = nil
+    ) async throws -> HousePullResult {
         guard let context = requireContext() else {
             return HousePullResult(changed: 0, mediaTotal: 0, mediaDownloaded: 0,
                                    mediaFailed: 0, mediaTaskID: nil)
@@ -281,6 +285,7 @@ final class HouseRepository {
             let result = try await pull(forceFull: false, taskID: resumeTaskID,
                                         resumeKeys: resumeKeys) { [weak self] done, total, roomKey in
                 guard let self else { return }
+                onHouseProgress?(done, total, roomKey)
                 SyncTaskCenter.shared.advance(id: resumeTaskID, done: done, total: total,
                                               note: self.resultPausedLabel(done: done, total: total, roomKey: roomKey),
                                               detail: "已同步 \(done)/\(total) 套（账本+媒体）")
@@ -317,7 +322,8 @@ final class HouseRepository {
         }
 
         let result = try await HouseSyncEngine.shared.syncDelta(
-            context: context, trigger: .automatic)
+            context: context, trigger: .automatic,
+            onHouseProgress: onHouseProgress)
         let detailText = autoSyncDetailText(result)
         let summary = result.changed > 0
             ? "已同步 \(result.changed) 套房源"

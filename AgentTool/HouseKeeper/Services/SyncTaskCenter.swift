@@ -712,7 +712,6 @@ func begin(id: UUID,
                 switch outcome {
                 case .finished:
                     self.finish(id: live.id, success: true, note: "同步完成")
-                    self.notifyRetrySuccess(live, note: "同步完成")
                 case .needsConfirmation:
                     // 确认框已弹出（云端变化 / 云端媒体补齐）：任务保持进行中，
                     // 用户点「确认/开始补齐」或「取消」后由页面结算
@@ -752,7 +751,6 @@ func begin(id: UUID,
                                           room: live.roomKeys.prefix(3).joined(separator: "、"),
                                           cloud: true)
                     }
-                    self.notifyRetrySuccess(live, note: note)
                 case .failure(let message):
                     self.finish(id: live.id, success: false, failure: message)
                 }
@@ -766,23 +764,6 @@ func begin(id: UUID,
         persist()
     }
 
-    /// v2.60：手动重试成功后补系统通知；前台横幅、通知中心保留，权限被拒时由
-    /// HouseActionNotifier 自动降级为顶部页内光条。
-    private func notifyRetrySuccess(_ item: TaskRecord, note: String) {
-        let room = item.roomKeys.prefix(3).joined(separator: "、")
-        let detail = note.trimmingCharacters(in: .whitespacesAndNewlines)
-        let body: String
-        if room.isEmpty {
-            body = detail.isEmpty ? "任务已完成" : detail
-        } else {
-            body = "\(room)：\(detail.isEmpty ? "任务已完成" : detail)"
-        }
-        HouseActionNotifier.shared.send(
-            key: "taskretry.\(item.id.uuidString)",
-            title: "\(item.title)重试成功",
-            body: body
-        )
-    }
 
     func clearDone() {
         done = []

@@ -1324,18 +1324,7 @@ struct HouseEditView: View {
                             ? (mediaFailed > 0 ? "房源已保存，媒体待重试" : "房源已保存，账本待重试")
                             : "已保存到服务器",
                         result: "服务器修订号 \(remote.revision)\(mediaSummary)")
-                    let roomKey = remote.roomKey
-                    switch kind {
-                    case .newHouse:
-                        HouseActionNotifier.shared.send(key: "new.\(roomKey)",
-                            title: "房源已保存", body: "\(roomKey) 台账已保存到服务器")
-                    case .rename:
-                        HouseActionNotifier.shared.send(key: "rename.\(roomKey)",
-                            title: "房号已迁移", body: "\(oldRoomKey) → \(roomKey)，已同步到服务器")
-                    case .plainEdit:
-                        HouseActionNotifier.shared.send(key: "edit.\(roomKey)",
-                            title: "修改已同步", body: "\(roomKey) 的改动已保存并同步到服务器")
-                    }
+                    // v1.2：成功动作不再发本地通知；服务端广播已覆盖所有接入房源板块的用户。
                 }
             } catch {
                 let isFieldConflict = (error as? HouseAPIError)?.fieldConflict == true
@@ -1433,10 +1422,11 @@ struct HouseEditView: View {
                                 action: opAction.isEmpty ? "上传房源改动" : opAction,
                                 detail: changeText, changedFields: changedFields)
                         }
-                        HouseActionNotifier.shared.send(
+                        HouseActionNotifier.shared.sendOfflineFailureIfNeeded(
+                            error: error,
                             key: "fail.\(target.mediaRoomKey)",
-                            title: "已存本机",
-                            body: "服务器同步失败：\(error.localizedDescription)；已挂到任务中心，请联网后手动点重试")
+                            title: "已存本机，联网后补传",
+                            body: "当前无网络，改动已挂到任务中心，联网后会自动补传")
                     }
                 }
             }

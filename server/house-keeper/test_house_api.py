@@ -87,9 +87,21 @@ class DeliverPendingTests(unittest.TestCase):
         self.assertEqual(len(hub.calls), 1)
         self.assertEqual(hub.calls[0]["kind"], "dispatch")
         self.assertEqual(hub.calls[0]["user"], "nt_target")
-        self.assertEqual(hub.calls[0]["exclude_source"], "dev_x")
+        # v1.2：不再按编辑设备排除，编辑者本人也要收到远程推送。
+        self.assertEqual(hub.calls[0]["exclude"], "")
+        self.assertEqual(hub.calls[0]["exclude_source"], "")
         self.assertNotIn("notifyScope", hub.calls[0]["data"])
         self.assertNotIn("notifyUserToken", hub.calls[0]["data"])
+
+    def test_all_scope_broadcast_does_not_exclude_editor(self):
+        """v1.2：房源变更广播给所有接入用户，包含编辑者本人。"""
+        store = FakeStore([_item(8)])
+        hub = FakeHub({"ok": True, "sent": 2, "total": 2})
+        house_api.deliver_pending(store, hub)
+        self.assertEqual(store.marked, [(8, "sent")])
+        self.assertEqual(hub.calls[0]["kind"], "broadcast")
+        self.assertEqual(hub.calls[0]["exclude"], "")
+        self.assertEqual(hub.calls[0]["exclude_source"], "")
 
     def test_self_scope_without_target_fails(self):
         store = FakeStore([_item(7, scope="self")])

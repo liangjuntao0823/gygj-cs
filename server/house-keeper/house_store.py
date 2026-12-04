@@ -1386,6 +1386,12 @@ class HouseStore:
         if not changes and not media_changed:
             # 无实质变化：不产生事件、不推进修订号
             return self.get_house(room_key)  # type: ignore[return-value]
+        # v1.2：只改状态时，账本动作直接记为「切换状态」，不再让客户端额外预写一条
+        # 同名事件（否则同一动作会出现「切换状态」+「编辑保存」两条重复记录）。
+        if action == "编辑保存" and changes and not media_changed:
+            changed_keys = {c[0] for c in changes}
+            if changed_keys == {"status"}:
+                action = "切换状态"
         # 纯媒体新增/删除时，账本动作直接写「新增图片/视频」「删除图片/视频」，
         # 不再泛化成「编辑保存」；有字段变化时仍以「编辑保存」为准，明细写清媒体类型。
         if action == "编辑保存" and not changes and media_changed:

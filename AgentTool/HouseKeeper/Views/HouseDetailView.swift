@@ -860,8 +860,9 @@ struct HouseDetailView: View {
         house.lastUpdatedAt = Date()
         try? HouseRepository.shared.save()
         LocalHouseLedger.save(house)
-        // 账本只入待上行队列，由下面同一条「修改房源」任务统一上传，不能再单独生成账本任务。
-        let ev = HouseLedgerStore.append(
+        // v1.2：服务器模式由服务端 upsert 同事务写一条「切换状态」账本；
+        // 本机再预写一条会出现“切换状态 + 编辑保存”两条重复记录。离线模式仍写本机。
+        let ev: HouseLedgerEvent? = HouseServerMode.ready ? nil : HouseLedgerStore.append(
             roomKey: roomKey,
             action: "切换状态",
             fieldChanges: [HouseLedgerFieldChange(field: "状态", oldValue: oldStatus.label, newValue: newStatus.label)],
@@ -894,7 +895,7 @@ struct HouseDetailView: View {
                     price: house.price, password: house.password,
                     remark: house.remark,
                     statusRaw: oldStatus == .rented ? "rented" : "available"),
-                added: [], removed: [], ledgerEventIds: [ev.id],
+                added: [], removed: [], ledgerEventIds: ev.map { [$0.id] } ?? [],
                 stashID: nil),
             subject: "\(house.layout) · \(house.price)元 · \(house.landlord)",
             detail: statusDetail,
@@ -902,18 +903,6 @@ struct HouseDetailView: View {
         Task {
             do {
                 _ = try await HouseRepository.shared.push(house, changedFields: ["status"])
-                let ledger = await HouseLedgerStore.syncPending(
-                    roomKey: roomKey, existingTaskID: taskID, reportProgress: false)
-                if !ledger.success {
-                    await MainActor.run {
-                        isUpdatingStatus = false
-                        SyncTaskCenter.shared.finish(
-                            id: taskID, success: false,
-                            failure: "状态已保存，账本没传完，点重试继续",
-                            result: "本机已保存；服务器账本未更新")
-                    }
-                    return
-                }
                 await MainActor.run {
                     isUpdatingStatus = false
                     SyncTaskCenter.shared.finish(
@@ -922,10 +911,6 @@ struct HouseDetailView: View {
                         result: statusDetail)
                     BackupLogStore.log(category: "房源", action: "修改房源", result: "成功",
                                        detail: statusDetail, room: roomKey, cloud: true)
-                    HouseActionNotifier.shared.send(
-                        key: "status.\(roomKey)",
-                        title: "状态已同步",
-                        body: "\(displayNo) 已改为\(newStatus.label)，服务器已更新")
                 }
             } catch {
                 await MainActor.run {
@@ -934,13 +919,19 @@ struct HouseDetailView: View {
                         id: taskID, success: false,
                         failure: "状态没同步上：\(error.localizedDescription)，点重试继续",
                         result: "本机已保存；服务器未更新")
+                    // 断网才挂自动补传，避免业务冲突/403 被反复重试。
+                    if HouseActionNotifier.isConnectivityFailure(error) {
+                        HouseRepository.shared.markPending(
+                            roomKey, action: "切换状态", detail: statusDetail,
+                            changedFields: ["status"])
+                    }
                     // 不再额外写「待同步」：这条失败任务本身可重试，重试成功时只落一条「修改房源 成功」，
                     // 避免操作日志出现“待同步 + 成功”两条。
-                    HouseActionNotifier.shared.send(
+                    HouseActionNotifier.shared.sendOfflineFailureIfNeeded(
+                        error: error,
                         key: "statusfail.\(roomKey)",
-                        title: "状态同步失败",
-                        body: "\(displayNo) 已改本机，服务器没同步上：\(error.localizedDescription)",
-                        silent: true)
+                        title: "状态已存本机，联网后补传",
+                        body: "\(displayNo) 当前无网络，联网后会自动补传服务器")
                 }
             }
         }
