@@ -53,8 +53,8 @@ function switchPushChannel(key){
 document.querySelectorAll('#push-tabs button').forEach(b=>b.onclick=()=>switchPushChannel(b.dataset.ch));
 function renderBarkUsers(users){
   const rows=users.flatMap((u,ui)=>{
-    const token=esc(u.userToken||'');const devs=u.devices||[];const pushOn=(u.pushEnabled??u.enabled)!==false;
-    const userCell=`<td rowspan="${Math.max(1,devs.length)}"><div class="room-cell"><span class="landlord-avatar" style="width:28px;height:28px">${esc((u.username||'?').slice(-1))}</span><span class="room-txt"><b>${esc(u.username||'未命名')}</b><span>${esc(u.tokenMasked||'')}</span></span></div><div style="margin-top:5px"><span class="tag ${pushOn?'g':'r'}">${pushOn?'推送权限开':'推送权限关'}</span> <span class="tag a">${roleName(u.role)}</span></div></td>`;
+    const token=esc(u.userToken||'');const devs=u.devices||[];const pushOn=(u.pushEnabled??u.enabled)!==false;const barkOn=u.barkEnabled!==false;
+    const userCell=`<td rowspan="${Math.max(1,devs.length)}"><div class="room-cell"><span class="landlord-avatar" style="width:28px;height:28px">${esc((u.username||'?').slice(-1))}</span><span class="room-txt"><b>${esc(u.username||'未命名')}</b><span>${esc(u.tokenMasked||'')}</span></span></div><div style="margin-top:5px"><span class="tag ${pushOn?'g':'r'}">${pushOn?'推送权限开':'推送权限关'}</span> <span class="tag ${barkOn?'gray':'r'}">Bark ${barkOn?'开':'关'}</span> <span class="tag a">${roleName(u.role)}</span></div></td>`;
     if(!devs.length)return [`<tr>${userCell}<td colspan="3" class="muted">未绑定 Bark 设备</td><td><button class="row-btn danger" onclick="removeBarkUser('${token}')">移除用户</button></td></tr>`];
     return devs.map((dv,di)=>{
       const last=dv.lastOkAt?new Date(dv.lastOkAt*1000).toLocaleString():'—';
@@ -218,7 +218,7 @@ function pushUserSettings(ui){
     <p class="subtitle">关闭后，该用户在 Bark、微信公众号、企业微信三个通道全部断开，推送中心不再向其投递任何消息；重新开启后按各通道自己的开关恢复。默认开启。</p>
     <div class="field"><label>Bark 板块开关（仅影响 Bark）</label>${chkBoxes('pu-mod',u.modules,u.houseAccess?[]:['house'])}</div>
     <p class="subtitle">Bark 的板块开关只影响 Bark；微信、企微的板块开关在「推送通道」里分别设置。</p>
-    <div class="hint-box">当前通道：Bark ${u.bark?.configured?'已配置':(u.bark?.enabled===false?'已关闭':'未配置')} · 微信 ${esc(wechatState)} · 企微 ${esc(wecomState)}。<br>用户推送权限关闭时，三个通道都会停止；只关某个通道请到「推送通道」。</div>
+    <div class="hint-box">当前通道：Bark ${u.bark?.enabled===false?'已关闭':(u.bark?.configured?'已配置':'未配置')} · 微信 ${esc(wechatState)} · 企微 ${esc(wecomState)}。<br>用户推送权限关闭时，三个通道都会停止；Bark 总开关在 App「远程推送」里控制。</div>
     <div class="row"><button class="btn primary" id="m-ok">保存</button><button class="btn ghost" onclick="closeModal()">取消</button></div>`,
     async()=>{
       const r=await api(`/admin/api/push/users/${encodeURIComponent(u.userToken)}/prefs`,{method:'POST',body:JSON.stringify({enabled:$('pu-enabled').value==='1',modules:readChecks('pu-mod')})});
