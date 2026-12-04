@@ -10,12 +10,16 @@ class FakeStore:
     def __init__(self, items):
         self._items = items
         self.marked = []
+        self.no_device_events = []
 
     def pending_outbox(self, limit=50):
         return list(self._items)
 
     def mark_outbox(self, outbox_id, status="sent"):
         self.marked.append((outbox_id, status))
+
+    def note_notify_no_device(self, event_key):
+        self.no_device_events.append(event_key)
 
 
 class FakeHub:
@@ -60,6 +64,7 @@ class DeliverPendingTests(unittest.TestCase):
         hub = FakeHub({"ok": False, "sent": 0, "total": 0})
         house_api.deliver_pending(store, hub)
         self.assertEqual(store.marked, [(2, "sent")])
+        self.assertEqual(len(store.no_device_events), 1)
 
     def test_all_failure_keeps_pending(self):
         store = FakeStore([_item(3)])

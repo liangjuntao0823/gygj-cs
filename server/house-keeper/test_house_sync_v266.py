@@ -2,6 +2,8 @@
 # -*- coding: utf-8 -*-
 """v2.66 双账号共管专项：代际 UID、稳定分页、媒体墓碑、改号分享失效、重复合并。"""
 
+import base64
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -131,6 +133,94 @@ class HouseSyncV266Tests(unittest.TestCase):
         with self.assertRaises(hs.StaleHouse):
             self.store.upsert_house(stale, operator="A",
                                     create_only=True, merge_duplicate=True)
+
+
+    # ------------------------------------------------------------------
+    # b82 P0：keys 快照 with until
+    # ------------------------------------------------------------------
+    def test_keys_snapshot_until_hides_later_writes_on_every_page(self):
+        for key in ("1-101", "1-102", "1-103", "1-104"):
+            self.store.upsert_house(house(key), operator="A")
+        first = self.store.keys_snapshot(limit=2)
+        until = first["topRevision"]
+        self.assertFalse(first["complete"])
+        # 翻页期间另一台设备新增一套：它的 revision > until，整个快照都不能出现
+        self.store.upsert_house(house("1-999"), operator="B")
+        seen = [h["roomKey"] for h in first["houses"]]
+        cursor = first["nextCursor"]
+        pages = 1
+        while cursor:
+            page = self.store.keys_snapshot(limit=2, cursor=cursor)
+            self.assertEqual(page["topRevision"], until)
+            seen.extend(h["roomKey"] for h in page["houses"])
+            cursor = page["nextCursor"]
+            pages += 1
+            self.assertLess(pages, 10)
+        self.assertEqual(sorted(seen), ["1-101", "1-102", "1-103", "1-104"])
+        self.assertNotIn("1-999", seen)
+        # 新开一轮快照能看到它
+        fresh = self.store.keys_snapshot(limit=10)
+        self.assertIn("1-999", [h["roomKey"] for h in fresh["houses"]])
+
+    def test_keys_snapshot_accepts_legacy_three_element_cursor(self):
+        for key in ("1-101", "1-102", "1-103"):
+            self.store.upsert_house(house(key), operator="A")
+        first = self.store.keys_snapshot(limit=2)
+        raw = json.loads(base64.urlsafe_b64decode(
+            first["nextCursor"] + "=" * (-len(first["nextCursor"]) % 4)))
+        self.assertEqual(len(raw), 4)
+        legacy = base64.urlsafe_b64encode(
+            json.dumps(raw[:3]).encode("utf-8")).decode("ascii").rstrip("=")
+        page = self.store.keys_snapshot(limit=2, cursor=legacy)
+        self.assertEqual(page["topRevision"], self.store.top_revision())
+        self.assertTrue(page["houses"])
+
+    # ------------------------------------------------------------------
+    # b82 P0：notifyScope=none 不写 outbox
+    # ------------------------------------------------------------------
+    def test_notify_scope_none_writes_no_outbox_but_keeps_ledger(self):
+        doc = self.store.upsert_house(house("1-501"), operator="A",
+                                      notify_scope="none")
+        self.assertEqual(self.store.pending_outbox(), [])
+        # 账本、revision 照旧，审计不静默
+        self.assertGreater(doc["revision"], 0)
+        events = self.store.ledger("1-501")
+        self.assertEqual(events[0]["action"], "新增房源")
+        # 更新同样不写
+        self.store.upsert_house(house("1-501", price=1200), operator="B",
+                                notify_scope="none", expected_revision=doc["revision"])
+        self.assertEqual(self.store.pending_outbox(), [])
+
+    def test_prune_history_removes_skipped_outbox(self):
+        self.store.upsert_house(house("1-501"), operator="A")
+        item = self.store.pending_outbox()[0]
+        self.store.mark_outbox(item["id"], "skipped")
+        self.store._conn.execute(
+            "UPDATE outbox SET created_at=? WHERE id=?",
+            ("2020-01-01T00:00:00+08:00", item["id"]))
+        self.store._conn.commit()
+        removed = self.store.prune_history(outbox_days=30)
+        self.assertGreaterEqual(removed["outbox"], 1)
+        self.assertEqual(self.store._conn.execute(
+            "SELECT COUNT(*) c FROM outbox").fetchone()["c"], 0)
+
+    # ------------------------------------------------------------------
+    # b82 P0：合并摘要拆“服务器保留 / 本机补齐”
+    # ------------------------------------------------------------------
+    def test_merge_summary_separates_kept_and_filled(self):
+        self.store.upsert_house(house("1-501", price=1000), operator="A")
+        local = house("1-501", price=1200)
+        local["remark"] = "全屋定制"
+        merged = self.store.upsert_house(
+            local, operator="B", create_only=True, merge_duplicate=True)
+        summary = merged["mergeSummary"]
+        self.assertTrue(merged["mergedDuplicate"])
+        self.assertIn("服务器保留", summary)
+        self.assertIn("租金", summary)
+        self.assertIn("本机补齐", summary)
+        self.assertIn("备注", summary)
+        self.assertEqual(merged["price"], 1000)
+        self.assertEqual(merged["remark"], "全屋定制")
 
 
 if __name__ == "__main__":

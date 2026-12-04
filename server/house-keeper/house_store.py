@@ -617,13 +617,20 @@ class HouseStore:
         """
         with self._lock:
             current_top = self._top_revision(self._conn)
-            params: list[Any] = []
-            where = ""
+            # b82：整轮快照固定在第一页的 topRevision。翻页期间有人写入时，
+            # 新 revision 不属于本次快照，不能让客户端把游标推到新 top 后漏房。
+            until = current_top
+            conds = ["h.revision <= ?"]
+            params: list[Any] = [current_top]
             if cursor:
-                tower, room_no, room_key = self._decode_cursor(cursor)
-                where = ("WHERE (h.tower > ? OR (h.tower = ? AND h.room_no > ?) "
-                         "OR (h.tower = ? AND h.room_no = ? AND h.room_key > ?))")
-                params = [tower, tower, room_no, tower, room_no, room_key]
+                tower, room_no, room_key, cursor_until = self._decode_keys_cursor(cursor)
+                if cursor_until is not None:
+                    until = cursor_until
+                conds[0] = "h.revision <= ?"
+                params = [until, tower, tower, room_no, tower, room_no, room_key]
+                conds.append("(h.tower > ? OR (h.tower = ? AND h.room_no > ?) "
+                             "OR (h.tower = ? AND h.room_no = ? AND h.room_key > ?))")
+            where = "WHERE " + " AND ".join(conds)
             page_limit = None if limit is None else max(1, min(500, int(limit)))
             sql = (
                 "SELECT h.room_key, h.house_uid, h.revision, h.is_deleted, "
@@ -650,9 +657,9 @@ class HouseStore:
             next_cursor = ""
             if has_more and page_rows:
                 last = page_rows[-1]
-                next_cursor = self._encode_cursor(
-                    int(last["tower"]), str(last["room_no"]), str(last["room_key"]))
-            return {"serverTime": iso(now_local()), "topRevision": current_top,
+                next_cursor = self._encode_keys_cursor(
+                    int(last["tower"]), str(last["room_no"]), str(last["room_key"]), until)
+            return {"serverTime": iso(now_local()), "topRevision": until,
                     "currentTopRevision": current_top, "houses": houses,
                     "count": len(houses), "complete": not has_more,
                     "nextCursor": next_cursor}
@@ -673,6 +680,31 @@ class HouseStore:
             value = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
             if (isinstance(value, list) and len(value) == 3):
                 return int(value[0]), str(value[1]), str(value[2])
+        except Exception:
+            pass
+        raise ValueError("bad cursor")
+
+    @staticmethod
+    def _encode_keys_cursor(tower: int, room_no: str, room_key: str,
+                            until: int) -> str:
+        """b82：keys 游标带快照 until，保证整轮翻页都停在同一版本。"""
+        raw = json.dumps([int(tower), str(room_no), str(room_key), int(until)],
+                         ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    @staticmethod
+    def _decode_keys_cursor(cursor: str | None) -> tuple[int, str, str, int | None]:
+        """兼容 b81 的三元游标：没有 until 时由调用方按当前 top 兜底。"""
+        raw = str(cursor or "").strip()
+        if not raw:
+            raise ValueError("bad cursor")
+        try:
+            padded = raw + "=" * (-len(raw) % 4)
+            value = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
+            if isinstance(value, list) and len(value) == 4:
+                return int(value[0]), str(value[1]), str(value[2]), int(value[3])
+            if isinstance(value, list) and len(value) == 3:
+                return int(value[0]), str(value[1]), str(value[2]), None
         except Exception:
             pass
         raise ValueError("bad cursor")
@@ -1031,17 +1063,27 @@ class HouseStore:
                            operator, origin_device_id, now, None,
                            notify_scope, notify_user_token,
                            action="合并同房号新增")
-        diffs: list[str] = []
+        kept: list[str] = []
+        filled: list[str] = []
         for key in ("roomNo", "tower", "landlord", "layout", "price",
                     "password", "remark", "status"):
             server_val = existing[HouseStore._column(key)]
             local_val = fields[key]
-            if server_val != local_val and server_val not in ("", 0, None):
-                diffs.append(f"{FIELD_LABELS.get(key, key)}：服务器「{_display(key, server_val)}」"
-                             f" / 本机「{_display(key, local_val)}」")
+            if server_val == local_val:
+                continue
+            if server_val in ("", 0, None) and local_val not in ("", 0, None):
+                filled.append(f"{FIELD_LABELS.get(key, key)}「{_display(key, local_val)}」")
+            elif server_val not in ("", 0, None):
+                kept.append(f"{FIELD_LABELS.get(key, key)}：服务器「{_display(key, server_val)}」"
+                            f" / 本机「{_display(key, local_val)}」")
         doc["mergedDuplicate"] = True
-        doc["mergeSummary"] = ("同房号已有房源，服务器保留现有信息；本机只补空字段，图片视频已合并"
-                               + ("；" + "；".join(diffs[:6]) if diffs else ""))
+        parts: list[str] = []
+        if kept:
+            parts.append("服务器保留：" + "；".join(kept[:3]))
+        if filled:
+            parts.append("本机补齐：" + "；".join(filled[:3]))
+        doc["mergeSummary"] = ("同房号已有房源，图片视频已合并"
+                               + ("；" + "；".join(parts) if parts else "，字段无差异"))
         return doc
 
     @staticmethod
@@ -1450,8 +1492,10 @@ class HouseStore:
                 "changeSummary": summary,
                 "notifyScope": notify_scope,
                 "notifyUserToken": notify_user_token}
-        self._write_outbox(conn, event_id, room_key, action, operator, title, body,
-                           data, origin_device_id, now)
+        # b82：静默写入不产生推送事件，也不占用 outbox；账本和审计照常保留。
+        if notify_scope != "none":
+            self._write_outbox(conn, event_id, room_key, action, operator, title, body,
+                               data, origin_device_id, now)
         conn.commit()
         return self.get_house(room_key)  # type: ignore[return-value]
 
@@ -1620,7 +1664,7 @@ class HouseStore:
         removed: dict[str, int] = {}
         with self._lock:
             for table, sql, cutoff in (
-                ("outbox", "DELETE FROM outbox WHERE status='sent' AND created_at<?", cut(outbox_days)),
+                ("outbox", "DELETE FROM outbox WHERE status IN ('sent','skipped') AND created_at<?", cut(outbox_days)),
                 ("ops", "DELETE FROM ops WHERE ts<?", cut(ops_days)),
                 ("house_audit_log", "DELETE FROM house_audit_log WHERE ts<?", cut(audit_days)),
                 ("share_visits", "DELETE FROM share_visits WHERE ts<?", cut(visit_days)),
@@ -2150,6 +2194,10 @@ class HouseStore:
                       data, origin_device_id, now, fields=None) -> None:
         """写待投递事件；统一补齐房源字段/操作人/操作时间，供后台逐字段占位符使用。"""
         payload = dict(data) if isinstance(data, dict) else {}
+        # b82：scope=none 表示“只同步、不推送”，连 outbox 行都不要写。
+        # 账本/字段审计/revision 仍照常推进，审计不静默。
+        if str(payload.get("notifyScope") or "all").lower() == "none":
+            return
         snapshot = fields if isinstance(fields, dict) else None
         if snapshot is None:
             row = conn.execute(
@@ -2212,8 +2260,36 @@ class HouseStore:
             rented = self._conn.execute(
                 "SELECT COUNT(*) c FROM houses WHERE is_deleted=0 AND status='rented'"
             ).fetchone()["c"]
+            metrics_row = self._conn.execute(
+                "SELECT value FROM app_config WHERE key='notify_metrics'").fetchone()
+            try:
+                metrics = json.loads(metrics_row["value"] or "{}") if metrics_row else {}
+            except json.JSONDecodeError:
+                metrics = {}
             return {"total": total, "tower1": t1, "tower2": t2,
-                    "pendingOutbox": pending, "available": available, "rented": rented}
+                    "pendingOutbox": pending, "available": available, "rented": rented,
+                    "notifyNoDevice": int(metrics.get("noDevice") or 0),
+                    "notifyNoDeviceAt": str(metrics.get("lastNoDeviceAt") or "")}
+
+    def note_notify_no_device(self, event_key: str) -> None:
+        """b82：广播没有接收设备时仍标 sent，但要留下次数和最后事件，便于后台排查。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM app_config WHERE key='notify_metrics'").fetchone()
+            try:
+                metrics = json.loads(row["value"] or "{}") if row else {}
+            except json.JSONDecodeError:
+                metrics = {}
+            metrics["noDevice"] = int(metrics.get("noDevice") or 0) + 1
+            metrics["lastNoDeviceEvent"] = str(event_key or "")[:120]
+            metrics["lastNoDeviceAt"] = iso(now_local())
+            self._conn.execute(
+                "INSERT INTO app_config (key,value,updated_at) VALUES (?,?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, "
+                "updated_at=excluded.updated_at",
+                ("notify_metrics", json.dumps(metrics, ensure_ascii=False),
+                 iso(now_local())))
+            self._conn.commit()
 
     # ------------------------------------------------------------------
     # 远程配置（app_config：可变配置 / 在线更新块，服务器为权威）

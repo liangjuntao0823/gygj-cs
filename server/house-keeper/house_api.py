@@ -165,10 +165,19 @@ def deliver_pending(store: Any, hub: Any) -> None:
                     data=public_data,
                     idem_key=f"house:{event_key}")
 
-            # broadcast 没有目标设备时允许标记 sent（账本已可追溯，不永久堆积）。
-            # 全部目标失败则保留 pending，交由值守 tick 下一轮重试。
-            if res.get("ok") or (scope != "self" and res.get("total", 0) == 0):
+            # broadcast 没有目标设备时允许标记 sent（账本已可追溯，不永久堆积），
+            # 但 b82 要把“无设备”次数落库，避免静默丢事件查不到。
+            if res.get("ok"):
                 store.mark_outbox(item["id"], "sent")
+            elif scope != "self" and res.get("total", 0) == 0:
+                store.mark_outbox(item["id"], "sent")
+                try:
+                    if hasattr(store, "note_notify_no_device"):
+                        store.note_notify_no_device(event_key)
+                except Exception:
+                    logging.getLogger("house-api").exception("记录无设备事件失败")
+                logging.getLogger("house-api").warning(
+                    "house outbox %s no receiver (action=%s)", event_key, item.get("action"))
             elif scope == "self" and res.get("reason") in ("unknown_user", "no_device",
                                                             "module_access_denied",
                                                             "user_disabled", "module_disabled"):
@@ -1318,23 +1327,31 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
                 return send(400, {"ok": False, "error": "bad_json"})
             operator = str(body.get("operator") or "未知用户")
             origin = str(body.get("originDeviceId") or "")
+            default_scope = str(body.get("notifyScope") or "all").lower()
+            default_user_token = str(body.get("notifyUserToken") or "")
             top_expected = body.get("expectedRevision")
             top_expected = int(top_expected) if isinstance(top_expected, int) else None
             items = body.get("houses") if path.endswith(":batch") else [body]
             results = []
             for it in items:
+                room_key = str(it.get("roomKey") or "") if isinstance(it, dict) else ""
                 if not isinstance(it, dict):
-                    results.append({"ok": False, "error": "bad_request",
+                    results.append({"ok": False, "roomKey": room_key,
+                                    "error": "bad_request",
                                     "detail": "item must be object"})
                     continue
                 # 批量条目自己的 expectedRevision 优先；顶层仅作兼容旧客户端的兜底。
                 item_expected = it.get("expectedRevision")
                 expected = (int(item_expected) if isinstance(item_expected, int)
                             else top_expected)
+                item_scope = str(it.get("notifyScope") or default_scope).lower()
+                item_token = str(it.get("notifyUserToken") or default_user_token)
                 try:
                     doc = store.upsert_house(
                         it, operator=operator, origin_device_id=origin,
                         expected_revision=expected,
+                        notify_scope=item_scope,
+                        notify_user_token=item_token,
                         create_only=bool(it.get("createOnly") or body.get("createOnly")),
                         force=bool(it.get("force") or body.get("force")),
                         merge_duplicate=bool(it.get("mergeDuplicate", body.get("mergeDuplicate"))))
@@ -1348,7 +1365,8 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
                     if "StaleHouse" in name:
                         code = "stale_house"
                         detail = "这条房源已在其他设备删除并重新收录，旧页面不能覆盖新房"
-                        results.append({"ok": False, "error": code, "detail": detail,
+                        results.append({"ok": False, "roomKey": room_key,
+                                        "error": code, "detail": detail,
                                         "house": getattr(e, "existing", None) or None,
                                         "expectedHouseUid": getattr(e, "expected_uid", ""),
                                         "actualHouseUid": getattr(e, "actual_uid", "")})
@@ -1359,7 +1377,8 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
                     elif "FieldConflict" in name:
                         code = "field_conflict"
                         detail = "同一字段已被其他设备修改，请确认是否仍然覆盖"
-                        results.append({"ok": False, "error": code, "detail": detail,
+                        results.append({"ok": False, "roomKey": room_key,
+                                        "error": code, "detail": detail,
                                         "conflicts": getattr(e, "conflicts", [])})
                         continue
                     elif "RevisionConflict" in name:
@@ -1368,7 +1387,8 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
                     else:
                         code = "bad_request"
                         detail = str(e)[:200]
-                    results.append({"ok": False, "error": code, "detail": detail})
+                    results.append({"ok": False, "roomKey": room_key,
+                                    "error": code, "detail": detail})
             _spawn_deliver(store, hub)
             return send(200, {"ok": all(r["ok"] for r in results), "results": results})
 

@@ -1739,9 +1739,23 @@ final class HouseRemoteClient {
         guard let items = result.results else {
             throw HouseAPIError(message: "服务器批量返回格式异常")
         }
+        // b82：回包必须按 roomKey 对回本批 payload，不能靠数组下标。
+        // 服务端将来过滤某条或调整顺序时，下标会把 A 的 doc 写到 B 的房号上。
+        var itemsByKey: [String: WriteItem] = [:]
+        for item in items {
+            if let key = item.roomKey, !key.isEmpty {
+                itemsByKey[key] = item
+            }
+        }
         var outcomes: [HouseBatchWriteOutcome] = []
-        for (i, item) in items.enumerated() {
-            let key = i < payloads.count ? payloads[i].roomKey : ""
+        for (i, payload) in payloads.enumerated() {
+            let key = payload.roomKey
+            guard let item = itemsByKey[key] ?? (i < items.count ? items[i] : nil) else {
+                outcomes.append(HouseBatchWriteOutcome(
+                    roomKey: key, house: nil,
+                    error: HouseAPIError(message: "服务器未返回该房源结果，请重试")))
+                continue
+            }
             if item.ok == true, let house = item.house {
                 outcomes.append(HouseBatchWriteOutcome(roomKey: key, house: house, error: nil))
             } else {
@@ -1902,6 +1916,7 @@ private struct HouseWriteResult: Codable {
     let results: [WriteItem]?
 }
 private struct WriteItem: Codable {
+    let roomKey: String?
     let ok: Bool?
     let error: String?
     let detail: String?

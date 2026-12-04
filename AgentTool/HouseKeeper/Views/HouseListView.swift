@@ -100,6 +100,8 @@ struct HouseListView: View {
     @State private var isUpdatingStatus = false
     /// v2.24：只看无媒体 = 沙盒 media/<房号>/ 目录里实际没有媒体文件（与卡片「无实拍图」同口径）
     @State private var noMediaKeys: Set<String> = []
+    /// b82：后台算“无媒体房号”的代际；连续刷新时只让最后一次结果落地。
+    @State private var noMediaRefreshToken: Int = 0
     @State private var showShareModeAlert = false
     @State private var showInfoAlert = false
     @State private var infoMessage = ""
@@ -723,12 +725,18 @@ struct HouseListView: View {
         // v1.69 前编辑页新图落盘无前缀目录导致的上传失败、云端断媒体、刷新缺媒体死循环。
         MediaStore.migrateUnprefixedHouseDirectories(houses: houses)
         // v2.24：刷新「无媒体」房号集合（按磁盘实际文件，不看 mediaItems 关系缓存）
-        var noMedia: Set<String> = []
-        for h in houses {
-            let dir = MediaStore.houseDirectory(roomKey: h.mediaRoomKey)
-            if MediaStore.mediaFileNames(in: dir).isEmpty { noMedia.insert(h.mediaRoomKey) }
+        // b82：500 套约 2500 个文件，不能在主线程逐套列目录；后台一次枚举，
+        // 用代际号保证连续刷新时只应用最后一次结果。
+        noMediaRefreshToken += 1
+        let token = noMediaRefreshToken
+        let roomKeys = houses.map { $0.mediaRoomKey }
+        Task { @MainActor in
+            let counts = await Task.detached(priority: .utility) {
+                MediaStore.fileCountsByRoom()
+            }.value
+            guard token == noMediaRefreshToken else { return }
+            noMediaKeys = Set(roomKeys.filter { (counts[$0] ?? 0) == 0 })
         }
-        noMediaKeys = noMedia
     }
 
     // MARK: - 头部折叠（v2.3 需求②：自动折叠方案确认无效，改为按钮式——手动收起/展开；不再随滚动自动切换）

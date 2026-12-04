@@ -11,6 +11,36 @@
 import Foundation
 import SwiftData
 
+/// b82：媒体下载分片进度节流。URLSession 的 didWriteData 在 20MB 视频上会回调
+/// 600-1200 次；每次都包装 MainActor Task + 改 4 个 @Published 会把主线程打满。
+/// 这里按“文件切换必发、文件内 150ms 或 1% 才发”收敛，结束时 100% 必发。
+private final class MediaProgressThrottle: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lastFileIndex = -1
+    private var lastAt = Date.distantPast
+    private var lastFraction = -1.0
+
+    func shouldEmit(fileIndex: Int, fraction: Double) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let clean = max(0, min(1, fraction))
+        if fileIndex != lastFileIndex {
+            lastFileIndex = fileIndex
+            lastAt = Date()
+            lastFraction = clean
+            return true
+        }
+        if clean >= 1.0 { lastAt = Date(); lastFraction = clean; return true }
+        let now = Date()
+        if clean - lastFraction >= 0.01 || now.timeIntervalSince(lastAt) >= 0.15 {
+            lastAt = now
+            lastFraction = clean
+            return true
+        }
+        return false
+    }
+}
+
 /// 一轮服务器→本地拉取的结果：房源元数据变化 + 媒体回补进度，供列表页和任务中心结算。
 struct HousePullResult {
     let changed: Int
@@ -561,7 +591,10 @@ final class HouseSyncEngine: ObservableObject {
             }
             snapshotTop = snapshot.topRevision
             // 一次枚举搞定所有房号的文件数；逐套列目录在 245 套时是 735 次 IO。
-            let diskCounts = MediaStore.fileCountsByRoom()
+            // b82：磁盘枚举移到后台，避免 keys 对账时 500 套 2500 个文件把主线程卡住。
+            let diskCounts = await Task.detached(priority: .utility) {
+                MediaStore.fileCountsByRoom()
+            }.value
             var activeKeys = Set<String>()
             var baselineMediaRevs: [String: Int] = [:]
             let pendingAll = Set(HouseMediaUploadQueue.pendingItems().map { $0.roomKey })
@@ -605,10 +638,16 @@ final class HouseSyncEngine: ObservableObject {
             }
             HouseSyncDeltaStore.setMediaRevs(baselineMediaRevs)
             // keys 含未硬删除的房（含回收站）；本机曾同步过、服务器已不在的房号，按墓碑处理。
+            // b82：快照之后才在本机产生、且还有待上传改动的房不能被当成墓碑删除，
+            // 否则“新建/编辑后立刻 keys 对账”会误删本机数据。
+            let pendingForTombstone = Set(HousePendingRegistry.keys())
             for (key, local) in localByKey
             where !activeKeys.contains(key) && !local.isTrashed
                 && serverRevision(forKey: key) != nil {
                 let rev = max(serverRevision(forKey: key) ?? 1, 1)
+                if rev > snapshotTop && pendingForTombstone.contains(key) {
+                    continue
+                }
                 tombstones.append(RemoteTombstone(
                     roomKey: key, houseUid: local.houseUid,
                     deletedRevision: rev, deletedAt: nil,
@@ -999,6 +1038,7 @@ final class HouseSyncEngine: ObservableObject {
                 progress: 0, label: "这套房媒体 0/\(job.records.count)")
             let fileTotal = job.records.count
             let records = job.records
+            let progressThrottle = MediaProgressThrottle()
             func kindLabel(name: String, kind: String = "") -> String {
                 // 本地记录 kind 偶尔会被旧数据写成 image；扩展名是更可靠的兜底，
                 // 避免任务中心明明在下载视频却显示“图片”。
@@ -1029,6 +1069,9 @@ final class HouseSyncEngine: ObservableObject {
                     }
                 },
                 onFileProgress: { index, name, fraction in
+                    guard progressThrottle.shouldEmit(fileIndex: index, fraction: fraction) else {
+                        return
+                    }
                     let recordKind = index >= 0 && index < records.count
                         ? records[index].kind : ""
                     let label = kindLabel(name: name, kind: recordKind)
