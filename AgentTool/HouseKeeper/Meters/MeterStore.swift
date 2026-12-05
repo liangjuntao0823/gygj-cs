@@ -6,6 +6,7 @@
 
 import Foundation
 import SwiftUI
+import UIKit
 
 @MainActor
 final class MeterStore: ObservableObject {
@@ -34,6 +35,9 @@ final class MeterStore: ObservableObject {
     // MARK: - 加载 / 保存
 
     private func load() {
+        // 先按未配置处理；只有读到有效的 settings.json 且地址非空才置 true，
+        // 避免文件缺失/损坏时沿用上一次的已配置标记。
+        SharedBridge.defaults.set(false, forKey: MeterCloudConfig.endpointConfiguredKey)
         do {
             if let data = try? Data(contentsOf: fileURL) {
                 meters = try JSONDecoder().decode([MeterLedger].self, from: data)
@@ -41,6 +45,11 @@ final class MeterStore: ObservableObject {
             if let data = try? Data(contentsOf: settingsURL) {
                 settings = try JSONDecoder().decode(MeterSettings.self, from: data)
             }
+            // 非 MainActor 的 CloudOps/分享扩展需要读服务器地址：设置加载后同步到共享区。
+            SharedBridge.defaults.set(settings.cloudEndpoint, forKey: MeterCloudConfig.endpointCacheKey)
+            SharedBridge.defaults.set(settings.cloudEndpoint, forKey: SharedBridge.kEndpoint)
+            SharedBridge.defaults.set(!(settings.cloudEndpointRaw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                                      forKey: MeterCloudConfig.endpointConfiguredKey)
             if settings.openId.isEmpty, let link = parseOpenId(from: settings.queryLink) {
                 settings.openId = link
             }
@@ -66,6 +75,10 @@ final class MeterStore: ObservableObject {
         do {
             let data = try JSONEncoder().encode(settings)
             try data.write(to: settingsURL, options: .atomic)
+            SharedBridge.defaults.set(settings.cloudEndpoint, forKey: MeterCloudConfig.endpointCacheKey)
+            SharedBridge.defaults.set(settings.cloudEndpoint, forKey: SharedBridge.kEndpoint)
+            SharedBridge.defaults.set(!(settings.cloudEndpointRaw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                                      forKey: MeterCloudConfig.endpointConfiguredKey)
         } catch {
         }
         // v1.95：设置变化后立即按新开关/间隔重建定时器
@@ -78,7 +91,7 @@ final class MeterStore: ObservableObject {
     // 说明：autoRefreshEnabled 开启时，App 前台运行期间按 autoRefreshMinutes 间隔自动刷新电表并保存；
     // iOS 系统限制 App 被杀后无法后台执行——App 下次打开不会自动补刷（v2.4 起），
     // 总刷新仅手动按钮/下拉刷新，或设置页开启定时刷新后按间隔执行。
-    // 配合低电量本地通知（lowAlertEnabled）即可实现「AI 盯电表」的完整闭环。
+    // 低电量告警由服务器云端轮询经 Bark 推送；App 不能常驻后台，本机本地通知只作为历史遗留开关，不再触发。
 
     private var refreshTimer: Timer?
 
@@ -214,46 +227,6 @@ final class MeterStore: ObservableObject {
         if changed { saveMeters() }
     }
 
-    // MARK: - 低电量提醒（本地通知，每天每户最多一次，防骚扰）
-
-    private let alertDateKey = "meter.lowAlertDate"   // yyyyMMdd，全局每日一次
-
-    func sendLowAlertIfNeeded() {
-        guard settings.lowAlertEnabled else { return }
-        let center = UNUserNotificationCenter.current()
-        let cal = Calendar.current
-        let todayKey = { () -> String in
-            let f = DateFormatter(); f.dateFormat = "yyyyMMdd"; return f.string(from: Date())
-        }()
-        let last = UserDefaults.standard.string(forKey: alertDateKey)
-        guard last != todayKey else { return }
-
-        let low = meters.filter { $0.isLow(threshold: settings.lowThreshold) }
-        let off = meters.filter { $0.isOff }
-        guard !low.isEmpty || !off.isEmpty else { return }
-
-        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
-            guard granted else { return }
-            let content = UNMutableNotificationContent()
-            content.title = "电表预警"
-            var bodyParts: [String] = []
-            if !low.isEmpty {
-                let sample = low.prefix(3).map { "\($0.room.isEmpty ? $0.uid : $0.room) \(String(format: "%.1f", $0.shengyu))度" }
-                bodyParts.append("低电量 \(low.count) 户：" + sample.joined(separator: "、"))
-            }
-            if !off.isEmpty {
-                let sample = off.prefix(3).map { $0.room.isEmpty ? $0.uid : $0.room }
-                bodyParts.append("拉闸 \(off.count) 户：" + sample.joined(separator: "、"))
-            }
-            content.body = bodyParts.joined(separator: "；") + "。请及时充值。"
-            content.userInfo = ["tab": 0]
-            content.sound = .default
-            let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 1, repeats: false)
-            let req = UNNotificationRequest(identifier: "meter.lowAlert", content: content, trigger: trigger)
-            center.add(req)
-            UserDefaults.standard.set(todayKey, forKey: self.alertDateKey)
-        }
-    }
 }
 
 // MARK: - 云端值守：看板快照合并（#236 双模式）
@@ -274,8 +247,11 @@ extension MeterStore {
             guard let idx = meters.firstIndex(where: { $0.uid == row.uid }) else { continue }
             let cloudTs = row.lastOkTs ?? 0
             let localTs = meters[idx].lastRefresh?.timeIntervalSince1970 ?? 0
+            // 刷新记录先并进来：即使云端最近读数比本机旧，服务器历史也仍然值得保留；
+            // 这样 App 打开电表管理时，换机/重装后也能看到服务器那 200 条刷新记录。
+            mergeCloudHistory(idx: idx, cloud: row.history ?? [])
             // 2 秒容差：云端快照比本地最新刷新还旧时，保留本地值，避免旧云数据回盖
-            if cloudTs > 0, localTs > 0, cloudTs + 2 < localTs { continue }
+            if cloudTs > 0, localTs > 0, cloudTs + 2 < localTs { changed = true; continue }
             if let s = row.shengyu, s > 0 { meters[idx].shengyu = s }
             if let l = row.leiji { meters[idx].leiji = l }
             if let z = row.zhuangtai, !z.isEmpty { meters[idx].zhuangtai = z }
@@ -284,6 +260,21 @@ extension MeterStore {
             changed = true
         }
         if changed { saveMeters() }
+    }
+
+    /// 服务器刷新记录并进本机：按时间戳去重、统一升序、同刻以服务器值为准，最多 200 条。
+    private func mergeCloudHistory(idx: Int, cloud: [MeterHistoryPoint]) {
+        guard !cloud.isEmpty else { return }
+        var merged = Dictionary<Int, MeterHistoryPoint>(minimumCapacity: 220)
+        for p in (meters[idx].history ?? []) {
+            merged[Int((p.t * 1000).rounded())] = p
+        }
+        for p in cloud where p.t > 0 {
+            merged[Int((p.t * 1000).rounded())] = p
+        }
+        var ordered = merged.values.sorted { $0.t < $1.t }
+        if ordered.count > 200 { ordered.removeFirst(ordered.count - 200) }
+        meters[idx].history = ordered
     }
 }
 
@@ -297,8 +288,9 @@ struct MeterCloudMeter: Codable {
     let zhuangtai: String?
     let shijian: String?
     let lastOkTs: Double?
+    let history: [MeterHistoryPoint]?
     enum CodingKeys: String, CodingKey {
-        case uid, room, shengyu, leiji, zhuangtai, shijian
+        case uid, room, shengyu, leiji, zhuangtai, shijian, history
         case lastOkTs = "last_ok_ts"
     }
 }
@@ -326,6 +318,7 @@ private struct MeterAckResponse: Codable {
     let meters: Int?
     let enabled: Bool?
     let error: String?
+    let via: String?
 }
 
 enum MeterCloudError: LocalizedError {
@@ -407,9 +400,13 @@ final class MeterCloudSync {
 
     /// nonisolated 只读持久令牌（钥匙串 → 本机兜底文件），供非 MainActor 的路由/账本存储同步判定；
     /// 不依赖 MainActor 内存缓存，避免跨 actor 隔离引用。
+    nonisolated static func persistedToken() -> String? {
+        if let k = KeychainStore.load(MeterCloudConfig.tokenKey), !k.isEmpty { return k }
+        return loadPersistedFileToken()
+    }
+
     nonisolated static func hasPersistedToken() -> Bool {
-        if let k = KeychainStore.load(MeterCloudConfig.tokenKey), !k.isEmpty { return true }
-        return loadPersistedFileToken() != nil
+        (persistedToken() ?? "").isEmpty == false
     }
 
     // 测试诊断：分别读取三个来源的原始状态，不依赖 token 的缓存逻辑，用于定位真机令牌丢失环节
@@ -456,7 +453,7 @@ final class MeterCloudSync {
     // MARK: 地址规范化（宽容用户漏写 http://）
 
     private func normalizedEndpoint(_ raw: String) -> String? {
-        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var s = EndpointSanitizer.clean(raw)
         if s.isEmpty { s = MeterCloudConfig.defaultEndpoint }
         if !s.hasPrefix("http://"), !s.hasPrefix("https://") { s = "http://" + s }
         while s.hasSuffix("/") { s.removeLast() }
@@ -476,8 +473,10 @@ final class MeterCloudSync {
             "lowThreshold": s.lowThreshold,
             "lowAlertEnabled": s.lowAlertEnabled,
             "provider": s.provider.rawValue,
-            // 云端值守服务器轮询间隔（秒）：App 设置页 30/60/120 分钟或自定义，服务端按租户独立调度
-            "pollIntervalSeconds": s.cloudPollMinutes * 60
+            // 云端值守服务器轮询间隔（秒）：App 设置页 1–12 小时或每天固定时间，服务端按租户独立调度
+            "pollIntervalSeconds": s.cloudPollMinutes * 60,
+            "pollMode": s.cloudPollMode,
+            "fixedPollTime": s.cloudFixedTimeText
         ]
         let metersArray: [[String: Any]] = store.meters.map { m in
             ["uid": m.uid, "room": m.room, "pinned": m.isPinned]
@@ -485,6 +484,7 @@ final class MeterCloudSync {
         var payload: [String: Any] = [
             "enabled": enabled,
             "device": "iPhone",
+            "username": CloudUser.username,
             "settings": settingsDict,
             "meters": metersArray
         ]
@@ -503,7 +503,7 @@ final class MeterCloudSync {
         }
         guard let token = token, !token.isEmpty else {
             defaults.set(true, forKey: MeterCloudConfig.dirtyKey)
-            store.cloudStatusText = "未保存云端令牌，请先填写接入码"
+            store.cloudStatusText = "未保存云端令牌，请先在云端配置填写服务器授权码"
             return false
         }
         store.cloudBusy = true
@@ -544,11 +544,11 @@ final class MeterCloudSync {
         }
     }
 
-    // MARK: 首次接入：接入码换长期令牌（成功后仅存本机钥匙串）
+    // MARK: 首次接入：授权码换长期令牌（成功后仅存本机钥匙串）
 
     func enroll(store: MeterStore, code: String) async throws -> String {
         let trimmedCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedCode.isEmpty else { throw MeterCloudError.server("请填写接入码") }
+        guard !trimmedCode.isEmpty else { throw MeterCloudError.server("请填写服务器授权码") }
         guard let endpoint = currentEndpoint(store: store),
               let url = URL(string: endpoint + "/api/meter/enroll") else { throw MeterCloudError.badEndpoint }
         var req = URLRequest(url: url)
@@ -556,6 +556,9 @@ final class MeterCloudSync {
         req.timeoutInterval = 12
         req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
         var enrollPayload: [String: Any] = ["code": trimmedCode, "device": "iPhone"]
+        // b56：把 App 里设置的用户名一起登记到租户，后台不再显示“未命名用户”。
+        let name = CloudUser.username.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty { enrollPayload["username"] = name }
         // 已在通知中心建档则带上 userToken，服务端据此对同用户同设备做 enroll 幂等
         if let ut = KeychainStore.load(NotifyHubConfig.tokenKey), !ut.isEmpty {
             enrollPayload["userToken"] = ut
@@ -565,7 +568,7 @@ final class MeterCloudSync {
         let httpCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
         let obj = try? JSONDecoder().decode(MeterEnrollResponse.self, from: data)
         guard httpCode == 200, obj?.ok == true, let t = obj?.token, !t.isEmpty else {
-            if httpCode == 403 { throw MeterCloudError.server("接入码不正确") }
+            if httpCode == 403 { throw MeterCloudError.server("授权码不正确") }
             if httpCode == 429 { throw MeterCloudError.server("尝试过于频繁，请稍后再试") }
             throw MeterCloudError.server(obj?.error ?? "接入失败（服务器 \(httpCode)）")
         }
@@ -579,6 +582,45 @@ final class MeterCloudSync {
         cachedToken = t
         lastPayloadData = nil
         return t
+    }
+
+    /// b56：连接后改了用户名，立即推给服务器租户档案；后台用户管理随即显示新名字。
+    func pushUsername(_ raw: String) async {
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let endpoint = MeterCloudConfig.persistedEndpoint()
+        guard !name.isEmpty,
+              let token, !token.isEmpty,
+              let url = URL(string: endpoint + "/api/meter/config") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "PUT"
+        req.timeoutInterval = 12
+        req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["username": name])
+        _ = try? await URLSession.shared.data(for: req)
+    }
+
+    /// b56：从服务器租户档案补角色/用户名。纯 App 用户没有通知中心档案，/api/notify/me 拉不到，
+    /// 之前后台把自己设成管理员，App 仍按 normal 隐藏「远程配置 / 后台密码」。
+    func refreshTenantProfile() async {
+        let endpoint = MeterCloudConfig.persistedEndpoint()
+        guard let token, !token.isEmpty,
+              let url = URL(string: endpoint + "/api/meter/config") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 12
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
+        let role = (obj["role"] as? String) ?? "normal"
+        let name = (obj["username"] as? String) ?? ""
+        NotifyHub.shared.applyTenantProfile(role: role, username: name)
+        // 老租户档案里还没有 username：本机已有名字就顺手补推一次，后台不再显示“未命名用户”。
+        if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let local = CloudUser.username.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !local.isEmpty { await pushUsername(local) }
+        }
     }
 
     func clearToken() {
@@ -606,9 +648,19 @@ final class MeterCloudSync {
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             let ack = try? JSONDecoder().decode(MeterAckResponse.self, from: data)
             if code == 200, ack?.ok == true {
-                return "测试推送已发送（\(ack?.sent ?? 0)/\(ack?.total ?? 0) 台设备），请查看手机通知"
+                let total = ack?.total ?? 0
+                if total == 0 {
+                    let via: String
+                    switch ack?.via ?? "" {
+                    case "wecom": via = "企业微信"
+                    case "wechat": via = "微信公众号"
+                    default: via = "副本通道"
+                    }
+                    return "测试推送已发送（\(via)），请查看手机通知"
+                }
+                return "测试推送已发送（\(ack?.sent ?? 0)/\(total) 台设备），请查看手机通知"
             }
-            if (ack?.total ?? 0) == 0 { return "服务器暂未绑定 Bark 设备，请先在服务器配置 Bark Key" }
+            if (ack?.total ?? 0) == 0 { return "服务器暂未绑定 Bark 设备，且企微/微信通道未发送成功，请先检查推送通道" }
             return "测试推送失败（服务器 \(code)）"
         } catch {
             return "测试推送失败：\(error.localizedDescription)"
@@ -645,7 +697,7 @@ final class MeterCloudSync {
             }
             if code == 409 { return ack?.hint ?? "请先开启云端轮询并同步成功后，再点立即轮询" }
             if code == 429 { return "操作太频繁，请 \(ack?.retry_after ?? 10) 秒后再点" }
-            if code == 401 { return "云端令牌已失效，请重新填写电表接入码" }
+            if code == 401 { return "云端令牌已失效，请重新在云端配置填写服务器授权码" }
             let detail = ack?.error.map { "：\($0)" } ?? ""
             return "触发失败（服务器 \(code)）\(detail)"
         } catch {
@@ -704,7 +756,7 @@ final class MeterCloudSync {
 enum NotifyHubConfig {
     static let tokenKey = "notify.hub.userToken"            // Keychain：通知中心用户长期令牌
     static let usernameCacheKey = "notify.hub.username"    // UserDefaults：最近一次用户名（仅展示/预填，非凭据）
-    static let enrollCodeCacheKey = "notify.hub.enrollCode"// UserDefaults：测试期记住接入码方便回填
+    static let enrollCodeCacheKey = "notify.hub.enrollCode"// UserDefaults：测试期记住授权码方便回填
     static let lastSyncKey = "notify.hub.lastSyncAt"
     static let apiPrefix = "/api/notify"
 }
@@ -718,10 +770,33 @@ struct NotifyHubDevice: Codable, Identifiable, Equatable {
     let addedAt: String?
     let lastOkAt: Double?
     let lastError: String?
+    /// 后台可单台关闭；缺省 true，兼容旧服务器档案没有该字段。
+    let enabled: Bool?
     var id: String { deviceId }
+    var isEnabled: Bool { enabled ?? true }
     var displayName: String {
         let n = (name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         return n.isEmpty ? "我的设备" : n
+    }
+}
+
+struct NotifyHubEventChannel: Codable, Identifiable, Equatable {
+    let key: String
+    let name: String?
+    let ok: Bool?
+    let status: String?
+    let error: String?
+    let sent: Int?
+    let total: Int?
+    var id: String { key }
+    var displayName: String {
+        if let name, !name.isEmpty { return name }
+        switch key {
+        case "bark": return "BARK"
+        case "wechat": return "微信公众号"
+        case "wecom": return "企业微信"
+        default: return key
+        }
     }
 }
 
@@ -735,11 +810,76 @@ struct NotifyHubEvent: Codable, Identifiable, Equatable {
     let status: String?
     let sent: Int?
     let total: Int?
+    let count: Int?
+    let source: String?
+    /// b62：服务端按真实投递结果补的通道来源；旧记录没有该字段时为空。
+    let channels: [NotifyHubEventChannel]?
+}
+
+struct NotifyHubChannelHealth: Codable, Identifiable, Equatable {
+    let key: String
+    let name: String?
+    let state: String?
+    let configured: Bool?
+    let enabled: Bool?
+    let healthy: Bool?
+    let reason: String?
+    let detail: String?
+    let lastError: String?
+    let providerCount: Int?
+    var id: String { key }
+    var displayName: String {
+        if let name, !name.isEmpty { return name }
+        switch key {
+        case "bark": return "BARK"
+        case "wechat": return "微信公众号"
+        case "wecom": return "企业微信"
+        default: return key
+        }
+    }
+    var isGreen: Bool { state == "green" }
+    var isRed: Bool { state == "red" }
+    var isGray: Bool { state == "gray" || state == nil }
+}
+
+struct NotifyHubChannelsSnapshot: Codable, Equatable {
+    let ok: Bool?
+    let channels: [NotifyHubChannelHealth]?
+    let active: [String]?
+    let summary: String?
+    let warnings: [String]?
+    let serverTime: String?
 }
 
 struct NotifyHubPrefs: Codable, Equatable {
     var enabled: Bool?
     var modules: [String: Bool]?
+    /// b43：分板块微信公众号开关；缺省视为开，兼容旧服务器档案。
+    var wechatModules: [String: Bool]?
+}
+
+/// 企业微信通道（自建中继）。App 只保存 UserID 和板块开关，不接触 corpid/secret。
+struct NotifyHubWeCom: Codable, Equatable {
+    /// 配置接口回 enabled/modules；投递接口（test/dispatch）也复用同一个 wecom 字段，
+    /// 额外回 ok/error。加在这里兼容两种响应，避免再拆一套模型。
+    var ok: Bool? = nil
+    var enabled: Bool? = nil
+    var userId: String? = nil
+    var modules: [String: Bool]? = nil
+    var verifiedAt: String? = nil
+    var lastOkAt: String? = nil
+    var lastError: String? = nil
+    var globalEnabled: Bool? = nil
+    var channelConfigured: Bool? = nil
+    var followQrAvailable: Bool? = nil
+    var followQrUpdatedAt: String? = nil
+}
+
+struct NotifyHubWeComQR: Codable, Equatable {
+    var data: String? = nil
+    var url: String? = nil
+    var updatedAt: String? = nil
+    var message: String? = nil
 }
 
 struct MeterTemplate: Codable, Equatable {
@@ -759,6 +899,8 @@ private struct NotifyHubResponse: Codable {
     let ok: Bool?
     let token: String?
     let username: String?
+    /// b50：后台角色（admin / normal / single）；旧服务器无此字段时为 nil，按普通用户处理。
+    let role: String?
     let prefs: NotifyHubPrefs?
     let devices: [NotifyHubDevice]?
     let events: [NotifyHubEvent]?
@@ -767,6 +909,33 @@ private struct NotifyHubResponse: Codable {
     let reason: String?
     let sent: Int?
     let total: Int?
+    let wechat: NotifyHubWechatResult?
+    let wecom: NotifyHubWeCom?
+}
+
+private struct NotifyHubWechatResult: Codable {
+    let ok: Bool?
+    let sent: Int?
+    let skipped: Bool?
+    let error: String?
+}
+
+struct WeChatChannelConfig: Codable, Equatable {
+    var enabled: Bool = false
+    var sendKey: String = ""
+    var token: String = ""
+    var appToken: String = ""
+    var uids: String = ""
+    var topicIds: String = ""
+    var id: String = ""
+}
+
+struct WeChatPushSettings: Codable, Equatable {
+    var enabled: Bool = false
+    var serverChan = WeChatChannelConfig()
+    var pushPlus = WeChatChannelConfig()
+    var wxPusher = WeChatChannelConfig()
+    var miao = WeChatChannelConfig()
 }
 
 @MainActor
@@ -775,14 +944,25 @@ final class NotifyHub: ObservableObject {
 
     @Published var isBound = false
     @Published var username = ""
+    /// b50：后台角色，只由服务器档案刷新；失败/未绑定时按普通用户（隐藏管理员入口）。
+    @Published var role = "normal"
     @Published var devices: [NotifyHubDevice] = []
     @Published var events: [NotifyHubEvent] = []
-    @Published var prefs = NotifyHubPrefs(enabled: true, modules: ["meter": true])
+    @Published var prefs = NotifyHubPrefs(enabled: true, modules: ["meter": true, "house": true, "todo": true, "business": true])
     @Published var busy = false
     @Published var statusText: String?
     @Published var lastSyncAt: Date?
     /// 首次绑定通道账号后“自动补一次电表同步”的结果：nil=未触发（无电表令牌/仅添加设备），true/false=补同步成败
     @Published var lastBindMeterSync: Bool?
+    @Published var wechatSettings = WeChatPushSettings()
+    @Published var wechatLastError = ""
+    @Published var wecom = NotifyHubWeCom()
+    @Published var wecomLastError = ""
+    /// b62：后端聚合的 BARK/微信/企微状态，给「通道总览」和状态灯共用，避免布局各请求三套配置。
+    @Published var channels: [NotifyHubChannelHealth] = []
+    @Published var channelSummary = ""
+    @Published var channelWarnings: [String] = []
+    @Published var channelsError = ""
 
     private let defaults = UserDefaults.standard
     private init() {
@@ -792,16 +972,69 @@ final class NotifyHub: ObservableObject {
     }
 
     var token: String? { KeychainStore.load(NotifyHubConfig.tokenKey) }
+    /// 只有后台角色为管理员才展示远程配置 / 后台密码；角色未知一律按普通用户处理。
+    var isAdmin: Bool { role == "admin" }
     var channelEnabled: Bool { prefs.enabled ?? true }
+    /// BARK 主通道可用：总开关开，且至少一台设备没有被后台单独关闭。
+    var hasEnabledBarkDevice: Bool {
+        channelEnabled && devices.contains(where: { $0.isEnabled })
+    }
     var meterModuleEnabled: Bool { prefs.modules?["meter"] ?? true }
+    var houseModuleEnabled: Bool { prefs.modules?["house"] ?? true }
+    var todoModuleEnabled: Bool { prefs.modules?["todo"] ?? true }
+    var businessModuleEnabled: Bool { prefs.modules?["business"] ?? true }
 
-    /// 与电表云端值守共用同一台服务器（8082 同进程挂载 /api/notify），地址在「电表监控设置」里改
+    var meterWechatModuleEnabled: Bool { prefs.wechatModules?["meter"] ?? true }
+    var houseWechatModuleEnabled: Bool { prefs.wechatModules?["house"] ?? true }
+    var todoWechatModuleEnabled: Bool { prefs.wechatModules?["todo"] ?? true }
+    var businessWechatModuleEnabled: Bool { prefs.wechatModules?["business"] ?? true }
+
+    var wecomEnabled: Bool { wecom.enabled ?? false }
+    var wecomUserId: String { (wecom.userId ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+    var wecomGlobalEnabled: Bool { wecom.globalEnabled ?? false }
+    var wecomReady: Bool { wecomGlobalEnabled && wecomEnabled && !wecomUserId.isEmpty }
+    func wecomModuleEnabled(_ key: String) -> Bool { wecom.modules?[key] ?? true }
+
+    func channelHealth(_ key: String) -> NotifyHubChannelHealth? {
+        channels.first(where: { $0.key == key })
+    }
+    var channelSummaryText: String {
+        if !channelSummary.isEmpty { return channelSummary }
+        var names: [String] = []
+        if wechatReady { names.append("微信公众号") }
+        if wecomReady { names.append("企业微信") }
+        if channelEnabled && devices.contains(where: { $0.isEnabled }) { names.insert("BARK", at: 0) }
+        return names.isEmpty ? "当前没有可用通道" : "当前有效通道：" + names.joined(separator: " + ")
+    }
+
+    /// 微信公众号总开关 + 至少一个启用渠道；用于判断“只开微信”的板块能否真正远程送达。
+    var wechatReady: Bool {
+        guard wechatSettings.enabled else { return false }
+        return [wechatSettings.serverChan.enabled, wechatSettings.pushPlus.enabled,
+                wechatSettings.wxPusher.enabled, wechatSettings.miao.enabled].contains(true)
+    }
+
+    /// BARK 专用地址优先；为空时跟随「账号与服务器」的云端地址。
+    /// 默认留空，不再把某一台服务器写死在 BARK 页显示。
     var endpoint: String {
-        var s = MeterStore.shared.settings.cloudEndpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bark = EndpointSanitizer.clean(MeterStore.shared.settings.barkEndpointRaw)
+        var s = bark.isEmpty
+            ? EndpointSanitizer.clean(MeterStore.shared.settings.cloudEndpoint)
+            : bark
         if s.isEmpty { s = MeterCloudConfig.defaultEndpoint }
         if !s.hasPrefix("http://"), !s.hasPrefix("https://") { s = "http://" + s }
         while s.hasSuffix("/") { s.removeLast() }
         return s
+    }
+
+    /// 保存 BARK 专用地址；空字符串表示恢复跟随全局地址。
+    func updateBarkEndpoint(_ raw: String) {
+        let v = EndpointSanitizer.clean(raw)
+        var st = MeterStore.shared.settings
+        st.barkEndpointRaw = v.isEmpty ? nil : v
+        MeterStore.shared.settings = st
+        MeterStore.shared.saveSettings()
+        statusText = nil
     }
 
     func cachedEnrollCode() -> String {
@@ -821,12 +1054,17 @@ final class NotifyHub: ObservableObject {
 
     private func zhError(_ raw: String, httpCode: Int) -> String {
         switch raw {
-        case "invalid_code": return "接入码不正确（测试期固定 123456）"
+        case "invalid_code": return "授权码不正确（测试期固定 123456）"
         case "invalid_bark_key": return "识别不到 Bark Key，请粘贴 Bark App 首页的完整推送链接（形如 http://服务器/一串字符）"
         case "username_exists": return "该用户名已被占用；若是本人换机绑定，请换一个用户名（测试期暂不支持换机找回）"
         case "device_limit": return "该账号绑定设备数已达上限（10 台）"
         case "too_many_attempts": return "失败次数过多，请 10 分钟后再试"
         case "unauthorized": return "登录已失效，请重新绑定"
+        case "wecom_user_id_required": return "先填写企业微信 UserID"
+        case "bad_wecom_user_id": return "UserID 不能包含空格或竖线"
+        case "global_disabled": return "后台还没有开启企业微信通道，请联系管理员"
+        case "wecom_disabled": return "企业微信开关未打开"
+        case "qr_not_uploaded": return "后台还没有上传微信关注码"
         case "unsupported_action": return "不支持的设备操作"
         default:
             let r = raw.isEmpty ? "服务器错误" : raw
@@ -836,17 +1074,22 @@ final class NotifyHub: ObservableObject {
 
     @discardableResult
     private func request(_ sub: String, method: String, body: [String: Any]?,
-                         auth: Bool = true) async throws -> NotifyHubResponse {
+                         auth: Bool = true, bearer: String? = nil) async throws -> NotifyHubResponse {
         guard let url = buildURL(sub) else {
             throw NSError(domain: "NotifyHub", code: -1,
-                          userInfo: [NSLocalizedDescriptionKey: "服务器地址无效，可到「电表监控设置 → 云端轮询 → 电表云端接入」检查服务器地址"])
+                          userInfo: [NSLocalizedDescriptionKey: "服务器地址无效，可到「设置 → 云端配置」检查服务器地址"])
         }
         var req = URLRequest(url: url)
         req.httpMethod = method
         req.timeoutInterval = 12
         req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
-        if auth, let t = token, !t.isEmpty {
-            req.setValue("Bearer \(t)", forHTTPHeaderField: "Authorization")
+        if auth {
+            // b55：首次绑定时通知中心还没有自己的 nt_ 令牌，改用 App 已绑服务器的账号持久令牌；
+            // 服务端据此认出同一个租户，自动建档或续用已有通知用户，用户不再手填授权码。
+            let effective = bearer ?? token
+            if let t = effective, !t.isEmpty {
+                req.setValue("Bearer \(t)", forHTTPHeaderField: "Authorization")
+            }
         }
         if let body {
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
@@ -874,38 +1117,307 @@ final class NotifyHub: ObservableObject {
             username = name
             defaults.set(name, forKey: NotifyHubConfig.usernameCacheKey)
         }
+        if let newRole = obj.role {
+            role = newRole
+        }
         if let p = obj.prefs { prefs = p }
+        if let w = obj.wecom { wecom = w }
         if let d = obj.devices { devices = d }
         if let e = obj.events { events = e }
         defaults.set(Date(), forKey: NotifyHubConfig.lastSyncKey)
         lastSyncAt = Date()
     }
 
+    // MARK: 微信公众号推送（b41）
+    private func requestRaw(_ sub: String, method: String, body: [String: Any]? = nil,
+                            auth: Bool = true, bearer: String? = nil) async throws -> [String: Any] {
+        guard let url = buildURL(sub) else {
+            throw NSError(domain: "NotifyHub", code: -1,
+                          userInfo: [NSLocalizedDescriptionKey: "服务器地址无效"])
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.timeoutInterval = 15
+        req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        if auth {
+            // b55：首次绑定时通知中心还没有自己的 nt_ 令牌，改用 App 已绑服务器的账号持久令牌；
+            // 服务端据此认出同一个租户，自动建档或续用已有通知用户，用户不再手填授权码。
+            let effective = bearer ?? token
+            if let t = effective, !t.isEmpty {
+                req.setValue("Bearer \(t)", forHTTPHeaderField: "Authorization")
+            }
+        }
+        if let body { req.httpBody = try JSONSerialization.data(withJSONObject: body) }
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw NSError(domain: "NotifyHub", code: code,
+                          userInfo: [NSLocalizedDescriptionKey: "服务器返回异常（HTTP \(code)）"])
+        }
+        if code == 401 {
+            throw NSError(domain: "NotifyHub", code: code,
+                          userInfo: [NSLocalizedDescriptionKey: "登录已失效，请重新绑定推送通道"])
+        }
+        guard (200..<300).contains(code) else {
+            throw NSError(domain: "NotifyHub", code: code,
+                          userInfo: [NSLocalizedDescriptionKey: String(describing: obj["error"] ?? obj["reason"] ?? "保存失败")])
+        }
+        return obj
+    }
+
+    // MARK: 企业微信推送（自建中继）
+    private func applyWeCom(_ obj: [String: Any]) {
+        var w = NotifyHubWeCom()
+        w.enabled = obj["enabled"] as? Bool
+        w.userId = obj["userId"] as? String
+        w.verifiedAt = obj["verifiedAt"] as? String
+        w.lastOkAt = obj["lastOkAt"] as? String
+        w.lastError = obj["lastError"] as? String
+        w.globalEnabled = obj["globalEnabled"] as? Bool
+        w.channelConfigured = obj["channelConfigured"] as? Bool
+        w.followQrAvailable = obj["followQrAvailable"] as? Bool
+        w.followQrUpdatedAt = obj["followQrUpdatedAt"] as? String
+        if let raw = obj["modules"] as? [String: Any] {
+            var mods: [String: Bool] = [:]
+            for (k, v) in raw { mods[k] = (v as? Bool) ?? true }
+            w.modules = mods
+        }
+        wecom = w
+    }
+
+    @MainActor
+    func fetchChannels() async {
+        guard isBound else { return }
+        do {
+            let obj = try await requestRaw("channels", method: "GET")
+            let data = try JSONSerialization.data(withJSONObject: obj)
+            let snap = try JSONDecoder().decode(NotifyHubChannelsSnapshot.self, from: data)
+            channels = snap.channels ?? []
+            channelSummary = snap.summary ?? ""
+            channelWarnings = snap.warnings ?? []
+            channelsError = ""
+        } catch {
+            channelsError = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    func fetchWeComSettings() async {
+        guard isBound else { return }
+        do {
+            let obj = try await requestRaw("wecom", method: "GET")
+            applyWeCom(obj)
+            wecomLastError = ""
+        } catch {
+            wecomLastError = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    func saveWeComSettings(enabled: Bool? = nil, userId: String? = nil,
+                           modules: [String: Bool]? = nil) async -> String? {
+        guard isBound else { return "请先在「远程推送」绑定账号" }
+        busy = true; defer { busy = false }
+        var body: [String: Any] = [:]
+        if let enabled { body["enabled"] = enabled }
+        if let userId { body["userId"] = userId.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if let modules, !modules.isEmpty { body["modules"] = modules }
+        guard !body.isEmpty else { return nil }
+        do {
+            let obj = try await requestRaw("wecom", method: "POST", body: body)
+            if obj["ok"] as? Bool == false {
+                let msg = (obj["message"] as? String)
+                    ?? (obj["error"] as? String) ?? "保存失败"
+                wecomLastError = msg
+                return msg
+            }
+            applyWeCom(obj)
+            wecomLastError = ""
+            await fetchChannels()
+            return nil
+        } catch {
+            wecomLastError = error.localizedDescription
+            return error.localizedDescription
+        }
+    }
+
+    @MainActor
+    func testWeCom() async -> String? {
+        guard isBound else { return "请先在「远程推送」绑定账号" }
+        busy = true; defer { busy = false }
+        do {
+            let obj = try await requestRaw("wecom/test", method: "POST", body: [:])
+            await fetchWeComSettings()
+            await fetchChannels()
+            if obj["ok"] as? Bool == true {
+                return "已发送，请到微信「企业微信」会话查看"
+            }
+            return (obj["message"] as? String) ?? (obj["error"] as? String) ?? "发送失败"
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    @MainActor
+    func fetchWeComQR() async -> NotifyHubWeComQR {
+        guard isBound else { return NotifyHubWeComQR(message: "请先绑定推送账号") }
+        do {
+            let obj = try await requestRaw("wecom/qr", method: "GET")
+            if obj["ok"] as? Bool == false {
+                return NotifyHubWeComQR(
+                    message: (obj["message"] as? String) ?? (obj["error"] as? String) ?? "关注码获取失败")
+            }
+            return NotifyHubWeComQR(data: obj["data"] as? String,
+                                    url: obj["url"] as? String,
+                                    updatedAt: obj["updatedAt"] as? String,
+                                    message: nil)
+        } catch {
+            return NotifyHubWeComQR(message: error.localizedDescription)
+        }
+    }
+
+    @MainActor
+    func fetchWeChatSettings() async {
+        guard isBound else { return }
+        do {
+            let obj = try await requestRaw("wechat", method: "GET")
+            applyWeChat(obj)
+            wechatLastError = ""
+        } catch {
+            wechatLastError = error.localizedDescription
+        }
+    }
+
+    private func applyWeChat(_ obj: [String: Any]) {
+        var s = WeChatPushSettings()
+        s.enabled = (obj["enabled"] as? Bool) ?? false
+        let providers = obj["providers"] as? [String: Any] ?? [:]
+        func channel(_ key: String) -> WeChatChannelConfig {
+            let p = providers[key] as? [String: Any] ?? [:]
+            var c = WeChatChannelConfig()
+            c.enabled = (p["enabled"] as? Bool) ?? false
+            c.sendKey = p["sendKey"] as? String ?? ""
+            c.token = p["token"] as? String ?? ""
+            c.appToken = p["appToken"] as? String ?? ""
+            c.uids = p["uids"] as? String ?? ""
+            c.topicIds = p["topicIds"] as? String ?? (p["topicId"] as? String ?? "")
+            c.id = p["id"] as? String ?? ""
+            return c
+        }
+        s.serverChan = channel("serverChan")
+        s.pushPlus = channel("pushPlus")
+        s.wxPusher = channel("wxPusher")
+        s.miao = channel("miao")
+        wechatSettings = s
+    }
+
+    private func weChatBody(_ s: WeChatPushSettings) -> [String: Any] {
+        func dict(_ c: WeChatChannelConfig, fields: [String: String]) -> [String: Any] {
+            var d: [String: Any] = ["enabled": c.enabled]
+            fields.forEach { d[$0.key] = $0.value }
+            return d
+        }
+        return [
+            "enabled": s.enabled,
+            "providers": [
+                "serverChan": dict(s.serverChan, fields: ["sendKey": s.serverChan.sendKey]),
+                "pushPlus": dict(s.pushPlus, fields: ["token": s.pushPlus.token]),
+                "wxPusher": dict(s.wxPusher, fields: ["appToken": s.wxPusher.appToken,
+                                                     "uids": s.wxPusher.uids,
+                                                     "topicIds": s.wxPusher.topicIds]),
+                "miao": dict(s.miao, fields: ["id": s.miao.id])
+            ]
+        ]
+    }
+
+    @MainActor
+    func saveWeChatSettings(_ s: WeChatPushSettings) async -> String? {
+        guard isBound else { return "请先在「远程推送」绑定账号" }
+        busy = true; defer { busy = false }
+        do {
+            let obj = try await requestRaw("wechat", method: "POST", body: weChatBody(s))
+            applyWeChat(obj)
+            wechatLastError = ""
+            await fetchChannels()
+            return nil
+        } catch {
+            wechatLastError = error.localizedDescription
+            return error.localizedDescription
+        }
+    }
+
+    @MainActor
+    func testWeChat() async -> String? {
+        guard isBound else { return "请先在「远程推送」绑定账号" }
+        busy = true; defer { busy = false }
+        do {
+            let obj = try await requestRaw("wechat/test", method: "POST")
+            var parts: [String] = []
+            if let results = obj["results"] as? [String: Any] {
+                for (k, v) in results {
+                    let d = v as? [String: Any] ?? [:]
+                    let ok = (d["ok"] as? Bool) == true
+                    let err = d["error"] as? String ?? ""
+                    parts.append(k + "：" + (ok ? "成功" : "失败 " + err))
+                }
+            }
+            // b62：测试成功后服务端会写 lastOkAt，立即回读聚合状态让状态灯变绿。
+            await fetchChannels()
+            return parts.isEmpty ? "没有启用任何公众号渠道" : parts.joined(separator: "；")
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
     // MARK: 动作
 
-    /// 首次建档注册，或已登录时添加/更新本机设备（同一 register 端点，有 token 自动走更新）
-    func register(code: String, username inputName: String, barkText: String, deviceName: String) async -> String? {
+    /// 首次建档注册，或已登录时添加/更新本机设备（同一 register 端点，有 token 自动走更新）。
+    /// b55：未绑定通知中心时，自动使用 App 绑定服务器保存的持久令牌，不再要求用户输入授权码/令牌。
+    func register(code: String = "", username inputName: String, barkText: String, deviceName: String) async -> String? {
         busy = true
         statusText = nil
         lastBindMeterSync = nil
         defer { busy = false }
         let oldToken = token ?? ""
+        // b58：已接入服务器的账号，优先用租户持久令牌；旧的 nt_ 通知令牌可能已被
+        // 服务器删档/换绑，继续优先发它会被当成“无有效登录”，再退回授权码就报
+        // invalid_code。这里先选租户令牌，老的 nt_ 仅在没有租户令牌时兜底。
+        let tenantToken = (MeterCloudSync.persistedToken() ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let bearer = !tenantToken.isEmpty ? tenantToken : oldToken
+        let fallbackCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
         let body: [String: Any] = [
-            "code": code.trimmingCharacters(in: .whitespacesAndNewlines),
+            "code": bearer.isEmpty
+                ? (fallbackCode.isEmpty ? cachedEnrollCode() : fallbackCode)
+                : "",
             "username": inputName.trimmingCharacters(in: .whitespacesAndNewlines),
             "barkKey": barkText.trimmingCharacters(in: .whitespacesAndNewlines),
             "deviceName": deviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? "我的 iPhone" : deviceName.trimmingCharacters(in: .whitespacesAndNewlines),
-            "platform": "ios"
+            "platform": "ios",
+            // 房源广播时服务器用这个稳定安装标识排除本机，避免本机本地通知和 Bark 各弹一次。
+            "sourceDeviceId": HouseRemoteClient.shared.originDeviceId
         ]
         do {
-            let obj = try await request("register", method: "POST", body: body)
+            var obj: NotifyHubResponse
+            do {
+                obj = try await request("register", method: "POST", body: body,
+                                        bearer: bearer)
+            } catch let e as NSError where (e.code == 401 || e.code == 403)
+                && !tenantToken.isEmpty && bearer != tenantToken {
+                // 旧通知令牌失效时，强制回到租户持久令牌重新建档，不能把
+                // “授权码不正确”甩给已经登录的用户。
+                obj = try await request("register", method: "POST", body: body,
+                                        bearer: tenantToken)
+            }
             applyProfile(obj)
-            rememberEnrollCode(code.trimmingCharacters(in: .whitespacesAndNewlines))
+            if !fallbackCode.isEmpty { rememberEnrollCode(fallbackCode) }
             // 仅首次拿到新的通道账号令牌（注册/换机登录）才补同步；已登录添加设备时 token 不变，不重复推电表配置
             if let newToken = obj.token, !newToken.isEmpty, newToken != oldToken {
                 lastBindMeterSync = await syncMeterBindingAfterRegister()
             }
+            // b62：新增/更换设备后立刻刷新聚合状态，返回上级页时板块开关不会停留在旧可用性。
+            await fetchChannels()
             return nil
         } catch {
             statusText = error.localizedDescription
@@ -915,13 +1427,46 @@ final class NotifyHub: ObservableObject {
 
     /// 绑定成功后自动补一次电表全量配置，把通道 userToken 绑到电表租户；
     /// 修复“先开电表值守、后绑推送通道”时需手动再同步一次的顺序缺口。
-    /// - Returns: nil=本机还没接入电表云端（无电表令牌，跳过，之后开值守 buildPayload 会自动带 token）；true/false=补同步成败
+    /// - Returns: nil=本机还没接入服务器云端（无令牌，跳过，之后开值守 buildPayload 会自动带 token）；true/false=补同步成败
     private func syncMeterBindingAfterRegister() async -> Bool? {
         let sync = MeterCloudSync.shared
         guard sync.hasToken else { return nil }
         let store = MeterStore.shared
         // 保持用户当前值守开关状态，不借绑定动作擅自开启服务器轮询
         return await sync.pushConfig(store: store, enabled: store.settings.cloudWatchEnabled)
+    }
+
+    /// 已绑定旧账号没有本机 source 映射时，启动/进设置页补一次；不新增设备、不改 Bark。
+    /// 服务器只在账号只有一台设备（或设备名唯一匹配）时认领，多台同名设备不会乱猜。
+    func ensureSourceMapping() async {
+        guard isBound else { return }
+        let body: [String: Any] = [
+            "sourceDeviceId": HouseRemoteClient.shared.originDeviceId,
+            "deviceName": UIDevice.current.name,
+            "platform": "ios"
+        ]
+        // 启动时就把账号下的 Bark 设备带回来：待办/经营提醒的远程归属依赖 devices，
+        // 只在设置页刷新会留下“已绑定但 devices 为空”的空窗，导致本机误以为远程可用而漏提醒。
+        if let obj = try? await request("register", method: "POST", body: body) {
+            applyProfile(obj)
+        }
+        // 公众号配置只用于「远程推送」页展示/测试；它不参与本地通知与 Bark 的判定。
+        await fetchWeChatSettings()
+    }
+
+    /// b56：纯 App 用户（没绑通知中心）的角色/用户名由租户档案补。
+    /// 后台「用户管理」把自己设成管理员后，App 必须能拿到 role=admin 才显示两个入口。
+    func applyTenantProfile(role: String, username: String) {
+        let name = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty && self.username.isEmpty {
+            self.username = name
+            defaults.set(name, forKey: NotifyHubConfig.usernameCacheKey)
+        }
+        // 已绑通知中心的用户以 /api/notify/me 为准；但租户档案明确说 admin 时也要升权，
+        // 否则后台只改了租户角色、通知档案还是 normal，入口仍然不出来。
+        if !isBound || role == "admin" {
+            self.role = (role == "admin") ? "admin" : "normal"
+        }
     }
 
     func refreshMe() async {
@@ -944,9 +1489,15 @@ final class NotifyHub: ObservableObject {
             let obj = try await request("test", method: "POST", body: [:])
             let total = obj.total ?? 0
             let sent = obj.sent ?? 0
+            let wechatSent = (obj.wechat?.ok == true) ? (obj.wechat?.sent ?? 0) : 0
+            let wecomSent = (obj.wecom?.ok == true)
             if total == 0 {
+                if wecomSent {
+                    await refreshMe()
+                    return "企业微信已发送，请到微信「企业微信」会话查看"
+                }
                 switch obj.reason {
-                case "no_device": return "账号下还没有可用设备，请先绑定本机 Bark"
+                case "no_device": return "账号下还没有可用设备，也没有可用的企业微信通道"
                 case "user_disabled": return "通道总开关已关闭，请先打开开关"
                 case "module_disabled": return "电表模块通知开关已关闭"
                 case "unknown_user": return "服务器未找到该账号，请重新绑定"
@@ -955,7 +1506,16 @@ final class NotifyHub: ObservableObject {
             }
             if sent > 0 {
                 await refreshMe()
-                return "已投递 \(sent)/\(total) 台设备，请查看 iPhone 通知（仅你本人设备接收）"
+                let wx = wechatSent > 0 ? "；微信公众号 \(wechatSent) 个渠道" : ""
+                return "已投递 \(sent)/\(total) 台设备\(wx)，请查看通知（仅你本人设备接收）"
+            }
+            if wechatSent > 0 {
+                await refreshMe()
+                return "Bark 未投出（0/\(total)），但微信公众号已投递 \(wechatSent) 个渠道"
+            }
+            if wecomSent {
+                await refreshMe()
+                return "Bark 未投出（0/\(total)），但企业微信已发送"
             }
             await refreshMe()
             return "投递失败（0/\(total)），请检查手机 Bark App 的服务器配置与通知权限"
@@ -964,18 +1524,42 @@ final class NotifyHub: ObservableObject {
         }
     }
 
-    /// 总开关 / 电表模块开关；先乐观更新再以服务器档案为准回滚
-    func updatePrefs(channelEnabled: Bool? = nil, meterEnabled: Bool? = nil) async {
+    /// 总开关 / Bark 板块 / 微信板块开关；先乐观更新再以服务器档案为准回滚
+    func updatePrefs(channelEnabled: Bool? = nil,
+                     meterEnabled: Bool? = nil,
+                     houseEnabled: Bool? = nil,
+                     todoEnabled: Bool? = nil,
+                     businessEnabled: Bool? = nil,
+                     meterWechatEnabled: Bool? = nil,
+                     houseWechatEnabled: Bool? = nil,
+                     todoWechatEnabled: Bool? = nil,
+                     businessWechatEnabled: Bool? = nil) async {
         var body: [String: Any] = [:]
         if let channelEnabled {
             body["enabled"] = channelEnabled
             prefs.enabled = channelEnabled
         }
-        if let meterEnabled {
-            body["modules"] = ["meter": meterEnabled]
-            var modules = prefs.modules ?? [:]
-            modules["meter"] = meterEnabled
-            prefs.modules = modules
+        var modules: [String: Bool] = [:]
+        if let meterEnabled { modules["meter"] = meterEnabled }
+        if let houseEnabled { modules["house"] = houseEnabled }
+        if let todoEnabled { modules["todo"] = todoEnabled }
+        if let businessEnabled { modules["business"] = businessEnabled }
+        if !modules.isEmpty {
+            body["modules"] = modules
+            var current = prefs.modules ?? [:]
+            for (key, value) in modules { current[key] = value }
+            prefs.modules = current
+        }
+        var wechatModules: [String: Bool] = [:]
+        if let meterWechatEnabled { wechatModules["meter"] = meterWechatEnabled }
+        if let houseWechatEnabled { wechatModules["house"] = houseWechatEnabled }
+        if let todoWechatEnabled { wechatModules["todo"] = todoWechatEnabled }
+        if let businessWechatEnabled { wechatModules["business"] = businessWechatEnabled }
+        if !wechatModules.isEmpty {
+            body["wechatModules"] = wechatModules
+            var current = prefs.wechatModules ?? [:]
+            for (key, value) in wechatModules { current[key] = value }
+            prefs.wechatModules = current
         }
         guard !body.isEmpty else { return }
         do {
@@ -984,6 +1568,37 @@ final class NotifyHub: ObservableObject {
         } catch {
             statusText = error.localizedDescription
             await refreshMe()
+        }
+    }
+
+    /// 上报本机待办提醒清单；服务端按 dueAt 扫描并经 Bark 投递。
+    /// source 用 App 稳定设备标识，保证同账号多台手机各自的待办不会互相覆盖。
+    func replaceTodoReminders(_ reminders: [[String: Any]]) async -> String? {
+        guard isBound else { return "推送通道未绑定" }
+        do {
+            _ = try await request("reminders", method: "POST", body: [
+                "source": HouseRemoteClient.shared.originDeviceId,
+                "reminders": reminders
+            ])
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    /// 经营提醒：只上传提醒清单（房号文案/到点时间），不上传经营台账。
+    /// source 与待办共用设备标识；notify hub 内部按 source 分别替换，互不覆盖。
+    func replaceBusinessReminders(_ reminders: [[String: Any]]) async -> String? {
+        guard isBound else { return "推送通道未绑定" }
+        do {
+            _ = try await request("reminders", method: "POST", body: [
+                "source": HouseRemoteClient.shared.originDeviceId,
+                "module": "business",
+                "reminders": reminders
+            ])
+            return nil
+        } catch {
+            return error.localizedDescription
         }
     }
 
@@ -1022,6 +1637,24 @@ final class NotifyHub: ObservableObject {
             let obj = try await request("devices", method: "POST",
                                         body: ["action": "remove", "deviceId": device.deviceId])
             applyProfile(obj)
+            await fetchChannels()
+        } catch {
+            statusText = error.localizedDescription
+        }
+    }
+
+    /// 自定义设备显示名（只改服务器档案里的 name，不换 Bark Key）
+    func renameDevice(_ device: NotifyHubDevice, name: String) async {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            let obj = try await request("devices", method: "POST",
+                                        body: ["action": "rename", "deviceId": device.deviceId,
+                                               "name": trimmed])
+            applyProfile(obj)
+            statusText = nil
         } catch {
             statusText = error.localizedDescription
         }
@@ -1031,9 +1664,12 @@ final class NotifyHub: ObservableObject {
     func logout() {
         KeychainStore.save("", for: NotifyHubConfig.tokenKey)
         isBound = false
+        role = "normal"   // b50：退出即收回管理员入口，避免下一位登录用户沿用旧角色
         devices = []
         events = []
         prefs = NotifyHubPrefs(enabled: true, modules: ["meter": true])
+        wecom = NotifyHubWeCom()
+        wecomLastError = ""
         statusText = nil
     }
 }

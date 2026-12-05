@@ -127,9 +127,11 @@ class TestEvaluator(unittest.TestCase):
         self.store = mw.Store(self.tmp.name)
         self.fake = FakePusher()
         self.engine = mw.Engine(self.store, pusher=self.fake)  # type: ignore[arg-type]
+        self.hub = _FakeHub({"ok": True, "sent": 1, "total": 1})
+        self.engine.hub = self.hub
         self.svc = dict(self.store.svc)
         self.svc.update({"low_remind_hours": 24, "off_remind_hours": 24, "notify_recovery": True})
-        self.tenant = {"bark_keys": ["k-iphone"]}
+        self.tenant = {"bark_keys": ["k-iphone"], "notify_user_token": "nt_test"}
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -144,8 +146,8 @@ class TestEvaluator(unittest.TestCase):
         titles = self.engine.evaluate_meter(self.svc, self.tenant, "u1", m, 30.0, now, period_seconds=period)
         self.assertEqual(len(titles), 1)
         self.assertIn("低电量", titles[0])
-        self.assertIn("1-2334上", self.fake.calls[-1][2])
-        self.assertIn("20 度", self.fake.calls[-1][2])
+        self.assertIn("1-2334上", self.hub.calls[-1]["body"])
+        self.assertIn("20 度", self.hub.calls[-1]["body"])
         self.assertTrue(m["low_active"])
         self.assertEqual(m["last_low_push"], now)
 
@@ -205,8 +207,119 @@ class _FakePlatform:
 
     def query_with_retry(self, wechat_id, uid, retries=1):
         if self.fail:
-            raise mw.PlatformError("模拟平台故障")
+            raise mw.PlatformMeterError("模拟平台故障")
         return {"shengyu": "50", "leiji": "9.0", "zhuangtai": "合闸", "shijian": "2026-11-24 13:10:00"}
+
+
+class _FlakyPlatform:
+    """u2 前 N 次查询失败，之后成功；用来证明同一轮会重试到全部成功。"""
+
+    def __init__(self, fail_times: int = 2):
+        self.attempts: dict[str, int] = {}
+        self.fail_times = fail_times
+
+    def index_open_id(self, open_id):
+        return "w1"
+
+    def query_with_retry(self, wechat_id, uid, retries=1):
+        self.attempts[uid] = self.attempts.get(uid, 0) + 1
+        if uid == "u2" and self.attempts[uid] <= self.fail_times:
+            raise mw.PlatformMeterError("模拟 u2 暂时离线")
+        return {"shengyu": "50", "leiji": "9.0", "zhuangtai": "合闸",
+                "shijian": "2026-11-24 13:10:00"}
+
+
+class TestPartialRetryRound(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = mw.Store(self.tmp.name)
+        self.fake = FakePusher()
+        self.engine = mw.Engine(self.store, pusher=self.fake)  # type: ignore[arg-type]
+        self.hub = _FakeHub({"ok": True, "sent": 1, "total": 1})
+        self.engine.hub = self.hub
+        self.engine.make_client = lambda svc: self.platform  # type: ignore[method-assign]
+        self.store.svc.update({"meter_retry_rounds": 10, "meter_retry_wait_seconds": 0,
+                               "request_interval_seconds": 0,
+                               "failure_alert_rounds": 2})
+        self.tenant = {
+            "enabled": True,
+            "settings": {"openId": "ox", "lowThreshold": 30.0, "lowAlertEnabled": True},
+            "meters": [{"uid": "u1", "room": "1-2423"}, {"uid": "u2", "room": "1-2424"}],
+            "bark_keys": ["k1"],
+            "notify_user_token": "nt_test",
+        }
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_one_table_failure_is_retried_until_all_succeed(self):
+        self.platform = _FlakyPlatform()
+        ts = mw._new_tenant_state()
+        self.engine.run_tenant("tok", self.store.svc, self.tenant, ts, False)
+        self.assertEqual(self.platform.attempts["u1"], 1)
+        self.assertEqual(self.platform.attempts["u2"], 3)
+        self.assertEqual(ts["consecutive_failures"], 0)
+        self.assertEqual(ts.get("last_error"), "")
+        self.assertTrue(all(m.get("last_ok_ts") for m in ts["meters"].values()))
+
+    def test_default_retry_rounds_is_ten(self):
+        # 首次全查之外默认再给 10 次重试：u2 连续失败 10 次，第 11 次成功。
+        self.store.svc.pop("meter_retry_rounds", None)
+        self.platform = _FlakyPlatform(fail_times=10)
+        ts = mw._new_tenant_state()
+        self.engine.run_tenant("tok", self.store.svc, self.tenant, ts, False)
+        self.assertEqual(self.platform.attempts["u1"], 1)
+        self.assertEqual(self.platform.attempts["u2"], 11)
+        self.assertEqual(ts["consecutive_failures"], 0)
+
+    def test_retry_success_does_not_send_recovery_notice(self):
+        # 上一轮失败过，但本轮靠重试救回来：不再补发“电表监控恢复”。
+        self.platform = _FlakyPlatform(fail_times=10)
+        ts = mw._new_tenant_state()
+        ts["consecutive_failures"] = 1
+        ts["fail_alerted"] = True
+        self.engine.run_tenant("tok", self.store.svc, self.tenant, ts, False)
+        self.assertEqual(ts["consecutive_failures"], 0)
+        self.assertFalse(any("监控恢复" in t for t in self.hub.titles()))
+
+    def test_first_pass_success_never_sends_monitor_recovery(self):
+        # 即使上一轮失败、本轮第一次就全成功，也不发“电表监控恢复”。
+        self.platform = _FlakyPlatform(fail_times=0)
+        ts = mw._new_tenant_state()
+        ts["consecutive_failures"] = 2
+        ts["fail_alerted"] = True
+        self.engine.run_tenant("tok", self.store.svc, self.tenant, ts, False)
+        self.assertEqual(ts["consecutive_failures"], 0)
+        self.assertFalse(any("监控恢复" in t for t in self.hub.titles()))
+
+    def test_partial_failure_notifies_only_failed_tables(self):
+        # u2 永远失败：u1 只查 1 次；u2 首次 + 10 次重试；失败通知只列 u2。
+        self.platform = _FlakyPlatform(fail_times=999)
+        ts = mw._new_tenant_state()
+        self.engine.run_tenant("tok", self.store.svc, self.tenant, ts, False)
+        self.assertEqual(self.platform.attempts["u1"], 1)
+        self.assertEqual(self.platform.attempts["u2"], 11)
+        self.assertEqual(ts["consecutive_failures"], 1)
+        self.assertIn("1/2", ts["last_error"])
+        titles = self.hub.titles()
+        self.assertEqual(titles.count("【电表查询失败】"), 1)
+        body = self.hub.calls[-1]["body"]
+        self.assertIn("1-2424", body)
+        self.assertIn("u2", body)
+        self.assertNotIn("1-2423", body)
+
+    def test_failure_after_retries_waits_for_next_poll_without_recovery(self):
+        # 失败重试耗尽只发一条失败清单；下一轮成功也不发恢复。
+        self.platform = _FlakyPlatform(fail_times=999)
+        ts = mw._new_tenant_state()
+        self.engine.run_tenant("tok", self.store.svc, self.tenant, ts, False)
+        self.engine.run_tenant("tok", self.store.svc, self.tenant, ts, False)
+        self.assertEqual(ts["consecutive_failures"], 2)
+        self.assertEqual(self.hub.titles().count("【电表查询失败】"), 2)
+        self.platform = _FlakyPlatform(fail_times=0)
+        self.engine.run_tenant("tok", self.store.svc, self.tenant, ts, False)
+        self.assertEqual(ts["consecutive_failures"], 0)
+        self.assertFalse(any("监控恢复" in t for t in self.hub.titles()))
 
 
 class TestFailureRound(unittest.TestCase):
@@ -215,6 +328,8 @@ class TestFailureRound(unittest.TestCase):
         self.store = mw.Store(self.tmp.name)
         self.fake = FakePusher()
         self.engine = mw.Engine(self.store, pusher=self.fake)  # type: ignore[arg-type]
+        self.hub = _FakeHub({"ok": True, "sent": 1, "total": 1})
+        self.engine.hub = self.hub
         self.platform = _FakePlatform()
         self.engine.make_client = lambda svc: self.platform  # type: ignore[method-assign]
         self.store.svc["failure_alert_rounds"] = 3
@@ -223,24 +338,26 @@ class TestFailureRound(unittest.TestCase):
             "settings": {"openId": "ox", "lowThreshold": 30.0, "lowAlertEnabled": True},
             "meters": [{"uid": "u1", "room": "1-2423"}],
             "bark_keys": ["k1"],
+            "notify_user_token": "nt_test",
         }
 
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_alert_after_three_rounds_then_recovery(self):
+    def test_failure_notice_each_round_and_no_recovery(self):
         ts = mw._new_tenant_state()
-        for _ in range(2):
-            self.engine.run_tenant("tok", self.store.svc, self.tenant, ts, False)
-        self.assertFalse(any("监控异常" in t for t in self.fake.titles()))
+        # 每次轮询点重试耗尽后发一条失败清单，不再等 failure_alert_rounds。
         self.engine.run_tenant("tok", self.store.svc, self.tenant, ts, False)
-        self.assertTrue(any("监控异常" in t for t in self.fake.titles()))
-        self.assertEqual(ts["consecutive_failures"], 3)
+        self.assertEqual(ts["consecutive_failures"], 1)
+        self.assertEqual(self.hub.titles().count("【电表查询失败】"), 1)
+        self.engine.run_tenant("tok", self.store.svc, self.tenant, ts, False)
+        self.assertEqual(ts["consecutive_failures"], 2)
+        self.assertEqual(self.hub.titles().count("【电表查询失败】"), 2)
 
         self.platform.fail = False
         self.engine.run_tenant("tok", self.store.svc, self.tenant, ts, False)
         self.assertEqual(ts["consecutive_failures"], 0)
-        self.assertTrue(any("监控恢复" in t for t in self.fake.titles()))
+        self.assertFalse(any("监控恢复" in t for t in self.hub.titles()))
 
 
 class TestStore(unittest.TestCase):
@@ -366,6 +483,30 @@ class TestTenantPollSchedule(unittest.TestCase):
         self.engine.run_all(startup=False, only_due=True)
         self.assertEqual(ran, [token])
 
+    def test_fixed_mode_does_not_run_at_midnight(self):
+        """固定 11:00 的租户，凌晨启动/保存设置不能补跑昨天的任务。"""
+        tenant = {"settings": {"pollMode": "fixed", "fixedPollTime": "11:00"}}
+        midnight = time.mktime((2026, 12, 2, 0, 36, 0, 0, 0, -1))
+        yesterday_noon = time.mktime((2026, 12, 1, 11, 5, 0, 0, 0, -1))
+        self.assertFalse(mw.Engine.tenant_poll_due({}, tenant, 0, midnight))
+        self.assertFalse(mw.Engine.tenant_poll_due({}, tenant, yesterday_noon, midnight))
+
+    def test_fixed_mode_runs_within_grace_only(self):
+        """固定 11:00：11:00～13:00 内可补跑；13:00 之后等下一次。"""
+        tenant = {"settings": {"pollMode": "fixed", "fixedPollTime": "11:00"}}
+        at_1105 = time.mktime((2026, 12, 2, 11, 5, 0, 0, 0, -1))
+        at_1305 = time.mktime((2026, 12, 2, 13, 5, 0, 0, 0, -1))
+        yesterday_noon = time.mktime((2026, 12, 1, 11, 5, 0, 0, 0, -1))
+        self.assertTrue(mw.Engine.tenant_poll_due({}, tenant, 0, at_1105))
+        self.assertTrue(mw.Engine.tenant_poll_due({}, tenant, yesterday_noon, at_1105))
+        self.assertFalse(mw.Engine.tenant_poll_due({}, tenant, 0, at_1305))
+
+    def test_fixed_mode_does_not_repeat_after_today_run(self):
+        tenant = {"settings": {"pollMode": "fixed", "fixedPollTime": "11:00"}}
+        at_1105 = time.mktime((2026, 12, 2, 11, 5, 0, 0, 0, -1))
+        today_1102 = time.mktime((2026, 12, 2, 11, 2, 0, 0, 0, -1))
+        self.assertFalse(mw.Engine.tenant_poll_due({}, tenant, today_1102, at_1105))
+
     def test_run_all_only_due_skips_disabled(self):
         token, _ = self._enroll_enabled(poll=3600)
         self.store.upsert_config(token, {"enabled": False})
@@ -454,10 +595,26 @@ class TestApiFlow(unittest.TestCase):
         self.assertEqual(saved["settings"]["pollIntervalSeconds"], 3600)
         self.assertEqual([m["uid"] for m in saved["meters"]], ["u1", "u2"])
 
+        # 服务器刷新记录：state 里的 history 必须随 /api/meter/state 下发给 App，
+        # 后台电表明细也读同一份，最多 200 条。
+        doc = self.store.load_state_doc()
+        tstate = doc.setdefault("tenants", {}).setdefault(token, {})
+        tstate["meters"] = {
+            "u1": {"room": "1-2334上", "shengyu": 12.5, "leiji": 88.0,
+                   "last_ok_ts": 1700000000.0, "history": [
+                       {"t": 1699999000.0, "s": 15.0, "l": 80.0},
+                       {"t": 1700000000.0, "s": 12.5, "l": 88.0}]},
+            "u2": {"room": "", "shengyu": 3.0, "leiji": 9.0, "last_ok_ts": 1700000000.0},
+        }
+        self.store.save_state_doc(doc)
+
         code, obj = self._req("GET", "/api/meter/state", token=token)
         self.assertEqual(code, 200)
         self.assertEqual(len(obj["meters"]), 2)
         self.assertEqual(obj["meters"][0]["room"], "1-2334上")
+        self.assertEqual(len(obj["meters"][0]["history"]), 2)
+        self.assertEqual(obj["meters"][0]["history"][-1]["s"], 12.5)
+        self.assertEqual(obj["meters"][1]["history"], [])
 
         code, _ = self._req("GET", "/api/meter/state", token="bad-token")
         self.assertEqual(code, 401)
@@ -542,6 +699,13 @@ class _FakeHub:
                            "title": title, "body": body, "data": data, "subtitle": subtitle})
         return self.result
 
+    def render_meter(self, user_token, event_key, data):
+        """测试桩未配置模板：返回 None，走默认硬编码文案。"""
+        return None
+
+    def titles(self):
+        return [c["title"] for c in self.calls]
+
 
 class TestNotifyHubIntegration(unittest.TestCase):
     def setUp(self):
@@ -577,13 +741,21 @@ class TestNotifyHubIntegration(unittest.TestCase):
         self.assertEqual(hub.calls[0]["type"], "low")
         self.assertEqual(self.fake.calls, [])      # hub 已受理，不再直推，避免重复
 
-    def test_push_fallback_when_hub_has_no_device(self):
+    def test_push_no_device_does_not_fallback(self):
         hub = _FakeHub({"ok": False, "sent": 0, "total": 0, "reason": "no_device"})
         self.engine.hub = hub
         tenant = {"notify_user_token": "nt_2", "bark_keys": ["k-legacy"]}
         sent = self.engine._push_tenant(self.svc, tenant, "T", "B", keys=["k-legacy"])
-        self.assertEqual(sent, 1)                  # FakePusher.push_many 返回 (1,1)
-        self.assertEqual(len(self.fake.calls), 1)  # 无设备可投时平滑降级旧直推
+        self.assertEqual(sent, 0)
+        self.assertEqual(self.fake.calls, [])      # 不再降级旧直推
+
+    def test_push_unbound_does_not_send(self):
+        hub = _FakeHub({"ok": True, "sent": 1, "total": 1})
+        self.engine.hub = hub
+        sent = self.engine._push_tenant(self.svc, {"bark_keys": ["k-legacy"]}, "T", "B")
+        self.assertEqual(sent, 0)
+        self.assertEqual(hub.calls, [])
+        self.assertEqual(self.fake.calls, [])
 
     def test_push_user_disabled_does_not_fallback(self):
         hub = _FakeHub({"ok": False, "sent": 0, "total": 0, "reason": "user_disabled"})
@@ -593,11 +765,11 @@ class TestNotifyHubIntegration(unittest.TestCase):
         self.assertEqual(sent, 0)
         self.assertEqual(self.fake.calls, [])      # 用户主动关通道，禁止全局 key 再打扰
 
-    def test_push_without_hub_keeps_legacy_path(self):
+    def test_push_without_hub_does_not_send(self):
         tenant = {"bark_keys": ["k-legacy"]}
         sent = self.engine._push_tenant(self.svc, tenant, "T", "B", keys=["k-legacy"])
-        self.assertEqual(sent, 1)
-        self.assertEqual(len(self.fake.calls), 1)
+        self.assertEqual(sent, 0)
+        self.assertEqual(self.fake.calls, [])
 
 
 class TestPeriodDedupAndEnrollIdempotent(unittest.TestCase):
@@ -606,6 +778,8 @@ class TestPeriodDedupAndEnrollIdempotent(unittest.TestCase):
         self.store = mw.Store(self.tmp.name)
         self.fake = FakePusher()
         self.engine = mw.Engine(self.store, pusher=self.fake)  # type: ignore[arg-type]
+        self.hub = _FakeHub({"ok": True, "sent": 1, "total": 1})
+        self.engine.hub = self.hub
         self.store.svc["enroll_code"] = "123456"
 
     def tearDown(self):
@@ -622,7 +796,7 @@ class TestPeriodDedupAndEnrollIdempotent(unittest.TestCase):
         return {"shengyu": 10, "zhuangtai": "合闸"}
 
     def test_low_alert_only_once_within_period(self):
-        svc, tenant = {}, {"bark_keys": ["k1"]}
+        svc, tenant = {}, {"bark_keys": ["k1"], "notify_user_token": "nt_test"}
         m = self._low_meter()
         first = self.engine.evaluate_meter(svc, tenant, "0123", m, 30, 1000, period_seconds=3600)
         self.assertEqual(len(first), 1)
@@ -631,67 +805,67 @@ class TestPeriodDedupAndEnrollIdempotent(unittest.TestCase):
         m["low_active"] = False
         second = self.engine.evaluate_meter(svc, tenant, "0123", m, 30, 1500, period_seconds=3600)
         self.assertEqual(second, [])
-        self.assertEqual(len(self.fake.calls), 1)
+        self.assertEqual(len(self.hub.calls), 1)
 
     def test_low_alert_again_after_period(self):
-        svc, tenant = {}, {"bark_keys": ["k1"]}
+        svc, tenant = {}, {"bark_keys": ["k1"], "notify_user_token": "nt_test"}
         m = self._low_meter()
         self.engine.evaluate_meter(svc, tenant, "0123", m, 30, 1000, period_seconds=3600)
         m["low_active"] = False
         again = self.engine.evaluate_meter(svc, tenant, "0123", m, 30, 5000, period_seconds=3600)
         self.assertEqual(len(again), 1)
-        self.assertEqual(len(self.fake.calls), 2)
+        self.assertEqual(len(self.hub.calls), 2)
 
     def test_low_alert_disabled_setting_suppresses_alert_and_recovery(self):
         svc = {"notify_recovery": True}
-        tenant = {"bark_keys": ["k1"], "settings": {"lowAlertEnabled": False}}
+        tenant = {"bark_keys": ["k1"], "notify_user_token": "nt_test", "settings": {"lowAlertEnabled": False}}
         m = self._low_meter()
         # 开关关闭：低电量不推告警
         sent = self.engine.evaluate_meter(svc, tenant, "0123", m, 30, 1000, period_seconds=3600)
         self.assertEqual(sent, [])
-        self.assertEqual(self.fake.calls, [])
+        self.assertEqual(self.hub.calls, [])
         # 开关关闭：已记账低电量回升也不发恢复通知
         m["low_active"] = True
         m["shengyu"] = 40
         sent2 = self.engine.evaluate_meter(svc, tenant, "0123", m, 30, 2000, period_seconds=3600)
         self.assertEqual(sent2, [])
-        self.assertEqual(self.fake.calls, [])
+        self.assertEqual(self.hub.calls, [])
         self.assertFalse(m["low_active"])  # 状态仍正常翻转，只是不打扰
 
     def test_low_alert_enabled_by_default(self):
-        svc, tenant = {}, {"bark_keys": ["k1"]}
+        svc, tenant = {}, {"bark_keys": ["k1"], "notify_user_token": "nt_test"}
         m = self._low_meter()
         sent = self.engine.evaluate_meter(svc, tenant, "0123", m, 30, 1000, period_seconds=3600)
         self.assertEqual(len(sent), 1)
-        self.assertEqual(len(self.fake.calls), 1)
+        self.assertEqual(len(self.hub.calls), 1)
 
     def test_low_active_state_repeats_each_period(self):
         # 持续低电量（low_active 保持 True）：同一轮询期内抑制，超过一个轮询期复提醒一次
-        svc, tenant = {}, {"bark_keys": ["k1"]}
+        svc, tenant = {}, {"bark_keys": ["k1"], "notify_user_token": "nt_test"}
         m = self._low_meter()
         self.engine.evaluate_meter(svc, tenant, "0123", m, 30, 1000, period_seconds=3600)
         self.assertTrue(m["low_active"])
         # 未超期：抑制
         self.assertEqual(self.engine.evaluate_meter(svc, tenant, "0123", m, 30, 2000, period_seconds=3600), [])
-        self.assertEqual(len(self.fake.calls), 1)
+        self.assertEqual(len(self.hub.calls), 1)
         # 超期：复推
         again = self.engine.evaluate_meter(svc, tenant, "0123", m, 30, 5000, period_seconds=3600)
         self.assertEqual(len(again), 1)
-        self.assertEqual(len(self.fake.calls), 2)
+        self.assertEqual(len(self.hub.calls), 2)
 
     def test_off_active_state_repeats_each_period(self):
         # 持续拉闸（off_active 保持 True）：同一轮询期内抑制，超过一个轮询期复提醒一次（与低电量口径一致）
-        svc, tenant = {}, {"bark_keys": ["k1"]}
+        svc, tenant = {}, {"bark_keys": ["k1"], "notify_user_token": "nt_test"}
         m = {"shengyu": 10, "zhuangtai": "拉闸"}
         self.engine.evaluate_meter(svc, tenant, "0123", m, 30, 1000, period_seconds=3600)
         self.assertTrue(m["off_active"])
         # 未超期：抑制
         self.assertEqual(self.engine.evaluate_meter(svc, tenant, "0123", m, 30, 2000, period_seconds=3600), [])
-        self.assertEqual(len(self.fake.calls), 1)
+        self.assertEqual(len(self.hub.calls), 1)
         # 超期：复推
         again = self.engine.evaluate_meter(svc, tenant, "0123", m, 30, 5000, period_seconds=3600)
         self.assertEqual(len(again), 1)
-        self.assertEqual(len(self.fake.calls), 2)
+        self.assertEqual(len(self.hub.calls), 2)
 
     def test_enroll_idempotent_same_user_and_device(self):
         t1 = self.store.enroll("123456", "iphone", user_token="nt_x")
@@ -705,6 +879,69 @@ class TestPeriodDedupAndEnrollIdempotent(unittest.TestCase):
         t4 = self.store.enroll("123456", "iphone")
         self.assertNotEqual(t1, t4)
 
+
+class FixedPollScheduleTests(unittest.TestCase):
+    """b64：每天固定 HH:mm 轮询的到期判断（服务器本地时间）。"""
+
+    def _ts(self, y, mo, d, h, mi):
+        return time.mktime((y, mo, d, h, mi, 0, 0, 0, -1))
+
+    def _tenant(self, hm="08:00"):
+        return {"settings": {"pollMode": "fixed", "fixedPollTime": hm}}
+
+    def test_fixed_time_parse_and_default(self):
+        self.assertEqual(mw.parse_fixed_time("7:05"), (7, 5))
+        self.assertIsNone(mw.parse_fixed_time("24:00"))
+        self.assertIsNone(mw.parse_fixed_time("8点"))
+        self.assertEqual(mw.normalize_fixed_time("7:05"), "07:05")
+        self.assertEqual(mw.normalize_fixed_time("bad"), "08:00")
+        self.assertEqual(mw.normalize_poll_mode("FIXED"), "fixed")
+        self.assertEqual(mw.normalize_poll_mode(""), "interval")
+
+    def test_period_and_text(self):
+        t = self._tenant()
+        self.assertEqual(mw.Engine.tenant_poll_period({}, t), 86400)
+        self.assertEqual(mw.Engine.tenant_poll_text({}, t), "每天 08:00 轮询")
+        t2 = {"settings": {"pollMode": "interval", "pollIntervalSeconds": 7200}}
+        self.assertEqual(mw.Engine.tenant_poll_period({}, t2), 7200)
+        self.assertEqual(mw.Engine.tenant_poll_text({}, t2), "每 2 小时轮询")
+
+    def test_fixed_due_today_after_scheduled(self):
+        t = self._tenant("08:00")
+        now = self._ts(2026, 12, 1, 9, 0)
+        # 今天 08:00 已过，今天还没跑过 → 到期
+        self.assertTrue(mw.Engine.tenant_poll_due({}, t, self._ts(2026, 11, 30, 9, 0), now))
+        # 今天 08:30 跑过 → 不到期
+        self.assertFalse(mw.Engine.tenant_poll_due({}, t, self._ts(2026, 12, 1, 8, 30), now))
+
+    def test_fixed_due_today_before_scheduled(self):
+        t = self._tenant("08:00")
+        now = self._ts(2026, 12, 1, 7, 0)
+        # 今天还没到点；昨天 09:00 跑过 → 不到期，干等到今天 08:00
+        self.assertFalse(mw.Engine.tenant_poll_due({}, t, self._ts(2026, 11, 30, 9, 0), now))
+        # 昨天 07:00 跑过、昨天 08:00 漏了，也不能在今天 07:00 提前补跑
+        self.assertFalse(mw.Engine.tenant_poll_due({}, t, self._ts(2026, 11, 30, 7, 0), now))
+
+    def test_interval_mode_unchanged(self):
+        t = {"settings": {"pollMode": "interval", "pollIntervalSeconds": 3600}}
+        now = self._ts(2026, 12, 1, 9, 0)
+        self.assertFalse(mw.Engine.tenant_poll_due({}, t, now - 1800, now))
+        self.assertTrue(mw.Engine.tenant_poll_due({}, t, now - 3600, now))
+
+
+class MeterHistoryTests(unittest.TestCase):
+    def test_append_history_merges_within_30s_and_caps_200(self):
+        m = mw._new_meter_state("1-2334上")
+        mw.append_meter_history(m, 1000.0, 10.0, 20.0)
+        mw.append_meter_history(m, 1010.0, 9.0, 21.0)
+        self.assertEqual(len(m["history"]), 1)
+        self.assertEqual(m["history"][0]["s"], 9.0)
+        mw.append_meter_history(m, 1100.0, 8.0, 22.0)
+        self.assertEqual(len(m["history"]), 2)
+        for i in range(300):
+            mw.append_meter_history(m, 1200.0 + i * 60, float(i), float(i))
+        self.assertEqual(len(m["history"]), 200)
+        self.assertEqual(m["history"][-1]["s"], 299.0)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

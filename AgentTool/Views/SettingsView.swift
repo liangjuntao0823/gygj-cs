@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import SwiftData
 import UniformTypeIdentifiers
 import PhotosUI
@@ -53,7 +54,6 @@ struct SettingsView: View {
     @State private var clearType: DataBackupManager.BackupType? = nil
     @State private var showClearConfirm = false
     @State private var showVersionHistory = false
-    @State private var showMigration = false
     @State private var showBillTemplate = false
     @State private var showTrash = false   // v1.3：回收站入口从工作台移至设置页
     @State private var showTaskCenter = false   // 左上角常显按钮 → 任务中心
@@ -67,18 +67,6 @@ struct SettingsView: View {
     @State private var showBackupCenterRestore = false // 恢复选择器
     @State private var showLogsView = false           // 操作日志
     @State private var showCrashLogsView = false      // v1.17 需求2：崩溃日志查看器（内置，右上角导出 txt）
-    // v2.7（P2⑯）：手动触发桶孤儿媒体清理
-    @State private var showOrphanCleanConfirm = false
-    @State private var orphanCleanResult: String?
-    @State private var orphanCleaning = false
-    @State private var orphanList: [HouseListView.OrphanMedia] = []   // b117：扫描到的孤儿清单
-    @State private var showOrphanListConfirm = false                    // b117：列出清单后二次确认
-    // v2.47：扫描进度弹窗
-    @State private var scanFraction = 0.0
-    @State private var scanStageText = ""
-    @State private var orphanControl: HouseListView.OrphanScanControl?
-    @State private var orphanScanBackgrounded = false
-    @State private var orphanTaskID: UUID?
     @AppStorage("autoBackupRetentionDays") private var backupRetentionDays = 7   // 自动备份保留天数（默认7天，可调）
     @State private var autoBackupEnabled = false
     @State private var backupFrequency = "day"
@@ -98,7 +86,7 @@ struct SettingsView: View {
     @State private var meterLinkTip: String?
     /// v2.18：全量备份进度（0~1）；nil = 没在跑。此前只有一句「正在生成全量备份…」，几十秒没反馈像卡死
     @ObservedObject private var backupProgress = FullBackupProgressHub.shared
-    // b206：一级菜单「云端推送」副标题实时反映绑定账号、设备数与电表通知开关
+    // b43：一级菜单「远程推送」副标题实时反映绑定账号、设备数与总开关
     @ObservedObject private var notifyHub = NotifyHub.shared
 
     /// v1.41：刷新分享水印入口副标题（返回设置页 / 页面出现时读取最新 store，立即反映开关状态）
@@ -120,7 +108,9 @@ struct SettingsView: View {
     private func updateStatusText() -> String {
         switch updateCenter.checkState {
         case .checking: return "检查中…"
-        case .failed: return "连不上云端"
+        case .failed:
+            if let d = updateCenter.failureDetail, !d.isEmpty { return "检查失败：\(d)" }
+            return "连不上云端"
         case .upToDate: return "已是最新"
         case .idle: return updateCenter.available == nil ? "" : "有新版本"
         }
@@ -131,7 +121,7 @@ struct SettingsView: View {
         CrashLogCollector.totalBytes()
     }
 
-    // MARK: - 组 1：账号与云端（v2.18 设置页重排）
+    // MARK: - 组 1：账号与服务器（v2.18 设置页重排）
 
     private var accountSection: some View {
         Section {
@@ -139,7 +129,7 @@ struct SettingsView: View {
                 Label {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("我的用户名")
-                        Text("操作日志 / 分享 / 统计都带这个名字；在「云端配置」里可下拉选云端已有的用户名")
+                        Text("操作日志 / 分享 / 统计都带这个名字")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -152,12 +142,12 @@ struct SettingsView: View {
                     .foregroundColor(CloudUser.username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .red : .secondary)
             }
             NavigationLink {
-                CosConfigView()
+                ServerConfigView()
             } label: {
                 Label {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("云端配置")
-                        Text("COS 存储桶 / 密钥 / 自定义域名 / 云函数地址")
+                        Text("服务器配置")
+                        Text("服务器地址 / 授权 / 用户名")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -165,30 +155,16 @@ struct SettingsView: View {
                     Image(systemName: "server.rack")
                 }
             }
-            NavigationLink {
-                AdminPasswordView()
-            } label: {
-                Label {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("管理后台口令")
-                        Text("网页版登录用 · App 内自动免登录")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                } icon: {
-                    Image(systemName: "lock.shield")
-                }
-            }
         } header: {
-            Text("账号与云端")
+            Text("账号与服务器")
         } footer: {
-            Text("云端配置决定房源图片/视频传到哪个桶、分享卡片用哪个域名；配好后可导出部署包给别的房东自建后台。")
+            Text("服务器配置决定房源台账、图片/视频存到哪台服务器，媒体文件直接存该服务器本地磁盘。")
         }
     }
 
     // MARK: - 组 2：分享与展示
 
-    private static let shareSectionFooter = "这一组只决定「分享出去的东西长什么样、有效期多久、要不要水印和压缩」。桶、密钥、域名在上一组「账号与云端」里。"
+    private static let shareSectionFooter = "这一组只决定「分享出去的东西长什么样、有效期多久、要不要水印和压缩」。服务器地址与授权在上一组「账号与服务器」里。"
     private var shareSection: some View {
         Section {
             NavigationLink {
@@ -280,8 +256,8 @@ struct SettingsView: View {
             } label: {
                 Label {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("重建全部分享链接")
-                        Text("清掉云端旧分享页后逐间重建；已经发出去的旧链接会立即失效")
+                        Text("刷新全部分享素材")
+                        Text("重传每套封面/视频首帧与二维码；旧链接继续有效，打开即最新")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -334,63 +310,6 @@ struct SettingsView: View {
                     Text(aiCacheSizeText())
                         .foregroundColor(.secondary)
                 }
-            }
-            // v2.7（P2⑯）：手动触发桶孤儿媒体清理——b117：先扫描列清单，用户确认后再删
-            Button {
-                startOrphanScan()
-            } label: {
-                Label {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(orphanCleaning ? "正在扫描云端…" : "清理桶孤儿媒体")
-                        Text("先列出孤儿名单+详细路径，确认后再删除；操作日志会记录")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                } icon: {
-                    Image(systemName: "trash.circle")
-                }
-            }
-            .disabled(orphanCleaning)
-
-            // b117：列出孤儿清单的确认弹窗
-            .alert("发现 \(orphanList.count) 个孤儿媒体", isPresented: $showOrphanListConfirm) {
-                Button("取消", role: .cancel) { orphanList = [] }
-                Button("确认删除", role: .destructive) {
-                    orphanCleaning = true
-                    Task {
-                    await MediaActivityGate.shared.beginCleanup()
-                    defer { Task { await MediaActivityGate.shared.endCleanup() } }
-                        do {
-                            guard let config = CosConfig.load() else {
-                                orphanCleanResult = "请先在「云端配置」填写 COS 配置"
-                                return
-                            }
-                            let list = orphanList
-                            let deleted = await HouseListView.deleteOrphanMedia(list, config: config)
-                            let paths = list.prefix(20).map { $0.path }.joined(separator: "\n")
-                            let more = list.count > 20 ? "\n…等共 \(list.count) 个" : ""
-                            BackupLogStore.log(category: "同步", action: "桶孤儿清理（手动）", result: deleted == list.count ? "成功" : "部分成功",
-                                               detail: "删除 \(deleted)/\(list.count) 个：\n\(paths)\(more)", cloud: true)
-                            orphanCleanResult = "已删除 \(deleted)/\(list.count) 个孤儿媒体（详见操作日志）"
-                        } catch {
-                            orphanCleanResult = "清理失败：\(error.localizedDescription)"
-                        }
-                        orphanList = []
-                        orphanCleaning = false
-                    }
-                }
-            } message: {
-                let preview = orphanList.prefix(15).map { $0.path }.joined(separator: "\n")
-                let more = orphanList.count > 15 ? "\n…等共 \(orphanList.count) 个" : ""
-                Text("以下文件不在任何房源账本名单里，将被删除：\n\(preview)\(more)")
-            }
-            .alert("桶孤儿清理", isPresented: Binding(
-                get: { orphanCleanResult != nil },
-                set: { if !$0 { orphanCleanResult = nil } }
-            )) {
-                Button("好", role: .cancel) { orphanCleanResult = nil }
-            } message: {
-                Text(orphanCleanResult ?? "")
             }
             Button {
                 openHouseDataFolder()
@@ -538,18 +457,6 @@ struct SettingsView: View {
                     Image(systemName: "folder")
                 }
             }
-            Button { showMigration = true } label: {
-                Label {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("换机迁移")
-                        Text("导出 .zfgj 迁移包拷到新手机，一次性复制；不是日常同步")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                } icon: {
-                    Image(systemName: "iphone.and.arrow.forward")
-                }
-            }
             NavigationLink {
                 MediaPendingView()
             } label: {
@@ -686,8 +593,8 @@ struct SettingsView: View {
             } label: {
                 Label {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("云端推送通道")
-                        Text("账号隔离 · 多设备 Bark · 电表/到期/收租")
+                        Text("BARK 推送设置")
+                        Text("账号隔离 · 多设备 Bark · 通道测试")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -838,14 +745,6 @@ struct SettingsView: View {
         NavigationStack {
             settingsFormFull
         }
-        .overlay {
-            if orphanCleaning && !orphanScanBackgrounded {
-                OrphanScanProgressOverlay(
-                    fraction: scanFraction, stage: scanStageText,
-                    onBackground: { orphanScanBackgrounded = true },
-                    onCancel: { Task { await orphanControl?.cancel() } })
-            }
-        }
     }
 
     /// v1.6：设置页主体拆为独立属性（避免 body 表达式 type-check 超时）
@@ -896,82 +795,6 @@ struct SettingsView: View {
             }
     }
 
-    /// 开扫：建控制令牌与中心任务，注册重试入口（重试时整体重新建一套）
-    @MainActor
-    private func startOrphanScan() {
-        orphanCleaning = true
-        orphanScanBackgrounded = false
-        scanFraction = 0
-        let control = HouseListView.OrphanScanControl()
-        orphanControl = control
-        orphanTaskID = SyncTaskCenter.shared.begin(
-            kind: .orphan, title: "清理桶孤儿媒体", total: 1)
-        TaskRetryPerformer.shared.orphanScan = {
-            await startOrphanScanAndRun()
-        }
-        Task {
-            await MediaActivityGate.shared.beginCleanup()
-            defer { Task { await MediaActivityGate.shared.endCleanup() } }
-            await runOrphanScan(control: control)
-        }
-    }
-
-    /// 重试入口：重新建一套令牌与任务再跑
-    @MainActor
-    private func startOrphanScanAndRun() async {
-        orphanCleaning = true
-        orphanScanBackgrounded = false
-        scanFraction = 0
-        let control = HouseListView.OrphanScanControl()
-        orphanControl = control
-        orphanTaskID = SyncTaskCenter.shared.begin(
-            kind: .orphan, title: "清理桶孤儿媒体", total: 1)
-        await MediaActivityGate.shared.beginCleanup()
-        defer { Task { await MediaActivityGate.shared.endCleanup() } }
-        await runOrphanScan(control: control)
-    }
-
-    /// 孤儿扫描主流程（手动触发与任务中心重试共用）。
-    /// 取消：立即停止扫描，一个文件都不删，进最近完成并写明已取消。
-    @MainActor
-    private func runOrphanScan(control: HouseListView.OrphanScanControl) async {
-        guard let id = orphanTaskID else { return }
-        do {
-            guard let config = CosConfig.load() else {
-                orphanCleanResult = "请先在「云端配置」填写 COS 配置"
-                SyncTaskCenter.shared.finish(id: id, success: false,
-                                            failure: "没读到 COS 配置，先到「云端配置」填好再重试")
-                orphanCleaning = false
-                return
-            }
-            let list = try await HouseListView.scanOrphanMedia(config: config, control: control) { done, total, room in
-                Task { @MainActor in
-                    scanFraction = Double(done) / Double(max(1, total))
-                    scanStageText = room.isEmpty ? "正在列桶…" : "正在核对 \(room)（\(done)/\(total)）"
-                    SyncTaskCenter.shared.advance(id: id, done: done, total: max(1, total),
-                                                  note: "正在核对 \(room)")
-                }
-            }
-            if await control.isCancelled {
-                // 取消本次：停止扫描，不删任何文件
-                SyncTaskCenter.shared.cancel(id: id, note: "已取消本次扫描，未删除任何文件")
-                orphanCleanResult = "已取消本次扫描，未删除任何文件"
-            } else if list.isEmpty {
-                orphanCleanResult = "扫描完成：没有发现孤儿媒体"
-                SyncTaskCenter.shared.finish(id: id, success: true, note: "没有发现孤儿媒体")
-            } else {
-                orphanList = list
-                SyncTaskCenter.shared.finish(id: id, success: true,
-                                            note: "发现 \(list.count) 个孤儿，确认名单后再删")
-                showOrphanListConfirm = true
-            }
-        } catch {
-            orphanCleanResult = "扫描失败：\(error.localizedDescription)"
-            SyncTaskCenter.shared.finish(id: id, success: false,
-                                        failure: "扫描失败：\(error.localizedDescription)，点重试")
-        }
-        orphanCleaning = false
-    }
 
     /// 导航栏（回收站入口）与进入页面时的初始化
     private var settingsFormChrome: some View {
@@ -1035,8 +858,8 @@ struct SettingsView: View {
         Form {
                 // v2.23：前 6 组改成一级菜单，内容进二级页；最下面「关于」保持原样
                 Section {
-                    settingsRow("账号与云端", icon: "person.crop.circle",
-                                subtitle: "我的用户名 · 云端配置（桶/密钥/域名）· 管理后台口令") { AccountSettingsPage() }
+                    settingsRow("账号与服务器", icon: "person.crop.circle",
+                                subtitle: "我的用户名 · 服务器地址") { AccountSettingsPage() }
                     settingsRow("分享与展示", icon: "square.and.arrow.up",
                                 subtitle: "名片 · 公开选房链接 · 有效期 · 水印 · 压缩 · 重建分享链接") { ShareSettingsPage() }
                     settingsRow("备份与安全", icon: "externaldrive.badge.checkmark",
@@ -1044,16 +867,17 @@ struct SettingsView: View {
                     settingsRow("账单与默认值", icon: "yensign.circle",
                                 subtitle: "电费 / 水费单价 · 默认预存 · 账单模板") { DefaultsSettingsPage() }
                     settingsRow("外部服务", icon: "antenna.radiowaves.left.and.right",
-                                subtitle: "电表监控 · 安居客后台 · AI 助手") { ServicesSettingsPage() }
-                    settingsRow("云端推送", icon: "bell.badge.fill",
+                                subtitle: "电表监控 · 安居客后台 · AI 助手 · 电梯码") { ServicesSettingsPage() }
+                    settingsRow("远程推送", icon: "bell.badge.fill",
                                 subtitle: notifyHub.isBound
-                                    ? "\(notifyHub.username.isEmpty ? "已绑定" : notifyHub.username) · \(notifyHub.devices.count) 台设备 · 电表通知\(notifyHub.channelEnabled && notifyHub.meterModuleEnabled ? "开" : "关")"
-                                    : "未绑定 · 电表告警 / 将来到期收租通知") { CloudPushSettingsView() }
+                                    ? "\(notifyHub.username.isEmpty ? "已绑定" : notifyHub.username) · \(notifyHub.devices.count) 台设备 · 业务通知\(notifyHub.channelEnabled ? "开" : "关")"
+                                    : "未绑定 · BARK / 微信公众号 · 板块双开关") { CloudPushSettingsView() }
+                    settingsRow("后台与运营", icon: "chart.bar.xaxis",
+                                subtitle: notifyHub.isAdmin
+                                    ? "远程配置 · 获客分析 · 分享记录 · 后台密码"
+                                    : "获客分析 · 分享记录") { AdminOpsSettingsPage() }
                     settingsRow("存储与清理", icon: "internaldrive",
-                                subtitle: "数据文件夹 · AI 产物 · 下载的安装包 · 桶孤儿媒体") { StorageSettingsPage() }
-                    // v2.51：电梯码（全屏展示 + 更换 + 一键打开方式）
-                    settingsRow("电梯码", icon: "qrcode",
-                                subtitle: "全屏展示 · 更换二维码 · 一键打开方式") { ElevatorCodeSettingsPage() }
+                                subtitle: "数据文件夹 · AI 产物 · 下载的安装包 · 服务器孤儿媒体") { StorageSettingsPage() }
                 } header: {
                     Text("设置")
                 } footer: {
@@ -1107,9 +931,6 @@ struct SettingsView: View {
             .sheet(isPresented: $showVersionHistory) {
                 VersionHistoryView()
             }
-            .sheet(isPresented: $showMigration) {
-                MigrationView()
-            }
             .sheet(isPresented: $showBillTemplate) {
                 BillTemplateSettingsView()
             }
@@ -1141,14 +962,14 @@ struct SettingsView: View {
             }
             // v1.6：房源分享缓存刷新（二级确认，防止误触导致全部链接失效）
             // v1.54：升级为「全量重建」——云端旧分享页全部删除（旧链接立即失效），并给每间房重新生成最新 H5
-            .confirmationDialog("重建全部房源分享链接", isPresented: $showHouseCacheConfirm, titleVisibility: .visible) {
-                Button("清空并重建全部", role: .destructive) {
+            .confirmationDialog("刷新全部房源分享素材", isPresented: $showHouseCacheConfirm, titleVisibility: .visible) {
+                Button("刷新全部", role: .none) {
                     ShareCacheStore.clearAll()
                     rebuildAllShareH5()
                 }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("将重建全部房源的分享链接：云端旧分享页全部删除（旧链接立即失效），并为每间房重新生成最新 H5。确定继续吗？")
+                Text("将重新上传每套的 400px 封面、640px 视频首帧和二维码到服务器；已经发出去的分享链接不会失效，打开就是最新素材。")
             }
             .alert("重建全部分享链接", isPresented: Binding(
                 get: { houseCacheTip != nil },
@@ -1173,49 +994,24 @@ struct SettingsView: View {
 
     // MARK: - 逻辑
 
-    // v1.54：全量重建全部房源的脱敏版分享 H5——
-    // 云端旧分享页全部删除（旧链接立即失效）+ 每间房重新生成最新 H5（无媒体房源只删旧页不生成）
+    // App 内分享不生成 H5 分享链接；旧桶遮罩分享页重建入口保留占位，不再回退旧桶
     private func rebuildAllShareH5() {
-        guard let ctx = houseModelContext,
-              let config = CosConfig.load(), config.isValid else {
-            houseCacheTip = "请先到「云端配置」填写 COS 配置并验证通过"
+        guard houseModelContext != nil else {
+            houseCacheTip = "数据容器不可用，请重启 App 后重试"
             return
         }
-        let houses = (try? ctx.fetch(FetchDescriptor<House>())) ?? []
-        let active = houses.filter { !($0.isDeleted ?? false) }
-        let profile = CosUploader.loadShareProfile()
-        // 主线程先拷贝全部值类型，Task 内不再触碰 SwiftData 模型
-        let items = active.map { h -> (files: [ShareMediaFile], roomKey: String, info: ShareHouseInfo) in
-            (
-                h.mediaItems.map { ShareMediaFile(name: $0.fileName, kind: $0.kind) },
-                h.mediaRoomKey,
-                ShareHouseInfo(
-                    displayRoomNo: h.displayRoomNo,
-                    towerLabel: h.towerLabel,
-                    layout: h.layout,
-                    statusLabel: h.status.label,
-                    priceText: h.priceText,
-                    landlord: h.landlord,
-                    password: h.password,
-                    remark: h.remark,
-                    name: profile.name,
-                    phone: profile.phone
-                )
-            )
+        // 新架构 H5 由服务器按签名实时渲染，无需重建页面；这里刷新每套的分享封面/视频首帧与二维码，
+        // 已经发出去的旧链接继续有效，打开即看到最新图片和名片。
+        let houses = HouseRepository.shared.fetchAllSorted().filter { !$0.mediaItems.isEmpty }
+        let keys = houses.map { $0.mediaRoomKey }
+        let media = houses.map { h in
+            h.mediaItems.map { ShareMediaFile(name: $0.fileName, kind: $0.kind) }
         }
-        houseCacheTip = "正在重建 \(active.count) 套房源的分享链接…"
         Task {
-            var ok = 0, fail = 0
-            for it in items {
-                do {
-                    _ = try await CosUploader.autoRegenerateMaskedShare(mediaFiles: it.files, roomKey: it.roomKey, info: it.info, config: config)
-                    ok += 1
-                } catch {
-                    fail += 1
-                }
-            }
+            await ShareAssetUploader.prepare(roomKeys: keys, mediaByRoom: media)
+            _ = await ShareAssetUploader.ensureQRCode()
             await MainActor.run {
-                houseCacheTip = "分享链接已全部重建：\(ok) 间成功" + (fail > 0 ? "，\(fail) 间失败（可再次刷新重试）" : "") + "\n旧分享链接已全部失效"
+                houseCacheTip = keys.isEmpty ? "本机还没有带照片/视频的房源" : "已刷新 \(keys.count) 套的分享封面/首帧与二维码；旧链接继续有效"
             }
         }
     }
@@ -1248,9 +1044,8 @@ struct SettingsView: View {
         if kind == .fast {
             if let url = BackupV5Manager.createFastBackup(mainContext: modelContext, houseContext: houseCtx) {
                 BackupLogStore.log(category: "备份", action: "快速备份", result: "成功", detail: url.lastPathComponent, checksum: BackupV5Manager.sha1OfFile(at: url) ?? "")
-                Task {
-                    await CloudBackupService.autoUploadFastBackup(zipURL: url, config: nil)
-                }
+                // v2.72 对齐：快速备份成功后自动上传；失败入队，下次启动/回前台重试
+                Task { await CloudBackupService.autoUploadFastBackup(zipURL: url) }
                 showMessage = RemoteConfig.tip("quickBackupOk", "快速备份成功：{file}\n已自动上传云端（若网络失败会在下次打开 App 时自动重试）").replacingOccurrences(of: "{file}", with: url.lastPathComponent)
             } else {
                 showMessage = "快速备份失败，请检查存储空间"
@@ -1454,75 +1249,9 @@ struct CrashLogDetailView: View {
         }
     }
 }
-
-// MARK: - v1.17 需求10 三端互通详细介绍及使用说明
-
-struct InterconnectionInfoView: View {
-    var body: some View {
-        Form {
-            Section {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("你的公寓管家由三个端协同工作：")
-                        .font(.subheadline)
-                    Text("① 手机 App（本地经营数据 + 房源分享）\n② 腾讯云函数 gongyu-stats（云端统计与后台网关）\n③ 云端后台网页（网页 / App 内打开的后台）")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-            } header: {
-                Text("三端是什么")
-            }
-
-            Section {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("• 每次生成新的分享 H5 链接，访客点开时页面会自动、静默地向云函数发一次访问记录（房号 + 模式 + 来源）。").font(.footnote)
-                    Text("• 云函数把记录追加写入云端桶 statistics/ 下的按日文件，后台的获客统计由这些真实记录聚合而来。").font(.footnote)
-                    Text("• 房源文字 + 媒体存云端桶 h/；云端操作记录（带用户名）存 h/_ops.json，同桶多用户可见是谁在操作。").font(.footnote)
-                    Text("• 后台可「清空访问统计」一键删除所有埋点记录（含 test101 等测试数据）。").font(.footnote)
-                }
-            } header: {
-                Text("数据是怎么流动的")
-            }
-
-            Section {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("• App 内「管理后台」= 云端后台网页，直接用 App 打开，免登录（自动带口令哈希）。").font(.footnote)
-                    Text("• 网页版打开同一地址需输入后台口令。口令可在 App 设置里修改，保存后自动同步到云函数与云端后台。").font(.footnote)
-                    Text("• 分享记录按用户名隔离存云端桶（h/_share_records_<用户名>.json），各用户只看自己发的分享。").font(.footnote)
-                    Text("• 桶文件管理逐级浏览，点进房源文件夹会自动展开 media/ 直接看媒体文件；顶部有「储存用量」卡片显示总占用与分项。").font(.footnote)
-                }
-            } header: {
-                Text("后台怎么打开")
-            }
-
-            Section {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("• 单用户：填好云函数地址 + 桶配置 + 用户名即可，房源/备份自动上传云端，后台看统计与用量。").font(.footnote)
-                    Text("• 多用户：几台手机填同一套桶配置、各自填不同用户名，房源云端共享（一台录入另一台下拉同步可见）；名片/水印/统计/备份按用户名隔离，互不读取。").font(.footnote)
-                    Text("• 操作日志分「本机 / 云端」两区：本机操作记本地，本机发起的云端操作记到云端区；云端区显示操作者用户名。").font(.footnote)
-                }
-            } header: {
-                Text("单用户 / 多用户")
-            }
-
-            Section {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("• 分享 H5 的缓存存在本地，「刷新分享缓存」只清理本机缓存，不影响云端。").font(.footnote)
-                    Text("• 房源板块下拉刷新 / 左上角手动同步都是拉取云端房源到本地，效果一致。").font(.footnote)
-                    Text("• 云端后台每个板块顶部有「刷新」按钮；操作日志云端区可下拉刷新。").font(.footnote)
-                    Text("• 版本更新记录在「设置 → 关于」查看；本说明随 v1.37 提供。").font(.footnote)
-                }
-            } header: {
-                Text("缓存与刷新")
-            }
-        }
-        .navigationTitle("三端互通说明")
-        .navigationBarTitleDisplayMode(.inline)
-    }
-}
-
 // MARK: - 版本更新介绍
 struct VersionHistoryView: View {
-    // v2.29：进页面先拉一次云端配置再渲染——此前只在「同步云端房源」和“检查更新”时刷新，
+    // v2.29：进页面先拉一次账号与服务器再渲染——此前只在「同步云端房源」和“检查更新”时刷新，
     // 装完新版打开设置看版本记录，看到的还是安装时那份旧缓存，云端新条目要等下次启动才出现。
     // v2.30：去掉 .id(cloudTick) ——刷新完 tick+1 会重建视图、重建又触发 .task，形成无限循环，
     //        界面就一直卡在「正在同步云端更新记录…」；改为把云端条目存进本地 @State 驱动刷新。
@@ -1531,6 +1260,87 @@ struct VersionHistoryView: View {
     @State private var cloudFailed = false
     @State private var didLoadCloud = false
     let versions: [(version: String, date: String, changes: [String])] = [
+        ("v1.2-b81", "2026-12-04", [
+            "优化：【自动同步进度】自动同步期间黄色横幅改为“正在自动同步 房号 百分比%”，按套逐条显示房号与进度；成功后只保留绿色“已自动同步”横幅；只有自动同步失败或暂停时才保留黄色横幅让用户手动处理",
+            "修复：【单房账本重复】状态切换不再由手机预写一条“切换状态”再由服务器写一条“编辑保存”；服务器对只改状态的保存统一记为“切换状态”，单房与批量已租都只留一条记录",
+            "新增：【PC 上传操作日志】PC 端上传房源成功后补写服务器操作日志，记录“新增房源 / 更新房源”、图片与视频数量、部分媒体待重试；日志写入失败不影响房源保存",
+            "调整：【房源推送】取消编辑者成功后的本地通知，所有接入房源板块的用户统一收远程推送（含编辑者本人）；只有编辑者断网、上传服务器失败时才补一条本地“已存本机，联网后补传”提醒",
+            "版本：从本版起每次升级版本号加 0.1（1.1 → 1.2），构建号 81；v2.72 及更早记录继续折叠在“旧版本更新历史”",
+        ]),
+        ("v1.1-b80", "2026-12-04", [
+            "修复：【304 提前返回导致媒体补不回来】服务器摘要没变化、但本机还有未下载完的媒体 / 待补传 / 冲突房时，不再直接提示“无变化”，这些房会继续补拉；单房刷新后媒体数量与服务器对齐",
+            "修复：【删除被别人的修改误判冲突】删除仍校验代际 UID，但服务器改过租金不再直接 409；真遇到并发修改会弹确认，确认后强制删除，A 的修改不会被静默丢掉",
+            "修复：【两人同时录同一房号被判成“删除后重录”】真新建撞同房号改为自动合并：服务器保留已有字段，媒体取并集，App 提示“同房号已自动合并”；编辑旧页面撞代际仍拒绝，不会覆盖新房",
+            "修复：【服务端写一半失败不回滚】新增/修改/删除/媒体替换统一走事务，任何一步抛异常整体回滚；媒体 kind、sortOrder 在写库前校验，不再出现房源已改、媒体已删但接口报错",
+            "优化：【手动刷新不再全量扫磁盘】一次目录枚举拿到所有房号的文件数，只有数量不一致的房才细查；房号快照支持分页，大房源量不再一次拉几百 KB",
+            "优化：【同步中手动刷新不再卡 30 秒】自动同步正在跑时立即提示“已排队”，不再静默等待；回网后自动补传最多 3 套，指数退避，失败不弹通知",
+            "性能：【房源变化摘要】mediaCount 改为一次聚合；账本审计日志批量写入；全量同步复用同一个时间格式化器",
+            "版本：从本版起版本号每次升 0.1（1.0 → 1.1），构建号 80；v2.72 及更早记录折叠进“旧版本更新历史”",
+        ]),
+        ("v1.0-b64", "2026-12-01", [
+            "调整：【推送通道】BARK 为主通道，微信公众号和企业微信改为独立副本通道——各自开关打开就接收，不再依赖 Bark 是否开启；企微去掉单独的「系统通知」开关，默认随通道开启，电表/待办/经营/房源四个板块保留小开关",
+            "调整：【后台测试推送】管理后台所有测试推送只发给管理员，不再按普通用户或手填 UserID 发送",
+            "新增：【模板逐条测试】后台每个自定义推送模板行都有「测试这条」按钮，先保存当前文案再发管理员",
+            "新增：【电表固定时间轮询】App 电表设置增加「按小时间隔 / 每天固定时间」二选一；固定时间用时分轮盘，每天到点轮询一次，选固定时间后自动关闭按小时间隔",
+            "修复：【后台电表明细】弹窗在电脑端可正常滚动，点遮罩、按 Esc 或顶部关闭按钮都能关；新增最后抄表时间，房号自动识别并可手动修改",
+            "修复：【电表推送房号】自定义模板里的房号占位符不再显示成户号，新增 {room} 显式房号别名",
+            "新增：【房号特殊规则】1 座户号尾号 64 映射为 43A（如 011064 → 1座1043A），64 以下按原房号；2 座不适用",
+            "新增：【App 电表自动房号】电表管理、看板、记录统一展示按户号识别的房号，手动备注优先，识别结果可手动覆盖",
+        ]),
+        ("v1.0-b63", "2026-11-30", [
+            "修复：【远程推送板块行文字消失、开关重叠】——板块名称改为单独一行显示；BARK / 微信副本 / 企微三个开关改为等宽三列、标准开关尺寸，文字不再被挤没，开关不再互相压住",
+            "修复：【最近投递通道标识重复】——去掉日期后面的 BARK / 微信公众号 / 企业微信文字，只保留左侧蓝色通道胶囊和右侧送达状态",
+        ]),
+        ("v1.0-b62", "2026-11-30", [
+            "调整：【三个总开关真正独立】远程推送顶部同时放 BARK、微信公众号、企业微信总开关；Bark 关掉不再连坐另外两条通道",
+            "新增：【三通道状态灯】通道总览每行都有绿/红/灰状态灯，红点行内直接显示失败原因；顶部自动汇总当前有效通道",
+            "新增：【板块开关自动锁定】通道总开关关闭、未配置或关键参数不完整时，对应板块开关自动显示关闭且不能打开，避免误以为还在推送",
+            "调整：【最近投递统一】最近投递从 BARK 页移到远程推送首页，每条记录标出来源通道（BARK / 微信公众号 / 企业微信），失败直接给原因",
+            "调整：【后台三通道分区】后台推送中心拆成 BARK、微信公众号、企业微信三张独立卡片，各自有用户表、测试和移除入口",
+            "新增：【手动推送通道多选】后台定向推送和批量手动推送都支持同时勾选 BARK、微信公众号、企业微信",
+            "调整：【移除 Bark 分组】Bark 只保留自定义通知图标，分组模式、分组图标和分组输入全部删除",
+            "新增：【服务端聚合状态接口】App 一次拉取三通道状态，不再分别请求三套配置拼状态",
+        ]),
+        ("v1.0-b61", "2026-11-30", [
+            "调整：【远程推送一页看清】顶部通道总览直接显示 BARK、微信公众号、企业微信是否接入和是否开启，点一行只进对应通道配置",
+            "调整：【板块开关三列合一】电表、待办、经营、房源同一张表里分别开关 BARK、微信副本、企业微信，不再去企业微信页重复设置",
+            "调整：【企业微信页只留接入】企业微信页保留 UserID、启用、测试、关注码和系统通知；电表/待办/经营/房源的板块开关收回远程推送首页",
+            "调整：【后台推送通道收口】定向推送并入推送通道，备份通知移入数据备份；企业微信卡片增加首次配置六步提示",
+            "安全：【企微独立配置页关闭】公网不再能打开自建企微测试页，配置统一走后台；后台仍通过带密钥的本地接口管理企业微信",
+        ]),
+        ("v1.0-b45", "2026-11-29", [
+            "恢复：【分享卡片又变成裸 IP 长链接】——单房分享改回 ?roomKey=&n=&p= 的名片式地址，按房号回查最近一次分享记录；撤销或过期后旧链接一并失效",
+            "调整：【BARK 设置页精简】——删掉「通道服务器」和「投递隔离」两栏，地址统一跟随「账号与服务器」，不再单独维护",
+            "调整：【总开关重排】——「远程推送总开关」改名「Bark 推送总开关」；微信公众号总开关上移到同一页、放在 Bark 下面，不再藏在二级页",
+            "调整：【微信公众号教程】——Server 酱 / PushPlus / WxPusher / 喵提醒 按官方文档写清入口和要复制的字段，控制在一两行内",
+            "调整：【低电量/拉闸文案编辑移出 App】——远程推送页不再有自定义文案入口，统一到管理后台对应板块按 Bark / 微信公众号分别编辑",
+            "新增：【后台经营板块】——收租、租期到期、包租付租提醒可查看待发送清单，并分别编辑 Bark / 微信文案",
+            "新增：【后台待办事项板块】——待办到点提醒清单与文案编辑",
+            "调整：【后台文案按板块+通道拆分】——系统、电表、房源、经营、待办各板块都能给 Bark 和微信公众号各写一套文案，每类事件都有占位符提示",
+            "调整：【后台推送中心只留分组】——事件文案表移出，分组模式保存后只保存不再弹编辑框；接入用户与设备、刷新按钮保留",
+            "调整：【接入码移到服务器板块】——电表值守页不再重复显示，统一在「服务器」页轮换",
+        ]),
+        ("v1.0-b44", "2026-11-29", [
+            "修复：【远程推送双开关重叠】——BARK/微信两个开关加大间距和触控宽度，不再挤在一起；微信明确标注为「微信副本」",
+            "修复：【BARK 测试通知成功却弹 HTTP 501】——服务端先消费测试请求的请求体，避免同一连接的下一个 GET 被残留 JSON 污染；测试通知现在只提示成功或真实失败",
+            "修复：【最近投递一直显示发送中】——广播任务写回正确的状态对象；超过 10 分钟仍 pending 的历史事件显示为「旧记录」，部分成功显示「部分成功」，不再永远转圈",
+            "调整：【BARK 服务器地址可自己填】——顶部地址默认留空，留空跟随「账号与服务器」；填写后只影响 BARK 推送，不影响房源 API",
+            "新增：【我的设备可改名】——BARK 页设备名旁加铅笔按钮，改名只改服务器上的显示名，不影响 key 和绑定",
+            "说明：【退出本机登录】只清本机令牌和缓存，不注销服务器账号、不解除其他手机绑定；换账号或借人登录前使用",
+            "调整：【微信只作补充副本】——本地通知与 BARK 的原有判定、去重机制完全不变；微信公众号不参与任何判定，只在 BARK 成立时额外发一份，可有可无",
+            "调整：【电梯码移入外部服务】——设置一级页不再单独占一行；操作日志和批量导入收进任务中心，房源页右上角只留任务中心入口",
+            "修复：【任务中心记录太笼统】——最近完成保留 100 条，每条显示任务类型、对象、具体改动/上传内容、结果（含服务器修订号和媒体成功数）和来源",
+            "修复：【H5 分享数据串号】——名片、二维码、分享记录、访问统计、分享缓存全部按登录账号隔离；短链改为 /s/<token>，微信里不再显示一长串 /api/public/h5?t=...",
+            "说明：自定义域名只出方案，本版不绑定；裸 IP 仍是微信卡片不显示个人信息的根因，待确认域名与备案后再切",
+        ]),
+        ("v1.0-b29", "2026-11-28", [
+            "修复：名片保存后返回再进被清空——保存后回读钥匙串校验，进页面同时刷新姓名/电话，不再只刷新二维码",
+            "修复：隐藏版 H5 分享跳微信无内容——分享面板改为从最顶层控制器直呈，不再套在 SwiftUI sheet 内",
+            "修复：设置页“检查更新”误报连不上云端——增加公开在线更新接口兜底，并显示真实失败原因",
+            "修复：离线待同步日志写明具体改动（如“修改备注 空 改 测试”），补传成功后就地收口为一条成功日志；任务中心“上传房源改动”卡片显示改了什么",
+            "新增：设置 > 账号与服务器显示服务器磁盘已用/剩余/房源媒体占用，可手动刷新",
+            "重构：房源视图与任务中心统一走 HouseRepository 仓库层，数据读写和服务器同步不再各写一套",
+        ]),
         ("v2.72", "2026-11-22", [
             "修复：【首期晚于当前月的房源，首期打勾后卡片仍挂「待收」、工作台还催上一月】——未收判定和应收期全部改为直接读取收租计划（月度收租记录），计划没覆盖的月份不再被当成欠租：首期之前不催租，首期已交、下期尚远显示已收；同时对齐桌面小组件未收计数、本地推送提醒、AI 欠租清单和导出表的本月状态，口径与收租计划一致",
             "修复：【账单带附加费时首次弹出的分享面板一片空白，关掉重开第二次才正常】——账单分享面板改为从最顶层控制器直呈（与房源分享视频同一套直呈写法），不再套在刚收起的附加费表单弹层上；账单图仍先压成 JPEG 临时文件再交给系统分享，大图不卡死",
@@ -1752,12 +1562,12 @@ struct VersionHistoryView: View {
         ("v2.37", "2026-11-09", ["重构：【批量导入】——顶部只留「批量导入」「扫描补全」两个页签，扫描补全逻辑不变；批量导入分「导入全套」「只导入媒体」两个入口，界面加了小字说明", "重构：【导入全套两步走】——第一步导入清单，自动检查云端/本机重复并剔除、列表展示；第二步导入媒体包，清单与媒体按房号合并核对，确认后一次性建房源、挂媒体并同步云端", "新增：【只导入媒体】——逐间核对房号，只有本机已存在的房源才补媒体，本机没有的标注原因不导入，确认后补媒体并同步云端", "优化：【批量导入进度】——两个入口进度都接顶部统一进度条，可最小化、按真实文件推进", "新增：【云端总清单自动维护】——房源信息或媒体一变动总清单自动更新，同步后自动刷新基线，不再逐间拉取、不误报", "修复：【房号双前缀/显示不统一】——房号统一从纯房号生成 1-/2- 前缀，杜绝「2-1-xxxx」，分享文案同步修正", "修复：【媒体命名与真实格式不符】——按真实格式命名，本地 .mov 与云端同名 .mp4 视为同一转码文件防死循环，图片保留完整后缀比较", "修复：【孤儿删除前实时复核】——删除前重拉账本、重列桶确认，网络失败不当空，只删确认仍孤儿的文件", "修复：【待上传文件被误删】——排队/正在传的文件自动豁免，不删不清任务", "优化：【云端推送更稳】——后台任务改值类型快照防崩溃；新增带媒体先传媒体后传账本；改名先校验、先建后删，失败保留旧目录", "清理：【大扫除】——删除桶内空死对象 _houses.json，明确软删除字段语义，核对清理无引用死代码"]),
         ("v2.36", "2026-11-08", ["修复：【云端账本为空时同步会误伤本地】——新增空集保护：拉到的云端账本是空的就停止本次同步并提示，不再把本地房源当成「云端已删」", "修复：【本地有没同步成功的改动会被云端覆盖】——同步前查本地未同步标记，命中的房源整间跳过云端覆盖、保留本地修改，并提示跳过的房号", "修复：【预览和执行两套算法对不上】——执行改为按确认弹窗里的「新增/更新/删除/补传」名单走，计划外不动作", "修复：【切换出租状态/批量已租可能覆盖他人数据】——三处状态切换统一走「先读云端再合并」的安全上传并自动加版本号；详情页同步失败也正确标记待补传", "修复：【编辑保存先删文件后存库、存库失败丢图】——改为先存数据库（失败提示、不碰文件）再删文件、迁移媒体目录", "修复：【AI 改房号/座号云端媒体丢失】——改房号时一并迁移本地媒体目录、新目录媒体加入补传队列，旧云端清理失败留痕", "修复：【只改座号媒体读不到】——新目录 key 改用表单选的座号、统一带 1-/2- 前缀", "修复：【云端删除失败被静默吞掉】——404 算成功，网络/权限等真实失败如实上抛", "优化：【媒体下载】——最多 3 并发、按真实文件大小推进进度，已存在文件自动跳过支持重跑，写入失败明确报错", "优化：【脱敏分享页更新无空窗】——先建新页再删旧页，新页没成功前旧链接始终能打开", "清理：【批量导入云端查重】——导入再查云端，另一台设备已建的同号房不会重复导入；删除两处死代码；租金 0 显示「租金面议」；操作日志新增「全部」合并视图"]),
         ("v2.32", "2026-11-08", ["修复：【设置页「版本更新介绍」读不到最新条目】——版本列表里仍残留旧应用的占位记录，其中 v2.14…v2.0、v1.0 与当前应用版本号完全重复，列表按版本号作唯一标识时重复主键导致行渲染丢失、最新条目不显示；现已删除整段旧应用 v2.x 占位记录，云端更新日志与本地条目合并去重后统一按日期倒序排列，最新版本稳定显示在最前", "修复：【云端突然丢失某一间房的媒体】——根因是清理把网络失败误当成「空结果」：读取某房云端账本失败时，代码把该房媒体名单当成空集，整间房媒体全部误判为孤儿删除；列桶失败时账本内媒体也会被误判「桶里不存在」而连锁剔除。现改为：网络失败一律跳过本次清理、绝不按空结果处理，只有「账本明确存在且明确不含」的对象才删除，读不到账本的房间整间跳过；并新增媒体活动闸门，孤儿清理与上传/转码严格串行，杜绝「文件已上传、账本未写」的对象被误删", "修复：【视频分享隐患】——视频转码失败时，原代码仍把原始 .mov 字节以 .mp4 文件名和 video/mp4 类型上传，产出微信打不开的「假 mp4」；现房源媒体上传与分享卡片两处都改为转码失败直接报错、绝不再传原始 mov，保留本地文件待重试"]),
-        ("v2.23", "2026-11-07", ["调整：设置页前 6 个板块改一级菜单，内容全部进二级页 —— 账号与云端 / 分享与展示 / 备份与安全 / 账单与默认值 / 外部服务 / 存储与清理，点进去才是具体设置；最下面「关于」原样留在首页", "新增：「清理下载的安装包」——存储与清理页新增一行，显示 App 内已下载的安装包个数与占用，一键清空（不影响已安装的 App）", "优化：更新包自动只留最新的一个 —— 新包下载并校验通过后，自动删掉 Updates 文件夹里其它旧 .ipa（每版约 10MB，不再越堆越多）", "优化：同步标红补齐媒体变化 —— 云端同步后，字段有变化、图片视频有增删的房源都画红框，点开一次详情才消失（此前只对字段变化标红）", "修正：版本更新介绍与云端同步 —— 云端更新日志此前是空的，界面一直停在 v2.18；本次把 v2.19–v2.23 写进云端，之后新版本随发布自动追加"]),
+        ("v2.23", "2026-11-07", ["调整：设置页前 6 个板块改一级菜单，内容全部进二级页 —— 账号与服务器 / 分享与展示 / 备份与安全 / 账单与默认值 / 外部服务 / 存储与清理，点进去才是具体设置；最下面「关于」原样留在首页", "新增：「清理下载的安装包」——存储与清理页新增一行，显示 App 内已下载的安装包个数与占用，一键清空（不影响已安装的 App）", "优化：更新包自动只留最新的一个 —— 新包下载并校验通过后，自动删掉 Updates 文件夹里其它旧 .ipa（每版约 10MB，不再越堆越多）", "优化：同步标红补齐媒体变化 —— 云端同步后，字段有变化、图片视频有增删的房源都画红框，点开一次详情才消失（此前只对字段变化标红）", "修正：版本更新介绍与云端同步 —— 云端更新日志此前是空的，界面一直停在 v2.18；本次把 v2.19–v2.23 写进云端，之后新版本随发布自动追加"]),
         ("v2.22", "2026-11-07", ["调整：首页版本号撤掉 —— 工作台标题旁不再显示版本号与橙色更新胶囊，改由启动弹窗提示", "新增：启动更新弹窗 —— 每次启动检查到新版本弹一次，显示新版本号、Build、发布日期、大小与更新内容，底部「立即更新」「下次再说」", "调整：自动检查开关生效 —— 设置页「启动时自动检查更新」关掉后启动不再联网查版本，手动检查仍可用", "说明：同一版本每次启动最多弹一次；没有新版本不弹"]),
         ("v2.21", "2026-11-07", ["新增：在线更新 —— 每次进 App 自动检查云端版本，设置页可手动检查、看更新内容、下载最新安装包", "新增：App 内下载安装包 —— 下载到本机（文件 App → 公寓管家 → Updates），可一键分享给签名工具重签安装", "新增：后台 App 更新配置 —— 远程配置页新增一块表单：版本号 / Build / 对象路径 / 大小 / SHA256 / 更新内容", "调整：不再弹最低版本提示；桶里只保留最新一个安装包"]),
         ("v2.20", "2026-11-06", ["新增：云端同步未读红框 —— 同步下来「新增」或「被云端修改覆盖」的房源，卡片画红框；点开一次详情页就消失", "说明：标记存本机，重启不丢；同步了没点开就一直红；本地自己新增/编辑不标红"]),
         ("v2.19", "2026-11-06", ["修复：录入后工作台不刷新 —— 成交、杂项、收租合同、包租删除与付租保存后统一广播，工作台立即重算", "修复：包租提醒金额没扣免租期 —— 改为直接取付租计划该期应付", "修复：交租日 / 付款日 31 号跨月收敛到当月最后一天", "修复：快捷付租保存失败静默 —— 改为弹窗红字提示", "调整：即将到期不设上限；移除本月应收 / 已收统计"]),
-        ("v2.18", "2026-11-06", ["调整：设置页重排为 7 组 —— 账号与云端 / 分享与展示 / 备份与安全 / 账单与默认值 / 外部服务 / 存储与清理 / 关于，11 节打散重组，功能入口一个不少", "修正：文案与实现对齐（自动备份明说只含账本+媒体清单、不含房源；跨端操作会联网；单价只预填账单、房源租金不读这里；压缩写明图片长边1600、视频长边960约1Mbps；选房链接与分享卡片是两套有效期）", "删除：提醒铃声的「自定义音」四个选项 —— 工程内从未打包该音频文件，选它永远回落系统音，等于没功能", "新增：崩溃日志「清理全部」（查看器右上角，二次确认后只删 Crash*.txt）+ 入口右侧显示占用", "新增：全量备份进度（顶部进度胶囊实时显示百分比，此前只有一句「正在生成…」）", "新增：云端配置里的用户名支持下拉选择云端已有的用户名（列 users/ 目录）", "新增：房源管理顶栏加「操作日志」按钮（批量导入旁）；「已收录 N 套」从设置页移到房源统计栏", "改名：「刷新分享缓存」→「重建全部分享链接」，「查看备份文件」→「备份文件管理」，「备份与迁移」→「换机迁移」，AI对话缓存 → AI 产物（可清理）"]),
+        ("v2.18", "2026-11-06", ["调整：设置页重排为 7 组 —— 账号与服务器 / 分享与展示 / 备份与安全 / 账单与默认值 / 外部服务 / 存储与清理 / 关于，11 节打散重组，功能入口一个不少", "修正：文案与实现对齐（自动备份明说只含账本+媒体清单、不含房源；跨端操作会联网；单价只预填账单、房源租金不读这里；压缩写明图片长边1600、视频长边960约1Mbps；选房链接与分享卡片是两套有效期）", "删除：提醒铃声的「自定义音」四个选项 —— 工程内从未打包该音频文件，选它永远回落系统音，等于没功能", "新增：崩溃日志「清理全部」（查看器右上角，二次确认后只删 Crash*.txt）+ 入口右侧显示占用", "新增：全量备份进度（顶部进度胶囊实时显示百分比，此前只有一句「正在生成…」）", "新增：账号与服务器里的用户名支持下拉选择云端已有的用户名（列 users/ 目录）", "新增：房源管理顶栏加「操作日志」按钮（批量导入旁）；「已收录 N 套」从设置页移到房源统计栏", "改名：「刷新分享缓存」→「重建全部分享链接」，「查看备份文件」→「备份文件管理」，「备份与迁移」→「换机迁移」，AI对话缓存 → AI 产物（可清理）"]),
         ("v2.17", "2026-11-05", ["新增：品牌启动图 —— 系统 LaunchScreen 换成象牙白底 + 墨绿线稿楼宇 + 「公寓管家」，首帧叠同一张图并动态显示版本号（读 CFBundleShortVersionString，以后升版不用重做图），0.5 秒内淡出", "调整：安居客板块改成 58 那种排名看板 —— 概览从「房源/均价/最高」换成「房源(套)/经纪人(位)/上榜经纪人」+ 经纪人 Top5 排名（第一名琥珀色），排序菜单补「按经纪人」", "新增：安居客房源卡片补经纪人姓名 —— 列表先出来、后台逐个打开详情页取经纪人，进度显示「正在补抓经纪人 n/28」，没取到显示「—」", "修复：安居客找房抓不到利保米兰公馆 —— 默认链接从失效的小区精选页换成 m 站关键词搜索，改为优先读 JSON-LD；旧链接自动迁移", "新增：安居客验证码弹窗人工过验证 —— 读取中弹验证码时 App 内弹出可交互窗口，当场点完继续抓", "新增：只分享视频 —— 直接把视频当视频消息发给微信（有缩略图、点开即播），不走云端卡片、不需要备案域名"]),
         ("v2.16", "2026-11-05", ["调整：补齐云端媒体（本地→云端）的成功/失败记录改记到云端操作日志，本机区不再出现这几条；其余同步类日志仍在本机区", "优化：上传中的房源临时置顶 —— 正在上传/云端同步的那套临时排到第一位，进度结束立即回落原排序，批量导入顶部总进度条不受影响"]),
         ("v2.15", "2026-11-05", ["优化：两处分享页图片懒加载 —— 首屏前 3 张 eager、其余 lazy + decoding=async，微信里滚到才下载", "优化：视频压缩改 AVAssetWriter 控码率 —— 旧实现 1280×720 预设只降分辨率不控码率（28 秒素材仍 9.6 Mbps / 34MB）；改为长边 960（横屏 960×540、竖屏 540×960）、H.264 平均码率 1.0 Mbps、AAC 96 kbps、faststart，同素材实测 3.9MB 约原来 1/9；源片不足 960 不放大，失败回退原文件"]),
@@ -1768,7 +1578,7 @@ struct VersionHistoryView: View {
         ("v2.10", "2026-11-05", ["修复：【安居客后台读取失败】（①）——后台读取原来页面加载失败/网络异常时不报错，只能干等 75 秒后才弹「页面加载超时，请检查网络后重试」；现改为：导航失败立即提示具体原因（网络异常或平台拦截）、读取进度逐步显示（打开后台→读工作台概览→读房源列表→翻页解析）、超过 30 秒无任何进展才判超时，打开即被跳登录页时直接提示先登录，不再长时间卡在「正在读取页面数据…」", "修复：【房源排名·安居客抓到非米兰房源】（②）——安居客 tab 原用无小区过滤的旧链接，页面混入其他小区房源（如「万科京都荟 950 元」同套重复 7 条）；现默认链接换成带 facet_comm_id=102286650 的利保米兰公馆专用链接（旧链接自动迁移），并按关键词过滤只保留目标小区卡片", "调整：【房源排名双 tab 顶栏联动】（③）——顶栏「读取」按当前 tab 刷新对应抓取（58 tab 刷 58 列表、安居客 tab 刷安居客找房）；顶栏小字「关键词｜上次抓取 xx｜共 N 套」按当前 tab 显示对应数据；移除安居客页内重复的「利保米兰公馆｜上次抓取｜读取」标题行"]),
         ("v2.9", "2026-11-04", ["修复：【58详情页卡死】（新增1）——点抓取房源卡片原来直接把相对路径丢给 URL(string:)（解析失败）+ 详情页用桌面 UA 被 58 反爬拦截，卡住不动；现补全 58 列表页地址 + href、详情页改用手机 UA（与列表抓取一致）、15 秒未完成或加载失败显示「详情加载失败」可一键重试，不再卡死白屏", "修复：【安居客抓取三问题】（新增2）——①抓到非米兰房源：读取后自动只保留「利保米兰公馆」房源（设置页更换 URL 可抓其他小区，不会误删整页）；②同一套房源重复展示：跨页按房源编号全局去重；③缺排名：概览卡新增「按小区展示房源数量排名 Top5」，对齐 58 页经纪人排名", "删除：【手动数据同步】（半成品）——iPhone↔Windows 局域网直连同步整条功能删除（ManualSyncView/SyncCore/SyncDTO/SwiftDataSyncSnapshot 全部移除），设置页「数据同步」入口删除；备份/恢复统一走 zip 格式", "删除：【包租盈亏残留统计】——ProfitCalculation 数据模型及工作台相关字段删除（该功能已下线，属残留代码）；删除旧版示例数据（SampleData）与死代码页面（UserGuideView/PlanEditors）", "移除：【旧版 JSON 备份导入】——备份中心移除旧格式 JSON 备份的导入/恢复入口与遗留列表（v5 起备份/恢复统一 zip 格式）", "优化：【自动备份定时器】——未开启自动备份时不再常驻 30 秒轮询定时器（省电）；开启后每 2 分钟检查一次", "优化：【流式打包/上传防闪退】——备份打包与媒体上传改为 1MB 分块流式读写（媒体原图不再整读进内存），大照片/视频备份、上传不再 OOM 闪退", "优化：【统计失败不静默】——工作台统计读取失败显示橙色提示「统计加载失败，当前数据可能不准确」，不再静默按 0 显示", "优化：【变更感知三态】——检测失败（断网/超时/未配置云）单独提示「云端检测失败：请检查网络或云配置」，不再与「无变化」混淆静默", "修复：【无媒体筛选按钮】——图标删除重建为系统基础符号 photo/photo.fill（未选中浅绿底+绿图标、选中实心绿底+白图标），不再渲染成纯色空白圆点", "优化：【桶孤儿清理】——扫描先列完整名单+详细路径（h/房号/文件名），确认后才删除，删除结果含路径写入操作日志（云端日志）"]),
         ("v2.8", "2026-11-04", ["补丁（b121）：【变更感知直观指示条】——自动轻量感知检测期间，房源列表顶部显示细进度条 + 「正在检测云端变更…」，每次点进去都能看到正在同步对比；检测完成至少停留 0.6 秒再收起（有变化再弹「检测到云端有更新，请同步」横幅），避免一闪而过感知不到", "补丁（b120）：【变更感知机制重做】（清单1 第三版）——上一版（b119）用「云端快照基线」比对：基线更新后云端无新变化就永远不再提示（实测「变更感知无效，点进去没提示」）。现按用户澄清重做：检测「本地 vs 云端」两端差异，判定机制与「同步云端房源」按钮完全一致（云端账本 fetchAll + 字段级对比 + 房号集合差）：云端有本地没有、同房号字段/媒体不一致、本地有云端没有 → 任一命中即提示「检测到云端有更新，请同步」，完全一致不提示；弃用快照基线；每次进入实时检测 + 启动/回前台检测，防抖避免重复提示", "修复：【打开App轻量变更感知】（b119，重做）——上一版启动/回前台只探测一次、提示一次就消失；现改为每次进入房源页都轻量列一次 h/ 桶目录（对象名+大小+修改时间，不下载内容）与本地基线比对：有变化 → 顶部横幅提示「检测到云端有更新，请同步」，无变化不提示。根因修复：COS 修改时间带毫秒（.000Z）、默认 ISO8601 解析失败返回遥远过去时间，基线时间恒同、大小不变时永远检测不到变化——已补 .withFractionalSeconds；探测失败（断网/超时）跳过本次不写空基线、不误报；启动/回前台检测到变化但不在房源页时写入持久化标记，进房源页补横幅不丢提示", "调整：【云端操作日志整理】（b119）——同步类个人动作（同步房源云端→本地、重建本地账本镜像、补齐云端媒体、补传房源本地→云端、清理账本失效媒体引用、自动补传媒体）从云端日志改记本机操作日志；删除类（彻底删除本地+云端）、房源编辑、桶孤儿清理（直接动云端数据库）仍保留云端日志", "优化：【无媒体筛选按钮换方法】（b119）——上一版改主题色浅透明底在设备上仍显灰、无效；改用系统绿色直接着色：未选中浅绿底+绿图标，选中实心绿底+白色图标，一眼区分", "新增：【AI助手停止按钮】（b119）——正在思考/执行工具时气泡尾部出现红色「停止」按钮，点击立即中止当前任务并清空排队消息（已完成的写操作不可回滚，只中止剩余流程；若正弹「确认操作」框视为取消）", "优化：【AI输入框自动换行】（b119）——输入框改为 axis: .vertical + 1~5 行，长指令自动换行不再单行横滚", "优化：【日志操作者移到最右】（b119）——日志查看器（本机区+云端区）每行底部「操作者」从左侧移到最右侧显示，校验和/房号靠左"]),
-        ("v2.7", "2026-11-03", ["新增：【跨账号日志公共区】（b114）——云端操作日志不再按自己用户名过滤，拉取全部用户的公共日志；本机日志区同时记录所有操作。另一个用户在另一台手机上的操作，你在日志查看器云端区能看到", "新增：【同步总进度条】（b114）——点「同步云端房源」确认后，整个同步流程走全局任务中心，房源页顶部显示总进度条，样式与批量导入/补传媒体一致，可最小化到「设置→待补传媒体」查看", "优化：【补传合并写】（b114）——本地补传云端的房源从全量覆盖写改为逐套合并写：写前先读云端 info.json，mediaNames = 云端∪本地−本次删除，revision+1，避免另一用户刚加的同号房媒体被本地空名单覆盖", "新增：【桶孤儿清理】（b114）——同步完成后后台列 h/ 整桶，删除不在任何账本 mediaNames 里的孤儿媒体对象（改名/删媒体后残留的旧文件）", "优化：【户型筛选联动】（b114）——户型筛选选项只显示当前座号+状态+搜索+无媒体筛选后实际存在的户型；点了「未租」+「1座」，户型只列 1座未租 有的", "新增：【房东/户型历史下拉】（b114）——新增/编辑房源时，房东、户型输入框旁加下拉按钮，可快速选择已有值，也可手动输入新值（下拉只做辅助）", "优化：【排序图标化+无媒体筛选】（b114）——顶栏排序按钮去掉文字只留图标；旁边新增「无媒体」筛选按钮，一键只看没有实拍图/视频的房源", "补丁（b115）：设置页云端配置区新增「清理桶孤儿媒体」手动按钮——二次确认后全量列 h/ 桶清理孤儿媒体，同步后仍自动后台跑一次", "补丁（b116）：同步差异诊断——同步覆盖时日志记具体哪个字段不同（如 remark「xxx」vs「yyy」/媒体本地独有vs云端独有），定位「每次同步都有变化」死循环根因；字符串比较前 trim 防首尾空格误判", "补丁（b117）：无媒体筛选按钮图标换成 photo.on.rectangle.slash（修复图标渲染成空白圆点）；清理桶孤儿媒体改为先扫描列出全部孤儿文件+详细路径，确认后才删除，删除结果（含完整路径）写入操作日志", "补丁（b118）：修复 1-711 同步无限循环——云端账本引用了桶里不存在的失效媒体（下载永远失败→每次同步都判「云端独有」），同步收尾自动剔除失效引用写回云端，循环终止；新增【打开App轻量变更感知】——启动/回前台轻量探测云端账本变化，房源列表横幅提示「云端有更新」，下拉刷新即同步；新增【先探后写】——新增同房号保存前先查云端，云端已有他人记录弹三选一（同步到本地/仍然覆盖/取消），不再静默覆盖；新增【CAS写前冲突校验】——上传前二次校验 revision，云端刚被其他设备更新则停止覆盖并明确提示；修复【房号改名竞态】——改名保存前先删干净云端旧目录再落盘，旧房号不再被刷新拉回"]),
+        ("v2.7", "2026-11-03", ["新增：【跨账号日志公共区】（b114）——云端操作日志不再按自己用户名过滤，拉取全部用户的公共日志；本机日志区同时记录所有操作。另一个用户在另一台手机上的操作，你在日志查看器云端区能看到", "新增：【同步总进度条】（b114）——点「同步云端房源」确认后，整个同步流程走全局任务中心，房源页顶部显示总进度条，样式与批量导入/补传媒体一致，可最小化到「设置→待补传媒体」查看", "优化：【补传合并写】（b114）——本地补传云端的房源从全量覆盖写改为逐套合并写：写前先读云端 info.json，mediaNames = 云端∪本地−本次删除，revision+1，避免另一用户刚加的同号房媒体被本地空名单覆盖", "新增：【桶孤儿清理】（b114）——同步完成后后台列 h/ 整桶，删除不在任何账本 mediaNames 里的孤儿媒体对象（改名/删媒体后残留的旧文件）", "优化：【户型筛选联动】（b114）——户型筛选选项只显示当前座号+状态+搜索+无媒体筛选后实际存在的户型；点了「未租」+「1座」，户型只列 1座未租 有的", "新增：【房东/户型历史下拉】（b114）——新增/编辑房源时，房东、户型输入框旁加下拉按钮，可快速选择已有值，也可手动输入新值（下拉只做辅助）", "优化：【排序图标化+无媒体筛选】（b114）——顶栏排序按钮去掉文字只留图标；旁边新增「无媒体」筛选按钮，一键只看没有实拍图/视频的房源", "补丁（b115）：设置页账号与服务器区新增「清理桶孤儿媒体」手动按钮——二次确认后全量列 h/ 桶清理孤儿媒体，同步后仍自动后台跑一次", "补丁（b116）：同步差异诊断——同步覆盖时日志记具体哪个字段不同（如 remark「xxx」vs「yyy」/媒体本地独有vs云端独有），定位「每次同步都有变化」死循环根因；字符串比较前 trim 防首尾空格误判", "补丁（b117）：无媒体筛选按钮图标换成 photo.on.rectangle.slash（修复图标渲染成空白圆点）；清理桶孤儿媒体改为先扫描列出全部孤儿文件+详细路径，确认后才删除，删除结果（含完整路径）写入操作日志", "补丁（b118）：修复 1-711 同步无限循环——云端账本引用了桶里不存在的失效媒体（下载永远失败→每次同步都判「云端独有」），同步收尾自动剔除失效引用写回云端，循环终止；新增【打开App轻量变更感知】——启动/回前台轻量探测云端账本变化，房源列表横幅提示「云端有更新」，下拉刷新即同步；新增【先探后写】——新增同房号保存前先查云端，云端已有他人记录弹三选一（同步到本地/仍然覆盖/取消），不再静默覆盖；新增【CAS写前冲突校验】——上传前二次校验 revision，云端刚被其他设备更新则停止覆盖并明确提示；修复【房号改名竞态】——改名保存前先删干净云端旧目录再落盘，旧房号不再被刷新拉回"]),
         ("v2.6", "2026-11-03", ["修复：云端同步【本地空名单覆盖云端媒体】（b113，P0）——A 端新增带媒体房源后，B 端未先同步就添加同房号（不带媒体），B 端 mediaNames=[] 直接覆盖云端 info.json 致云端媒体名单变空；任一端同步时本地媒体被跟随删除、桶内媒体成孤儿。现改为合并写：写前先读云端，mediaNames = 云端∪本地−本次显式删除；字段（租金/状态/备注）仍以本地为准", "新增：【修订号 revision】（b113）——CloudHouseRecord 新增可选 revision 字段，每次成功写单调 +1；旧记录无此字段自动兼容", "新增：【房号改名真正迁移】（b113）——编辑房号保存时，除本地媒体目录迁移外，云端旧房号目录（info.json + 所有媒体对象）一并删除；解决录错房号改回后错误目录残留", "优化：操作日志【字段级 diff】（b113）——从「修改租金同步」升级为「修改租金1100→1200/房东业主→康同步」", "优化：【updatedBy 带设备标识】（b113）——署名从「涛」变为「涛(iPhone)」/「涛(iPad)」", "新增：【冲突合并日志】（b113）——写云端时若检测到该房云端已有记录（多设备/多账号并发），自动记一条冲突合并日志", "修复：编辑页【房号前缀丢失】（b113）——再次编辑时房号输入框从「1238上」恢复为「1-1238上」"]),
         ("v2.5", "2026-11-01", ["修复：房源卡片【底部上传进度条消失】（b112）——根因：保存房源时「媒体上传」与「云端账本同步」两个并发任务共用同一个进度发布器，先完成的账本任务把仍在进行中的媒体上传进度误清，导致进度条一闪而过或直接不显示；现改为活跃任务计数（begin/update/end），全部任务结束才清空，并发任务互不误清", "确认：批量上传【顶部进度条】正常——批量媒体补传/批量删除云端房源仍走全局同步任务中心，房源页顶部进度条＋可最小化收起到「设置→待补传媒体」查看，运行路径完整"]),
         ("v2.4", "2026-11-01", ["对比结论：电表【总刷新机制与 b94 一致】——逐行对比 b94（v1.98返修4）与最新版的总刷新代码，核心机制完全相同：串行 1.5 秒/台、单台查询失败重试一次、12 秒超时、失败户静默跳过。「总有几间刷新失败」根因是机制特性：单台只给两次机会，偶发网络抖动/单户接口异常即被放弃，且失败户无任何反馈", "调整：电表【取消打开 App 自动全刷】（b111）——移除「启动即先补刷一次」：打开 App 不再后台跑一遍全量刷新（设置页「定时自动刷新」开启时仍按间隔自动刷新，不受影响）", "调整：电表【取消进入板块自动刷新】（b111）——进入电表板块不再自动刷新（无数据/无最近刷新记录不再自动触发）；首次使用点「刷新」或「+」进电表管理即可拉取绑定", "新增：电表【总刷新失败户自动重刷】（b111）——手动点「刷新全部」跑完第一遍后自动把失败户号再重刷一遍（串行限速）；自动重刷后仍失败的房间弹窗列出房号，提示手动刷新（原机制失败户静默无提示）"]),
@@ -1804,8 +1614,8 @@ struct VersionHistoryView: View {
         ("v1.73", "2026-10-27", ["刷新/同步结果提示改为原生悬浮横幅：顶部轻量胶囊、自动消失（替代原来占半个屏幕的居中弹窗）", "删除、批量标记等操作结果同样改为悬浮横幅提示", "需要你确认的操作（同步变更确认/删除确认）仍保留弹窗"]),
         ("v1.72", "2026-10-27", ["刷新提示框重做：点刷新立即显示「正在刷新…」横幅+按钮转圈，比对完成才出结果（不再干点没反应）", "修正「版本更新介绍」顺序：改为按日期倒序（v1.71 置顶，此前 v1.50-1.53 误排最前）", "房源卡片租金字体/颜色恢复原样（headline 加粗 + 主题色）", "批量恢复/导入后不再自动上传云端（此前导入即自动传媒体且不建账本）；改为等手动点「刷新同步」先比对再统一补传，并清空自动补传队列", "操作日志动作细化：编辑保存按实际改动字段命名（修改租金同步/修改户型同步/修改状态同步…），不再笼统记「同步房源」", "本地房源账本改一房一账本：与云端同构，每套 media/<房号>/info.json（保存/导入/同步/恢复联动），删除整套=删 media/<房号>/ 文件夹一步到位", "任何涉及云端同步的动作都显示卡片进度条：纯文字编辑保存、状态切换、补传账本均有「同步中」反馈"]),
         ("v1.71", "2026-10-27", ["云端账本改为一房一文件（h/<房号>/info.json）：改一套写一套、并发不再互相覆盖，删除整套=删 h/<房号>/ 文件夹一步到位", "删除一致性：单套/批量删除同删 h/ 与私有区（分享页+首帧图）", "编辑保存只在媒体有变化时才触发上传（纯文字修改不再全量重传媒体）", "媒体上传失败自动重试一次，日志带具体错误原因", "批量删除云端加同步进度条，云端删完才弹完成提示", "刷新进度条完成后自动收起；修复最小化后新任务不显示", "完成提示框全局化：离开房源板块也能点「好」", "房源卡片租金字体与房号一样大", "批量恢复文件选择框白屏缓解", "修复编辑换图后媒体落盘无前缀目录（卡片黑图）"]),
-        ("v1.70", "2026-10-27", ["修复「刷新标识不会自己收起」：同步/媒体补传进度条任务完成后 1.2 秒自动收起，不再需要手动点「完成」", "修复「批量恢复媒体后卡片不显示缩略图/显示无实拍图，必须重启才正常」：列表刷新时强制重载每套房源对象（含媒体关系），恢复后立即显示", "云端配置小字说明还原为仅讲配置口径（v1.69 曾误并入版本更新内容，已撤销）"]),
-        ("v1.69", "2026-10-26", ["修复批量删除不彻底：此前每套房源并发读改写云端账本互相覆盖，删除 7 套后账本仍残留 3 套，且删除日志只记 4/7、有的只记「删文件夹」；改为单任务串行删除 + 每套一条「彻底删除（本地+云端）」完整日志", "修复同步弹窗/日志显示无前缀房号（1417上 等）：所有弹窗、提示、日志、同步详情一律真实引用完整房号（带 1-/2- 前缀），不再去前缀简化", "新增房源表单房号强制带座号前缀（1- 或 2-），不带前缀无法保存并红字提示；输入时实时红字提示", "批量恢复/清单导入/媒体包导入/扫描补录强制带前缀：无前缀房号不识别到列表，并提示哪些房号不符合规范；删除无前缀目录兼容逻辑（v1.62 遗留回退），减少幽灵房源", "全量备份恢复房号归一：备份中历史带前缀脏数据恢复后统一为「无前缀+座号」内部结构，媒体目录/显示仍带前缀", "房源列表「全部户型」筛选固定在最左，不随右侧户型横向滚动", "更新设置页「云端配置」小字说明（同步机制、待补传媒体、房号前缀规范）"]),
+        ("v1.70", "2026-10-27", ["修复「刷新标识不会自己收起」：同步/媒体补传进度条任务完成后 1.2 秒自动收起，不再需要手动点「完成」", "修复「批量恢复媒体后卡片不显示缩略图/显示无实拍图，必须重启才正常」：列表刷新时强制重载每套房源对象（含媒体关系），恢复后立即显示", "账号与服务器小字说明还原为仅讲配置口径（v1.69 曾误并入版本更新内容，已撤销）"]),
+        ("v1.69", "2026-10-26", ["修复批量删除不彻底：此前每套房源并发读改写云端账本互相覆盖，删除 7 套后账本仍残留 3 套，且删除日志只记 4/7、有的只记「删文件夹」；改为单任务串行删除 + 每套一条「彻底删除（本地+云端）」完整日志", "修复同步弹窗/日志显示无前缀房号（1417上 等）：所有弹窗、提示、日志、同步详情一律真实引用完整房号（带 1-/2- 前缀），不再去前缀简化", "新增房源表单房号强制带座号前缀（1- 或 2-），不带前缀无法保存并红字提示；输入时实时红字提示", "批量恢复/清单导入/媒体包导入/扫描补录强制带前缀：无前缀房号不识别到列表，并提示哪些房号不符合规范；删除无前缀目录兼容逻辑（v1.62 遗留回退），减少幽灵房源", "全量备份恢复房号归一：备份中历史带前缀脏数据恢复后统一为「无前缀+座号」内部结构，媒体目录/显示仍带前缀", "房源列表「全部户型」筛选固定在最左，不随右侧户型横向滚动", "更新设置页「账号与服务器」小字说明（同步机制、待补传媒体、房号前缀规范）"]),
         ("v1.68", "2026-10-26", ["同步/媒体补传改为「确认后执行」：先干跑检查云端缺哪些媒体的详情弹确认框，确认后才开始上传（不再静默后台跑）", "新增同步任务进度条（房源页顶部）+ 可最小化收起到「待补传媒体」页随时查看进度", "修复数据文件夹大小统计漏掉 media 媒体目录（v1.40 起媒体独立目录）", "操作日志颜色修正：云端日志结果字段不总是「成功/失败」，改为明确失败词才标红"]),
         ("v1.67", "2026-10-26", ["修复左上角刷新「点击没反应」：云端媒体对账/补传在后台线程访问 SwiftData 模型导致崩溃，改为主线程提取值快照、后台只做网络请求", "媒体补传与云端对账改为线程安全（SwiftData 属性仅主线程访问）"]),
         ("v1.66", "2026-10-26", ["修复保存房源偶发误报离线（NWPathMonitor 瞬态误判，改为短时等待确认）", "新增「待补传媒体」后补任务页：集中查看上传失败/待补传媒体，一键全部重试、左滑清除"]),
@@ -1829,7 +1639,7 @@ struct VersionHistoryView: View {
         ("v1.48", "2026-10-25", ["「公开选房链接」页内新增「编辑名片 / 二维码」直达入口：修改名片/换二维码不用再退回上级菜单，保存后租客刷新选房页即最新", "选房页补微信卡片信息（og 元数据）：微信里分享链接渲染成卡片，浏览器打开为完整网页（修复旧版打开下载数据文件）"]),
         ("v1.47", "2026-10-25", ["新增「公开选房链接」：设置 → 房源分享 → 公开选房链接，一键复制/分享给租客——对方打开实时看到所有待租房源（只显示户型，房东/密码/备注隐藏），新增/下架房源、改租金后刷新即最新", "名片/二维码实时同步云端：名片保存后上传云端 profile.json，二维码保持实时上传 qrcode.jpg；公开选房页每次刷新都读最新名片与二维码", "选房页卡片 2 列正方形网格，封面为视频预览图/实拍图，带完整防保存机制（禁右键/禁长按/图片背景图渲染，与单房分享 H5 一致）"]),
         ("v1.46", "2026-10-25", ["获客统计按用户名隔离（云端）：分享 H5 埋点带用户名，云端按用户分文件记录；后台统计、清空都只操作当前用户名名下的数据，多个用户共用同一云函数地址互不干扰", "App 内获客分析页明确显示统计归属当前用户名；分享记录说明同步更新为实际路径"]),
-        ("v1.45", "2026-10-25", ["「打开『文件』App 查看数据文件夹」点击直达房源图片视频所在 media 文件夹：Info.plist 补上 LSSupportsOpeningDocumentsInPlace（此前 iOS 无法定位子目录，只落到文件 App 根目录）", "云端配置页保存用户名 / 云函数地址后返回再进立即显示最新值：页面出现时从存储重读全部配置字段（与分享水印开关、微信二维码同款修法，不再需要退出 App 重进）"]),
+        ("v1.45", "2026-10-25", ["「打开『文件』App 查看数据文件夹」点击直达房源图片视频所在 media 文件夹：Info.plist 补上 LSSupportsOpeningDocumentsInPlace（此前 iOS 无法定位子目录，只落到文件 App 根目录）", "账号与服务器页保存用户名 / 云函数地址后返回再进立即显示最新值：页面出现时从存储重读全部配置字段（与分享水印开关、微信二维码同款修法，不再需要退出 App 重进）"]),
         ("v1.44", "2026-10-25", ["详情页自动下载后即时显示：删除媒体/缺文件后自动补缺，下载完成立即刷新媒体区，不再空白占位等重启", "配置备份补全云函数地址与用户名（此前备份只含桶/地域/密钥/域名，换机还原后后台连不上）", "文件 App「用其他 App 打开」导入配置备份被识别：自动复制进备份目录并弹提示，可一键还原", "「从其他位置选择」备份文件按钮修复：文件选择器在列表视图内自挂，点击立即弹出"]),
         ("v1.43", "2026-10-25", ["同步「下载2个删2个」死循环根治：下载只认云端账本名单（不再把视频首帧图/旧分享页等未登记对象当媒体下载），本地多余残留一次清理收敛", "本地删 media 文件后同步刷不回：账本/本地记录/磁盘真实文件三名单对账，缺媒体自动从云端回补、多余跟随删除", "视频 .mov/.mp4 两套名字打架：归一化等价比较（去扩展名小写），下载落盘名与账本完全一致", "日志操作记录区分方向：同步房源（云端→本地）/（本地→云端）、上传媒体（本地→云端）、删除媒体（本地→云端）等明确标注", "详情页打开自动补缺：记录在但磁盘文件缺失且云端有，自动下载回补；云函数配置按钮样式对齐 COS 按钮"]),
         ("v1.42", "2026-10-25", ["断网刷新不再误删本地房源：云端账本读取拆分明细，网络/解析失败必须抛错中止，只有服务端明确 404 才视为云端无数据", "完全断网保存必出提示：实时网络判定 + 媒体上传失败立即弹「已保存到本机，媒体将自动补传」并入队，联网自动上传", "同步提示/日志统一逐套列房号：新增/更新/删除/补传/媒体差异只要有对比差异就列出具体房号（如「新增 1-2036」「云端删除 1-101」）", "后台分享记录读不到修复：云函数 do_shares 双重编码 + 中文路径 COS 签名 403 根因修复（签名按原始未编码路径、发送用百分号编码 URL），分享记录正常返回", "房源卡片底部细进度条实时展示「上传中/同步中 x%」，覆盖上传云端与同步本地两条链路", "微信二维码保存即时生效：保存/清除立即同步桶内 users/<用户名>/qrcode.jpg，已发 H5 动态引用即更新", "全 App 开关即时生效统一排查：按水印开关修法（显式 Binding 写入）修复自动备份开关等同类开关"]),
@@ -1838,10 +1648,10 @@ struct VersionHistoryView: View {
         ("v1.24", "2026-10-24", ["多用户数据隔离：云端备份按用户名分目录（backups/<用户名>/），各用户只看得见自己的备份，另一台手机读不到你的经营数据；媒体镜像按内容去重共享（不含隐私）", "分享记录按用户名隔离（h/_share_records_<用户名>.json），各用户只看自己发的分享；网页后台同步按用户名读取", "用户名不设默认（不预填「涛」），保存时强制非空；云端保存时若没设用户名会提醒，未设名时备份/分享统一归到「未设置」名下，不会误覆盖别人数据"]),
         ("v1.23", "2026-10-24", ["桶管理修复：文件行的「复制下载链接」与「删除」按钮独立区分（此前 iOS 17 列表手势会误触发删除），复制不再误弹删除框", "桶管理顶部新增「访问腾讯云储存桶」图标：一键跳浏览器腾讯云 COS 控制台（登录后可直接管理桶）", "桶储存用量卡片移到桶管理页顶部（原在获客分析），获客分析保留「清空访问统计」按钮"]),
         ("v1.22", "2026-10-24", ["App 内管理后台补齐为完整最新版：获客分析页新增「桶储存用量」卡片（总占用 + 分项，可刷新）+「清空访问统计」按钮（一键删除 test101 等测试埋点，重新累计）", "桶管理改走云函数接口（与网页后台一致）：点进房源文件夹自动展开 media/，图片视频直接显示，不再空白", "以后网页后台每次改动，App 内后台同步生效；浏览器版作为可选补充"]),
-        ("v1.21", "2026-10-24", ["设置页云端配置新增「刷新网页后台缓存」：以后网页后台每次改动（重新部署云函数）后，点一下这个按钮就清掉网页缓存、换新版本戳，再打开后台立即是最新版，不用重新构建 App", "管理后台右上角 Safari 打开网页后台时，改用动态版本参数强制浏览器取最新页，网页改完不会再看到旧版"]),
-        ("v1.20", "2026-10-24", ["云端后台时间改为北京时间（此前显示像美国时区），新增「清空访问统计」一键删除 test101 等测试埋点，可重新统计", "桶管理点进房源文件夹自动展开 media/ 直接显示媒体文件，少点一层；新增「储存用量」卡片显示总占用与分项（访问统计/房源媒体/房源分享/云端备份）", "操作日志分「本机操作 / 云端操作」两区：本机操作记本地，本机发起的云端操作直接记到云端区（不重复显示）；云端区显示操作者用户名，同桶多用户的桶操作会同步显示", "操作日志支持左滑删除 + 多选删除（进入编辑模式勾选后删除）；云端区删除走云端记录，下拉可刷新", "云端配置板块新增「使用说明」：单用户 / 多用户详细操作说明（展开块式，大白话），三端互通说明移入云端配置", "分享 H5 缓存口径统一：缓存存本地，刷新只清本地，不影响云端"]),
+        ("v1.21", "2026-10-24", ["设置页账号与服务器新增「刷新网页后台缓存」：以后网页后台每次改动（重新部署云函数）后，点一下这个按钮就清掉网页缓存、换新版本戳，再打开后台立即是最新版，不用重新构建 App", "管理后台右上角 Safari 打开网页后台时，改用动态版本参数强制浏览器取最新页，网页改完不会再看到旧版"]),
+        ("v1.20", "2026-10-24", ["云端后台时间改为北京时间（此前显示像美国时区），新增「清空访问统计」一键删除 test101 等测试埋点，可重新统计", "桶管理点进房源文件夹自动展开 media/ 直接显示媒体文件，少点一层；新增「储存用量」卡片显示总占用与分项（访问统计/房源媒体/房源分享/云端备份）", "操作日志分「本机操作 / 云端操作」两区：本机操作记本地，本机发起的云端操作直接记到云端区（不重复显示）；云端区显示操作者用户名，同桶多用户的桶操作会同步显示", "操作日志支持左滑删除 + 多选删除（进入编辑模式勾选后删除）；云端区删除走云端记录，下拉可刷新", "账号与服务器板块新增「使用说明」：单用户 / 多用户详细操作说明（展开块式，大白话），三端互通说明移入账号与服务器", "分享 H5 缓存口径统一：缓存存本地，刷新只清本地，不影响云端"]),
         ("v1.19", "2026-10-24", ["一套配置、多人使用：房源在云端共享（新增/编辑/状态变更自动双写云端），两台手机或两个人用同一个桶可互相看到房源", "房源卡片新增三态标识「本地 / 云端 / 双端」，卡片显示最后更新时间（首次录入时间，改已租/待租时刷新）", "房源板块新增下拉刷新 + 左上角手动同步（拉取云端房源），共享房源以「最后保存的为准」", "纯云端房源（别人录入的）可一键下载到本地；编辑/分享/一键保存会自动先下载再操作", "删除房源提示是否同步删除云端；操作日志全面接入成交/收租/包租/水电/分享/导出等所有动作", "操作日志：保留 45 天、显示操作者用户名（云端多用户可见是谁操作的）、查看器加搜索框、设置页显示日志占用空间", "设置页新增「多用户」：填用户名 + 一键导出「给别人用」的配置（bucket/密钥/域名/云函数/用户名），发给别人填上即可共享"]),
-        ("v1.18", "2026-10-23", ["云端后台统一成一套自适应（responsive）：手机 / 桌面同一网址，浏览器与 App 打开同一个后台，排版随屏幕自动适配", "设置页新增「云端配置」板块（合并原远程配置）：云函数地址（后台网址）、COS 存储桶/密钥/域名、后台口令、下载云端部署包集中在一处", "首页「管理后台」入口链接改为可设置：随「云端配置 → 云函数地址」走，别人部署后填自己的地址即可打开他自己的后台", "新增「下载云端部署包」：把一键部署脚本 + 图文说明（zip）导出到本地，发给房东在电脑上运行即可在自己的腾讯云部署云端后台", "取消单机 / 云端模式切换构想：保持「本地数据 + 云端桶/云函数」既有结构，本地记账数据始终保存在本地"]),
+        ("v1.18", "2026-10-23", ["云端后台统一成一套自适应（responsive）：手机 / 桌面同一网址，浏览器与 App 打开同一个后台，排版随屏幕自动适配", "设置页新增「账号与服务器」板块（合并原远程配置）：云函数地址（后台网址）、COS 存储桶/密钥/域名、后台口令、下载云端部署包集中在一处", "首页「管理后台」入口链接改为可设置：随「账号与服务器 → 云函数地址」走，别人部署后填自己的地址即可打开他自己的后台", "新增「下载云端部署包」：把一键部署脚本 + 图文说明（zip）导出到本地，发给房东在电脑上运行即可在自己的腾讯云部署云端后台", "取消单机 / 云端模式切换构想：保持「本地数据 + 云端桶/云函数」既有结构，本地记账数据始终保存在本地"]),
         ("v1.17", "2026-10-23", ["修复点房源卡片闪退：成交/在租/退租的关联查询改用主容器，不再在房源独立容器查未注册模型", "崩溃日志改为内置查看器：逐份查看完整内容，右上角「导出」直接生成 txt 到 App 根目录（命名「崩溃日志_导出日期」）", "操作日志右上角「完成」改为「导出」：直接生成 txt，命名「操作日志_导出日期」，存 App 根目录", "分享水印改为叠加在每张图片的右下角（不再是页面右下角）；预览同步为多张图片、每张各自带水印", "App 内「管理后台」直接换成云端后台（网页 WebView），免登录打开", "设置里修改「管理后台口令」保存后自动同步云函数（云端后台、网页后台立即用新口令）", "云端后台去掉演示/示例，全部通真实数据：获客统计、分享记录、桶文件管理均读取云函数实时数据", "三端互通非实时处补「刷新」按钮：云端后台每个板块顶部都有刷新，桶文件支持逐级浏览/下载/删除", "App 版本记录更新到 v1.17", "设置页新增「三端互通」详细介绍与使用说明"]),
         ("v1.14", "2026-10-23", ["云端下载备份直接用原名落盘，下载的备份在「查看备份文件」里直接可见可恢复（不再带「下载_」前缀被列表过滤；旧的「下载_」文件自动识别归组显示）", "外部导入备份弹「立即恢复 / 稍后再说」二级确认；立即恢复走完整恢复流程，完成弹窗显示恢复口径（成交/在租/有效房源/照片视频等分行统计 + 全部核对无误）", "恢复云端备份时明确提示来源：本地已有同名则直接用本地恢复、本地没有则自动下载到本地后恢复，完成弹窗与操作日志均写明", "快速备份与全量备份都支持手动上传到云端（快速只传 zip 本体，全量再传照片视频增量）", "房源详情「一键转发朋友圈」改为「转存到微信」：图片（前 9 张）+ 视频全部进分享面板，到微信里选「收藏」后再自行转发朋友圈", "修复房源左滑「删除」确认无反应：合并多个弹窗为单一确认弹窗，消除 iOS 17 弹窗互相覆盖问题", "设置页「清空数据」移到「导出崩溃日志」下方（板块末位）", "本地备份与云端备份一样提供手动刷新按钮", "版本更新介绍补全 v1.12 / v1.13 两条记录"]),
         ("v1.13", "2026-10-23", ["设置页「查看备份文件」全新排版：快速备份 / 全量备份两大板块切换，每个板块内分本地备份、云端备份两组，原有功能全部保留", "备份成功弹提示；修复恢复数据卡死在 38% 的问题", "「打开备份文件夹」直达文件 App；旧版 JSON 备份收纳进折叠入口", "完成按钮移到右上角；云端备份支持实时刷新桶内文件并同步显示", "操作日志只保留一个月；自动备份保留天数数字放在 - + 号中间", "云端只保留最新 10 份自动备份（手动备份、手动上传的全量备份不清理）", "云端下载逐文件 CRC 校验；下载前先检查本地是否已有同名备份，有则直接复用", "分享房源上传到桶时显示百分比进度；房源板块删除到回收站，回收站删房源同步删除桶里的房源文件夹", "系统「用其他 App 打开」zip 可导入公寓管家识别；房号输入自动去空格", "根目录只保留一个「备份」文件夹（快速备份 / 全量备份 / cos 配置备份等子文件夹细分）"]),
@@ -2001,6 +1811,13 @@ struct VersionHistoryView: View {
             return lhs.version > rhs.version
         }
     }
+    /// 1.1 起：v1.x 正常展开，v2.72 及更早统一折叠到“旧版本更新历史”，设置页不再一屏几十条旧记录。
+    var currentVersions: [(version: String, date: String, changes: [String])] {
+        displayVersions.filter { $0.version.hasPrefix("v1.") }
+    }
+    var legacyVersions: [(version: String, date: String, changes: [String])] {
+        displayVersions.filter { !$0.version.hasPrefix("v1.") }
+    }
     /// v2.31：拉云端更新记录——成功写进页面状态；失败给一行可点的重试提示，不再永远卡在「正在同步」
     private func loadCloud(force: Bool = false) async {
         if cloudLoading { return }
@@ -2017,7 +1834,7 @@ struct VersionHistoryView: View {
     var body: some View {
         NavigationStack {
             List {
-                ForEach(displayVersions, id: \.version) { ver in
+                ForEach(currentVersions, id: \.version) { ver in
                     Section(header: HStack {
                         Text(ver.version)
                             .font(.system(size: 16, weight: .bold))
@@ -2039,6 +1856,47 @@ struct VersionHistoryView: View {
                                     .fontWeight(.semibold)
                             }
                             .padding(.vertical, 4)
+                        }
+                    }
+                }
+                if !legacyVersions.isEmpty {
+                    Section {
+                        DisclosureGroup {
+                            ForEach(legacyVersions, id: \.version) { ver in
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack {
+                                        Text(ver.version)
+                                            .font(.system(size: 15, weight: .bold))
+                                            .foregroundColor(.themeAccent)
+                                        Spacer()
+                                        Text(ver.date)
+                                            .font(.system(size: 12))
+                                            .foregroundColor(.black)
+                                    }
+                                    ForEach(ver.changes, id: \.self) { change in
+                                        HStack(alignment: .top, spacing: 8) {
+                                            Image(systemName: "circle.fill")
+                                                .font(.system(size: 5))
+                                                .foregroundColor(.themeAccent)
+                                                .padding(.top, 6)
+                                            Text(change)
+                                                .font(.system(size: 13))
+                                                .foregroundColor(.black)
+                                        }
+                                    }
+                                }
+                                .padding(.vertical, 6)
+                            }
+                        } label: {
+                            HStack {
+                                Text("旧版本更新历史")
+                                    .font(.system(size: 16, weight: .bold))
+                                    .foregroundColor(.themeAccent)
+                                Spacer()
+                                Text("v2.72 及更早")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(.black)
+                            }
                         }
                     }
                 }
@@ -2222,92 +2080,6 @@ struct BillTemplateSettingsView: View {
     }
 }
 
-// MARK: - v1.36 管理后台口令（网页版登录用；App 内免登录直接带哈希）
-
-struct AdminPasswordView: View {
-    @Environment(\.dismiss) private var dismiss
-    @State private var password = CloudConfig.adminPassword
-    @State private var confirm = ""
-    @State private var savedFlash = false
-    @State private var resultMsg: String?
-    @State private var errorMsg: String?
-
-    var body: some View {
-        Form {
-            Section {
-                SecureField("后台口令", text: $password)
-                SecureField("再次输入确认", text: $confirm)
-            } header: {
-                Text("口令设置")
-            } footer: {
-                Text("网页版管理后台用此口令登录；App 内打开后台免登录。默认口令 12345678，建议修改为不易猜的字符。v1.17 需求6：保存后会自动同步到云函数（云端后台、网页后台同用此口令）。")
-            }
-            Section {
-                Button("保存") { save() }
-            }
-            if let errorMsg {
-                Section {
-                    Text(errorMsg).foregroundStyle(.red)
-                }
-            }
-        }
-        .navigationTitle("管理后台口令")
-        .navigationBarTitleDisplayMode(.inline)
-        .alert("已保存", isPresented: Binding(
-            get: { savedFlash },
-            set: { if !$0 { savedFlash = false } }
-        )) {
-            Button("好", role: .cancel) { dismiss() }
-        } message: {
-            Text(resultMsg ?? "后台口令已更新：\(password)")
-        }
-    }
-
-    private func save() {
-        let trimmed = password.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 6 else {
-            errorMsg = "口令至少 6 位"
-            return
-        }
-        guard trimmed == confirm else {
-            errorMsg = "两次输入不一致"
-            return
-        }
-        // v1.17 需求6：记录旧口令哈希用于云函数鉴权，再更新本地
-        let oldHash = CloudConfig.passwordHash
-        CloudConfig.adminPassword = trimmed
-        resultMsg = "本地口令已更新：\(trimmed)"
-        savedFlash = true
-        // 异步同步到云函数（改桶内 h/_admin_pwd.json）
-        Task {
-            let tip = await syncCloud(oldHash: oldHash, new: trimmed)
-            await MainActor.run { resultMsg = tip }
-        }
-    }
-
-    /// v1.17 需求6：调用云函数 setPwd 把新口令同步到云端（成功后云端后台与网页后台立即用新口令）
-    private func syncCloud(oldHash: String, new: String) async -> String {
-        guard let encoded = new.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let url = URL(string: "\(CloudConfig.functionURL)?act=setPwd&k=\(oldHash)&new=\(encoded)") else {
-            return "已保存到本地，但同步云函数失败（云函数地址无效）。\n网页版后台仍用旧口令，请稍后在设置页重试。"
-        }
-        do {
-            let (data, resp) = try await URLSession.shared.data(from: url)
-            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            if code == 401 {
-                return "已保存到本地；但云端同步被拒绝（口令校验失败）。\n请确认云函数已部署后重试。"
-            }
-            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any], obj["ok"] as? Bool == true {
-                return "本地 + 云端后台口令均已更新：\(new)"
-            }
-            return "已保存到本地；云端同步未确认，请稍后重试。"
-        } catch {
-            return "已保存到本地；云端同步失败（网络错误：\(error.localizedDescription)）"
-        }
-    }
-}
-
-
 // MARK: - v2.18：全量备份进度枢纽
 /// 全量备份打包耗时可达几十秒（含照片视频），进度只在这里写、View 只读。
 /// 写入口径：BackupV5Manager.createFullBackup 的 progress 回调本身已切回主线程。
@@ -2320,8 +2092,28 @@ final class FullBackupProgressHub: ObservableObject {
 // 首页只留 6 个分组入口 + 关于（应用相关）组；每组内容单独一页。
 // 说明：原 SettingsView 内的 7 组 Section 代码保留（不再在首页渲染），下面 6 页是独立实现，各有自己的状态与弹窗。
 
-// MARK: 组 1 账号与云端
+// MARK: 组 1 账号与服务器
 struct AccountSettingsPage: View {
+    @State private var storage: RemoteStorageStats?
+    @State private var storageError: String?
+    @State private var loadingStorage = false
+
+    private func loadStorage() async {
+        loadingStorage = true
+        storageError = nil
+        do {
+            storage = try await HouseRepository.shared.fetchStorageStats()
+        } catch {
+            storage = nil
+            storageError = error.localizedDescription
+        }
+        loadingStorage = false
+    }
+
+    private func bytes(_ n: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: n, countStyle: .file)
+    }
+
     var body: some View {
         Form {
             Section {
@@ -2329,7 +2121,7 @@ struct AccountSettingsPage: View {
                     Label {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("我的用户名")
-                            Text("操作日志 / 分享 / 统计都带这个名字；在「云端配置」里可下拉选云端已有的用户名")
+                            Text("操作日志 / 分享 / 统计都带这个名字")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
@@ -2342,12 +2134,12 @@ struct AccountSettingsPage: View {
                         .foregroundColor(CloudUser.username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .red : .secondary)
                 }
                 NavigationLink {
-                    CosConfigView()
+                    ServerConfigView()
                 } label: {
                     Label {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("云端配置")
-                            Text("COS 存储桶 / 密钥 / 自定义域名 / 云函数地址")
+                            Text("服务器配置")
+                            Text("服务器地址 / 授权 / 用户名")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
@@ -2355,28 +2147,59 @@ struct AccountSettingsPage: View {
                         Image(systemName: "server.rack")
                     }
                 }
-                NavigationLink {
-                    AdminPasswordView()
+                // b29：服务器磁盘用量（已用 / 剩余 / 媒体占用），点整行刷新
+                Button {
+                    Task { await loadStorage() }
                 } label: {
-                    Label {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("管理后台口令")
-                            Text("网页版登录用 · App 内自动免登录")
-                                .font(.caption2)
+                    HStack {
+                        Label {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("服务器磁盘")
+                                if let storage, storage.diskTotal > 0 {
+                                    Text("已用 \(bytes(storage.diskUsed)) / 共 \(bytes(storage.diskTotal))")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                    Text("剩余 \(bytes(storage.diskFree))" + (storage.mediaBytes.map { " · 房源媒体 \(bytes($0))" } ?? ""))
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                } else if loadingStorage {
+                                    Text("读取中…")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                } else if let storageError {
+                                    Text("读取失败：\(storageError)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.red)
+                                        .lineLimit(2)
+                                } else {
+                                    Text("点此读取服务器磁盘用量")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        } icon: {
+                            Image(systemName: "internaldrive")
+                        }
+                        Spacer()
+                        if loadingStorage {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.footnote)
                                 .foregroundStyle(.secondary)
                         }
-                    } icon: {
-                        Image(systemName: "lock.shield")
                     }
                 }
+                .buttonStyle(.plain)
             } header: {
-                Text("账号与云端")
+                Text("账号与服务器")
             } footer: {
-                Text("云端配置决定房源图片/视频传到哪个桶、分享卡片用哪个域名；配好后可导出部署包给别的房东自建后台。")
+                Text("服务器配置决定房源台账、图片/视频存到哪台服务器，媒体文件直接存该服务器本地磁盘。")
             }
         }
-        .navigationTitle("账号与云端")
+        .navigationTitle("账号与服务器")
         .navigationBarTitleDisplayMode(.inline)
+        .task { await loadStorage() }
     }
 }
 
@@ -2466,6 +2289,8 @@ struct ShareSettingsPage: View {
                     set: { newValue in
                         compressOnShare = newValue
                         UserDefaults.standard.set(newValue, forKey: "compressOnShare")
+                        // 分享扩展与主 App 上传保持同一压缩口径
+                        SharedBridge.defaults.set(newValue, forKey: SharedBridge.kCompress)
                     }
                 )) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -2492,7 +2317,7 @@ struct ShareSettingsPage: View {
             } header: {
                 Text("分享与展示")
             } footer: {
-                Text(RemoteConfig.help("shareSectionFooter2", "这一组只决定「分享出去的东西长什么样、有效期多久、要不要水印和压缩」。桶、密钥、域名在「账号与云端」里。"))
+                Text(RemoteConfig.help("shareSectionFooter2", "这一组只决定「分享出去的东西长什么样、有效期多久、要不要水印和压缩」。桶、密钥、域名在「账号与服务器」里。"))
             }
         }
         .navigationTitle("分享与展示")
@@ -2508,14 +2333,14 @@ struct ShareSettingsPage: View {
         } message: {
             Text(showMessage)
         }
-        .confirmationDialog("重建全部房源分享链接", isPresented: $showHouseCacheConfirm, titleVisibility: .visible) {
-            Button("清空并重建全部", role: .destructive) {
+        .confirmationDialog("刷新全部房源分享素材", isPresented: $showHouseCacheConfirm, titleVisibility: .visible) {
+            Button("刷新全部", role: .none) {
                 ShareCacheStore.clearAll()
                 rebuildAllShareH5()
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("将重建全部房源的分享链接：云端旧分享页全部删除（旧链接立即失效），并为每间房重新生成最新 H5。确定继续吗？")
+            Text("将重新上传每套的 400px 封面、640px 视频首帧和二维码到服务器；已经发出去的分享链接不会失效，打开就是最新素材。")
         }
         .alert("重建全部分享链接", isPresented: Binding(
             get: { houseCacheTip != nil },
@@ -2528,45 +2353,22 @@ struct ShareSettingsPage: View {
     }
 
     private func rebuildAllShareH5() {
-        guard let ctx = houseModelContext,
-              let config = CosConfig.load(), config.isValid else {
-            houseCacheTip = "请先到「云端配置」填写 COS 配置并验证通过"
+        guard houseModelContext != nil else {
+            houseCacheTip = "数据容器不可用，请重启 App 后重试"
             return
         }
-        let houses = (try? ctx.fetch(FetchDescriptor<House>())) ?? []
-        let active = houses.filter { !($0.isDeleted ?? false) }
-        let profile = CosUploader.loadShareProfile()
-        let items = active.map { h -> (files: [ShareMediaFile], roomKey: String, info: ShareHouseInfo) in
-            (
-                h.mediaItems.map { ShareMediaFile(name: $0.fileName, kind: $0.kind) },
-                h.mediaRoomKey,
-                ShareHouseInfo(
-                    displayRoomNo: h.displayRoomNo,
-                    towerLabel: h.towerLabel,
-                    layout: h.layout,
-                    statusLabel: h.status.label,
-                    priceText: h.priceText,
-                    landlord: h.landlord,
-                    password: h.password,
-                    remark: h.remark,
-                    name: profile.name,
-                    phone: profile.phone
-                )
-            )
+        // 新架构 H5 由服务器按签名实时渲染，无需重建页面；这里刷新每套的分享封面/视频首帧与二维码，
+        // 已经发出去的旧链接继续有效，打开即看到最新图片和名片。
+        let houses = HouseRepository.shared.fetchAllSorted().filter { !$0.mediaItems.isEmpty }
+        let keys = houses.map { $0.mediaRoomKey }
+        let media = houses.map { h in
+            h.mediaItems.map { ShareMediaFile(name: $0.fileName, kind: $0.kind) }
         }
-        houseCacheTip = "正在重建 \(active.count) 套房源的分享链接…"
         Task {
-            var ok = 0, fail = 0
-            for it in items {
-                do {
-                    _ = try await CosUploader.autoRegenerateMaskedShare(mediaFiles: it.files, roomKey: it.roomKey, info: it.info, config: config)
-                    ok += 1
-                } catch {
-                    fail += 1
-                }
-            }
+            await ShareAssetUploader.prepare(roomKeys: keys, mediaByRoom: media)
+            _ = await ShareAssetUploader.ensureQRCode()
             await MainActor.run {
-                houseCacheTip = "分享链接已全部重建：\(ok) 间成功" + (fail > 0 ? "，\(fail) 间失败（可再次刷新重试）" : "") + "\n旧分享链接已全部失效"
+                houseCacheTip = keys.isEmpty ? "本机还没有带照片/视频的房源" : "已刷新 \(keys.count) 套的分享封面/首帧与二维码；旧链接继续有效"
             }
         }
     }
@@ -2678,10 +2480,24 @@ struct ServicesSettingsPage: View {
                         Image(systemName: "sparkles")
                     }
                 }
+                NavigationLink {
+                    ElevatorCodeSettingsPage()
+                } label: {
+                    Label {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("电梯码")
+                            Text("全屏展示 · 更换二维码 · 一键打开方式")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    } icon: {
+                        Image(systemName: "qrcode")
+                    }
+                }
             } header: {
                 Text("外部服务")
             } footer: {
-                Text("电表监控只读取展示电量（充值仍走官方页面）；安居客后台只读抓取推广房源、不做发布；AI 助手走你自己的火山方舟 Key——Key 只存本机钥匙串，不上传、不随备份上传。")
+                Text("电表监控只读取展示电量（充值仍走官方页面）；安居客后台只读抓取推广房源、不做发布；AI 助手走你自己的火山方舟 Key——Key 只存本机钥匙串，不上传、不随备份上传；电梯码用于现场开门展示。微信公众号推送已移到「设置 → 远程推送」。")
             }
         }
         .navigationTitle("外部服务")
@@ -2697,7 +2513,6 @@ struct BackupSettingsPage: View {
     @State private var showBackupKindSheet = false
     @State private var showOfflineRestoreConfirm = false
     @State private var showBackupCenterBrowse = false
-    @State private var showMigration = false
     @State private var showBackupCenterRestore = false
     @State private var showLogsView = false
     @State private var showCrashLogsView = false
@@ -2831,18 +2646,6 @@ struct BackupSettingsPage: View {
                         Image(systemName: "folder")
                     }
                 }
-                Button { showMigration = true } label: {
-                    Label {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("换机迁移")
-                            Text("导出 .zfgj 迁移包拷到新手机，一次性复制；不是日常同步")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                    } icon: {
-                        Image(systemName: "iphone.and.arrow.forward")
-                    }
-                }
                 NavigationLink {
                     MediaPendingView()
                 } label: {
@@ -2930,9 +2733,6 @@ struct BackupSettingsPage: View {
         .sheet(isPresented: $showLogsView) {
             BackupLogsView()
         }
-        .sheet(isPresented: $showMigration) {
-            MigrationView()
-        }
         .sheet(isPresented: $showCrashLogsView) {
             CrashLogsView()
         }
@@ -3013,9 +2813,8 @@ struct BackupSettingsPage: View {
         if kind == .fast {
             if let url = BackupV5Manager.createFastBackup(mainContext: modelContext, houseContext: houseCtx) {
                 BackupLogStore.log(category: "备份", action: "快速备份", result: "成功", detail: url.lastPathComponent, checksum: BackupV5Manager.sha1OfFile(at: url) ?? "")
-                Task {
-                    await CloudBackupService.autoUploadFastBackup(zipURL: url, config: nil)
-                }
+                // v2.72 对齐：快速备份成功后自动上传；失败入队，下次启动/回前台重试
+                Task { await CloudBackupService.autoUploadFastBackup(zipURL: url) }
                 showMessage = RemoteConfig.tip("quickBackupOk", "快速备份成功：{file}\n已自动上传云端（若网络失败会在下次打开 App 时自动重试）").replacingOccurrences(of: "{file}", with: url.lastPathComponent)
             } else {
                 showMessage = "快速备份失败，请检查存储空间"
@@ -3082,15 +2881,6 @@ struct StorageSettingsPage: View {
     @State private var showAlert = false
     @State private var showAICacheConfirm = false
     @State private var showIpaClearConfirm = false
-    @State private var orphanCleaning = false
-    @State private var orphanCleanResult: String?
-    @State private var orphanList: [HouseListView.OrphanMedia] = []
-    @State private var showOrphanListConfirm = false
-    @State private var scanFraction = 0.0
-    @State private var scanStageText = ""
-    @State private var orphanControl: HouseListView.OrphanScanControl?
-    @State private var orphanTaskID: UUID?
-    @State private var orphanScanBackgrounded = false
 
     /// v2.23：已下载的安装包占用文案（个数 · 大小）
     private func downloadedPackagesText() -> String {
@@ -3156,10 +2946,38 @@ struct StorageSettingsPage: View {
                             .foregroundColor(.secondary)
                     }
                 }
+                NavigationLink {
+                    HouseOrphanMediaView()
+                } label: {
+                    Label {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("清理服务器孤儿媒体")
+                            Text("扫描 media_v2/houses 下没有房源引用的文件；先列名单，确认后才删")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    } icon: {
+                        Image(systemName: "server.rack")
+                    }
+                }
                 Button {
                     openHouseDataFolder()
                 } label: {
                     Label("打开「文件」App 查看数据文件夹", systemImage: "folder")
+                }
+                NavigationLink {
+                    DataPathDiagnosticsView()
+                } label: {
+                    Label {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("数据路径诊断")
+                            Text("主库/房源库真实路径、SHA256 指纹、App Group 与跨 App 探针")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    } icon: {
+                        Image(systemName: "doc.text.magnifyingglass")
+                    }
                 }
             } header: {
                 Text("存储与清理")
@@ -3167,38 +2985,9 @@ struct StorageSettingsPage: View {
                 Text("数据存放在「公寓管家」文件夹内的 backups / media 两个子文件夹；换机或重装时整个文件夹拷回原位即可还原。")
             }
 
-            Section {
-                Button {
-                    startOrphanScan()
-                } label: {
-                    Label {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(orphanCleaning ? "正在扫描云端…" : "清理桶孤儿媒体")
-                            Text("先列出孤儿名单+详细路径，确认后再删除；操作日志会记录")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                    } icon: {
-                        Image(systemName: "trash.circle")
-                    }
-                }
-                .disabled(orphanCleaning)
-            } header: {
-                Text("云端清理")
-            } footer: {
-                Text("只删不在任何房源账本名单里的桶内媒体对象，不影响正在使用的照片视频。")
-            }
         }
         .navigationTitle("存储与清理")
         .navigationBarTitleDisplayMode(.inline)
-        .overlay {
-            if orphanCleaning && !orphanScanBackgrounded {
-                OrphanScanProgressOverlay(
-                    fraction: scanFraction, stage: scanStageText,
-                    onBackground: { orphanScanBackgrounded = true },
-                    onCancel: { Task { await orphanControl?.cancel() } })
-            }
-        }
         .alert("提示", isPresented: $showAlert) {
             Button("确定", role: .cancel) { }
         } message: {
@@ -3224,45 +3013,6 @@ struct StorageSettingsPage: View {
         } message: {
             Text("将删除 Updates 文件夹里已下载的全部 .ipa（不影响已安装的 App，也不影响下次更新下载）。")
         }
-        .alert("发现 \(orphanList.count) 个孤儿媒体", isPresented: $showOrphanListConfirm) {
-            Button("取消", role: .cancel) { orphanList = [] }
-            Button("确认删除", role: .destructive) {
-                orphanCleaning = true
-                Task {
-                await MediaActivityGate.shared.beginCleanup()
-                defer { Task { await MediaActivityGate.shared.endCleanup() } }
-                    do {
-                        guard let config = CosConfig.load() else {
-                            orphanCleanResult = "请先在「云端配置」填写 COS 配置"
-                            return
-                        }
-                        let list = orphanList
-                        let deleted = await HouseListView.deleteOrphanMedia(list, config: config)
-                        let paths = list.prefix(20).map { $0.path }.joined(separator: "\n")
-                        let more = list.count > 20 ? "\n…等共 \(list.count) 个" : ""
-                        BackupLogStore.log(category: "同步", action: "桶孤儿清理（手动）", result: deleted == list.count ? "成功" : "部分成功",
-                                           detail: "删除 \(deleted)/\(list.count) 个：\n\(paths)\(more)", cloud: true)
-                        orphanCleanResult = "已删除 \(deleted)/\(list.count) 个孤儿媒体（详见操作日志）"
-                    } catch {
-                        orphanCleanResult = "清理失败：\(error.localizedDescription)"
-                    }
-                    orphanList = []
-                    orphanCleaning = false
-                }
-            }
-        } message: {
-            let preview = orphanList.prefix(15).map { $0.path }.joined(separator: "\n")
-            let more = orphanList.count > 15 ? "\n…等共 \(orphanList.count) 个" : ""
-            Text("以下文件不在任何房源账本名单里，将被删除：\n\(preview)\(more)")
-        }
-        .alert("桶孤儿清理", isPresented: Binding(
-            get: { orphanCleanResult != nil },
-            set: { if !$0 { orphanCleanResult = nil } }
-        )) {
-            Button("好", role: .cancel) { orphanCleanResult = nil }
-        } message: {
-            Text(orphanCleanResult ?? "")
-        }
     }
 
     private func openHouseDataFolder() {
@@ -3274,135 +3024,10 @@ struct StorageSettingsPage: View {
         }
     }
 
-    /// 开扫：建令牌与中心任务，注册重试入口
-    @MainActor
-    private func startOrphanScan() {
-        orphanCleaning = true
-        orphanScanBackgrounded = false
-        scanFraction = 0
-        let control = HouseListView.OrphanScanControl()
-        orphanControl = control
-        orphanTaskID = SyncTaskCenter.shared.begin(
-            kind: .orphan, title: "清理桶孤儿媒体", total: 1)
-        TaskRetryPerformer.shared.orphanScan = {
-            await startOrphanScanAndRun()
-        }
-        Task {
-            await MediaActivityGate.shared.beginCleanup()
-            defer { Task { await MediaActivityGate.shared.endCleanup() } }
-            await runOrphanScan(control: control)
-        }
-    }
-
-    /// 重试入口：重新建一套再跑
-    @MainActor
-    private func startOrphanScanAndRun() async {
-        orphanCleaning = true
-        orphanScanBackgrounded = false
-        scanFraction = 0
-        let control = HouseListView.OrphanScanControl()
-        orphanControl = control
-        orphanTaskID = SyncTaskCenter.shared.begin(
-            kind: .orphan, title: "清理桶孤儿媒体", total: 1)
-        await MediaActivityGate.shared.beginCleanup()
-        defer { Task { await MediaActivityGate.shared.endCleanup() } }
-        await runOrphanScan(control: control)
-    }
-
-    /// 孤儿扫描主流程（手动触发与任务中心重试共用）；取消即停止扫描，一个文件都不删
-    @MainActor
-    private func runOrphanScan(control: HouseListView.OrphanScanControl) async {
-        guard let id = orphanTaskID else { return }
-        do {
-            guard let config = CosConfig.load() else {
-                orphanCleanResult = "请先在「云端配置」填写 COS 配置"
-                SyncTaskCenter.shared.finish(id: id, success: false,
-                                            failure: "没读到 COS 配置，先到「云端配置」填好再重试")
-                orphanCleaning = false
-                return
-            }
-            let list = try await HouseListView.scanOrphanMedia(config: config, control: control) { done, total, room in
-                Task { @MainActor in
-                    scanFraction = Double(done) / Double(max(1, total))
-                    scanStageText = room.isEmpty ? "正在列桶…" : "正在核对 \(room)（\(done)/\(total)）"
-                    SyncTaskCenter.shared.advance(id: id, done: done, total: max(1, total),
-                                                  note: "正在核对 \(room)")
-                }
-            }
-            if await control.isCancelled {
-                SyncTaskCenter.shared.cancel(id: id, note: "已取消本次扫描，未删除任何文件")
-                orphanCleanResult = "已取消本次扫描，未删除任何文件"
-            } else if list.isEmpty {
-                orphanCleanResult = "扫描完成：没有发现孤儿媒体"
-                SyncTaskCenter.shared.finish(id: id, success: true, note: "没有发现孤儿媒体")
-            } else {
-                orphanList = list
-                SyncTaskCenter.shared.finish(id: id, success: true,
-                                            note: "发现 \(list.count) 个孤儿，确认名单后再删")
-                showOrphanListConfirm = true
-            }
-        } catch {
-            orphanCleanResult = "扫描失败：\(error.localizedDescription)"
-            SyncTaskCenter.shared.finish(id: id, success: false,
-                                        failure: "扫描失败：\(error.localizedDescription)，点重试")
-        }
-        orphanCleaning = false
-    }
 }
 
 
-// v2.47：桶孤儿媒体扫描进度弹窗
-struct OrphanScanProgressOverlay: View {
-    let fraction: Double
-    let stage: String
-    var onBackground: () -> Void = {}
-    var onCancel: () -> Void = {}
-
-    var body: some View {
-        ZStack {
-            Color.black.opacity(0.35).ignoresSafeArea()
-            VStack(spacing: 14) {
-                ProgressView(value: max(0, min(1, fraction)))
-                    .progressViewStyle(.linear)
-                    .tint(.white)
-                Text(stage.isEmpty ? "正在扫描云端…" : stage)
-                    .font(.footnote.weight(.medium))
-                    .foregroundColor(.white)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-                Text("\(Int(max(0, min(1, fraction)) * 100))%")
-                    .font(.caption)
-                    .foregroundColor(.white.opacity(0.85))
-                HStack(spacing: 12) {
-                    Button {
-                        onBackground()
-                    } label: {
-                        Text("后台运行")
-                            .font(.footnote.weight(.medium))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 12).padding(.vertical, 7)
-                            .background(Color.white.opacity(0.18), in: Capsule())
-                    }
-                    Button {
-                        onCancel()
-                    } label: {
-                        Text("取消本次")
-                            .font(.footnote.weight(.medium))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 12).padding(.vertical, 7)
-                            .background(Color.white.opacity(0.18), in: Capsule())
-                    }
-                }
-            }
-            .padding(22)
-            .frame(maxWidth: 300)
-            .background(Color.black.opacity(0.65))
-            .clipShape(RoundedRectangle(cornerRadius: 14))
-        }
-    }
-}
-
-// MARK: - v2.51 电梯码快捷入口（gongyuguanjia://elevator）
+// MARK: - v2.51 电梯码快捷入口（gongyuguanjia-fwq://elevator）
 
 /// 全局电梯码展示状态：URL Scheme / 设置页预览 都走这里
 final class ElevatorCodeCenter: ObservableObject {
@@ -3553,7 +3178,7 @@ struct ElevatorCodeSettingsPage: View {
     @State private var reloadTick = 0
     @State private var alertText: String?
 
-    private let deepLink = "gongyuguanjia://elevator"
+    private let deepLink = "gongyuguanjia-fwq://elevator"
 
     var body: some View {
         Form {
@@ -3693,5 +3318,636 @@ struct ElevatorCodeSettingsPage: View {
         } message: {
             Text(alertText ?? "")
         }
+    }
+}
+
+// MARK: - b30：App 内后台管理（远程配置 / 获客分析 / 分享记录 / 改后台密码）
+
+struct ShareInsightView: View {
+    @State private var days = 30
+    @State private var stats: [String: Any] = [:]
+    @State private var loading = false
+    @State private var tip = ""
+
+    var body: some View {
+        Form {
+            Section {
+                Picker("统计范围", selection: $days) {
+                    Text("近 7 天").tag(7)
+                    Text("近 30 天").tag(30)
+                    Text("近 90 天").tag(90)
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: days) { _, _ in Task { await load() } }
+            }
+            Section("概览") {
+                metricRow("访问量", stats["visits"])
+                metricRow("访客数", stats["visitors"])
+                metricRow("生成分享", stats["shares"])
+            }
+            listSection("按天", key: "daily", nameKey: "date", countKey: "visits", title: "日期")
+            listSection("分享方式", key: "modes", nameKey: "mode", countKey: "visits", title: "方式")
+            listSection("房源热度", key: "rooms", nameKey: "roomKey", countKey: "visits", title: "房号")
+            listSection("访问来源", key: "refs", nameKey: "ref", countKey: "visits", title: "来源")
+            if loading { Section { ProgressView() } }
+            if !tip.isEmpty { Section { Text(tip).font(.footnote).foregroundStyle(.secondary) } }
+        }
+        .navigationTitle("获客分析")
+        .onAppear { Task { await load() } }
+    }
+
+    private func metricRow(_ title: String, _ value: Any?) -> some View {
+        HStack { Text(title); Spacer(); Text("\(intValue(value))").bold() }
+    }
+
+    private func listSection(_ title: String, key: String, nameKey: String,
+                             countKey: String, title column: String) -> some View {
+        let rows = (stats[key] as? [[String: Any]]) ?? []
+        return Section(title) {
+            if rows.isEmpty {
+                Text("暂无数据").font(.footnote).foregroundStyle(.secondary)
+            } else {
+                ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                    HStack {
+                        Text("\(row[nameKey] as? String ?? "-")").font(.footnote)
+                        Spacer()
+                        Text("\(intValue(row[countKey])) 次").font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+    }
+
+    private func intValue(_ any: Any?) -> Int {
+        if let i = any as? Int { return i }
+        if let n = any as? NSNumber { return n.intValue }
+        if let s = any as? String { return Int(s) ?? 0 }
+        return 0
+    }
+
+    private func load() async {
+        guard HouseServerMode.ready else { tip = "未连接服务器"; return }
+        loading = true
+        defer { loading = false }
+        do {
+            stats = try await HouseRemoteClient.shared.fetchShareStats(days: days)
+            tip = "统计从新版分享上线后开始累计；不含访客原始 IP。"
+        } catch {
+            tip = "加载失败：\(error.localizedDescription)"
+        }
+    }
+}
+
+struct ShareRecordsView: View {
+    @State private var records: [[String: Any]] = []
+    @State private var loading = false
+    @State private var tip = ""
+
+    var body: some View {
+        List {
+            if records.isEmpty, !loading {
+                Text("还没有分享记录").foregroundStyle(.secondary)
+            }
+            ForEach(Array(records.enumerated()), id: \.offset) { _, r in
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text(kindLabel(r["kind"] as? String ?? ""))
+                            .font(.footnote).bold()
+                        Text(r["mode"] as? String == "full" ? "完整版" : "隐藏版")
+                            .font(.caption2).foregroundStyle(.secondary)
+                        Spacer()
+                        if r["revoked"] as? Bool == true {
+                            Text("已失效").font(.caption2).foregroundStyle(.red)
+                        }
+                    }
+                    Text(roomsText(r)).font(.caption2).foregroundStyle(.secondary)
+                    if let url = r["url"] as? String, !url.isEmpty {
+                        Text(url).font(.caption2).lineLimit(1).textSelection(.enabled)
+                    }
+                    Text("\(r["ts"] as? String ?? "") · 到期 \(r["expiresAt"] as? String ?? "-")")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+            }
+            if loading { ProgressView() }
+            if !tip.isEmpty { Text(tip).font(.footnote).foregroundStyle(.secondary) }
+        }
+        .navigationTitle("分享记录")
+        .onAppear { Task { await load() } }
+    }
+
+    private func kindLabel(_ kind: String) -> String {
+        switch kind {
+        case "collection": return "合集"
+        case "list": return "公开选房页"
+        default: return "单房"
+        }
+    }
+
+    private func roomsText(_ r: [String: Any]) -> String {
+        if let keys = r["roomKeys"] as? [String], !keys.isEmpty {
+            return keys.joined(separator: "、")
+        }
+        return r["roomKey"] as? String ?? "-"
+    }
+
+    private func load() async {
+        guard HouseServerMode.ready else { tip = "未连接服务器"; return }
+        loading = true
+        defer { loading = false }
+        do { records = try await HouseRemoteClient.shared.fetchShareRecords() }
+        catch { tip = "加载失败：\(error.localizedDescription)" }
+    }
+}
+
+struct AdminPasswordView: View {
+    @State private var current = ""
+    @State private var newPassword = ""
+    @State private var confirm = ""
+    @State private var saving = false
+    @State private var tip = ""
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        Form {
+            Section {
+                SecureField("当前后台密码", text: $current)
+                SecureField("新密码", text: $newPassword)
+                SecureField("再次输入新密码", text: $confirm)
+            } footer: {
+                Text("改的是网页管理后台（/admin）的密码，初始为 admin/admin。App 登录只用于验证身份，不改服务器授权码。")
+            }
+            Section {
+                Button {
+                    Task { await save() }
+                } label: {
+                    Label(saving ? "正在修改…" : "修改后台密码", systemImage: "key.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .disabled(saving || current.isEmpty || newPassword.isEmpty)
+            }
+            if !tip.isEmpty { Section { Text(tip) } }
+        }
+        .navigationTitle("后台密码")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func save() async {
+        guard newPassword == confirm else { tip = "两次输入的新密码不一致"; return }
+        guard newPassword.count >= 4 else { tip = "新密码至少 4 位"; return }
+        guard HouseServerMode.ready else { tip = "未连接服务器"; return }
+        saving = true; defer { saving = false }
+        do {
+            try await HouseRemoteClient.shared.adminChangePassword(current: current, newPassword: newPassword)
+            tip = "后台密码已更新 ✅ 请用新密码登录网页后台。"
+            current = ""; newPassword = ""; confirm = ""
+        } catch { tip = error.localizedDescription }
+    }
+}
+
+
+struct AdminOpsSettingsPage: View {
+    @ObservedObject private var hub = NotifyHub.shared
+
+    var body: some View {
+        List {
+            // b50：「远程配置」「后台密码」只对后台角色为管理员的用户展示。
+            // 角色由 /api/notify/me 的 role 字段下发；未绑定/拉取失败时按普通用户处理（fail closed）。
+            if hub.isAdmin {
+                NavigationLink {
+                    RemoteConfigAdminView()
+                } label: {
+                    Label {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("远程配置")
+                            Text("公告 · 功能开关 · 数值参数 · 提示文案 · 在线更新 · AI 模型 · 版本记录")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                    } icon: { Image(systemName: "slider.horizontal.3") }
+                }
+            }
+            NavigationLink {
+                ShareInsightView()
+            } label: {
+                Label {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("获客分析")
+                        Text("访问量 · 访客数 · 分享数 · 来源与房源热度")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                } icon: { Image(systemName: "chart.line.uptrend.xyaxis") }
+            }
+            NavigationLink {
+                ShareRecordsView()
+            } label: {
+                Label {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("分享记录")
+                        Text("单房 / 合集 / 公开选房页的链接、有效期与失效状态")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                } icon: { Image(systemName: "link.badge.plus") }
+            }
+            if hub.isAdmin {
+                NavigationLink {
+                    AdminPasswordView()
+                } label: {
+                    Label {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("后台密码")
+                            Text("修改网页管理后台 admin 的登录密码")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                    } icon: { Image(systemName: "key.fill") }
+                }
+            }
+        }
+        .navigationTitle("后台与运营")
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            if hub.isBound { await hub.refreshMe() }
+            // b56：纯 App 用户没有通知中心档案，从租户档案补管理员角色。
+            await MeterCloudSync.shared.refreshTenantProfile()
+        }
+    }
+}
+
+
+// MARK: - 企业微信推送（自建中继）
+
+struct WeComPushSettingsView: View {
+    @ObservedObject private var hub = NotifyHub.shared
+    @State private var userId = ""
+    @State private var loaded = false
+    @State private var busy = false
+    @State private var message: String?
+    @State private var qr: NotifyHubWeComQR?
+    @State private var showQR = false
+
+    var body: some View {
+        Form {
+            Section {
+                HStack {
+                    Label("后台通道", systemImage: "server.rack")
+                    Spacer()
+                    Text(hub.wecomGlobalEnabled ? "已开启" : "未开启")
+                        .font(.caption)
+                        .foregroundStyle(hub.wecomGlobalEnabled ? Color.green : Color.red)
+                }
+                Toggle(isOn: Binding(
+                    get: { hub.wecomEnabled },
+                    set: { on in
+                        if on && hub.wecomUserId.isEmpty {
+                            message = "先在下方填写企业微信 UserID，再打开开关"
+                            return
+                        }
+                        Task { await save(enabled: on) }
+                    }
+                )) {
+                    Label("启用企业微信推送", systemImage: "building.2.crop.circle.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                }
+                .disabled(!hub.isBound || busy)
+
+                HStack(spacing: 10) {
+                    TextField("企业微信 UserID", text: $userId)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Button {
+                        Task { await connect() }
+                    } label: {
+                        if busy { ProgressView() } else { Text("接入") }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(busy || !hub.isBound)
+                }
+
+                if !hub.wecomUserId.isEmpty {
+                    HStack {
+                        Text("已接入")
+                        Spacer()
+                        Text(hub.wecomUserId)
+                            .font(.system(size: 13, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                    Button {
+                        Task { await test() }
+                    } label: {
+                        HStack { Text("发送企业微信测试"); Spacer() }
+                    }
+                    .disabled(busy || !hub.wecomEnabled)
+                }
+
+                if let message, !message.isEmpty {
+                    Text(message)
+                        .font(.footnote)
+                        .foregroundStyle(message.contains("成功") ? Color.green : Color.red)
+                }
+                if !hub.wecomLastError.isEmpty {
+                    Text(hub.wecomLastError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            } header: {
+                Text("接入")
+            } footer: {
+                Text("App 只填企业微信通讯录里的成员 UserID；企业 ID、AgentId、Secret 都由管理员在后台维护。打开本开关就推送，关闭就停止，不受 BARK 总开关影响。")
+            }
+
+            Section {
+                Button {
+                    Task { await openQR(show: true) }
+                } label: {
+                    Label("查看最新微信关注码", systemImage: "qrcode")
+                }
+                .disabled(busy || !hub.isBound)
+                if let qr, qr.message != nil {
+                    Text(qr.message ?? "").font(.caption).foregroundStyle(.red)
+                }
+            } header: {
+                Text("关注码")
+            } footer: {
+                Text("企业微信不能通过接口自动生成邀请二维码；管理员在后台「微信插件 → 邀请关注」下载后上传，App 接入成功会自动弹出。二维码约 7 天有效，过期需管理员重新上传。")
+            }
+        }
+        .navigationTitle("企业微信推送")
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            guard !loaded else { return }
+            loaded = true
+            await hub.fetchWeComSettings()
+            if userId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                userId = hub.wecomUserId
+            }
+        }
+        .onChange(of: hub.wecom.userId) { _, newValue in
+            let v = (newValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if userId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !v.isEmpty {
+                userId = v
+            }
+        }
+        .sheet(isPresented: $showQR) {
+            WeComQRCodeSheet(qr: qr)
+        }
+    }
+
+    private func connect() async {
+        let id = userId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty else {
+            message = "请先填写企业微信 UserID"
+            return
+        }
+        busy = true
+        message = nil
+        let err = await hub.saveWeComSettings(enabled: true, userId: id)
+        busy = false
+        if let err {
+            message = "接入失败：\(err)"
+            return
+        }
+        message = hub.wecomGlobalEnabled ? "接入成功，正在打开关注码" : "已保存；后台还没开启企业微信通道"
+        await openQR(show: true)
+    }
+
+    private func save(enabled: Bool) async {
+        busy = true
+        message = nil
+        let err = await hub.saveWeComSettings(enabled: enabled)
+        busy = false
+        if let err {
+            message = "保存失败：\(err)"
+        } else {
+            message = enabled ? "已开启企业微信推送" : "已关闭企业微信推送"
+        }
+    }
+
+    private func saveModules(_ mods: [String: Bool]) async {
+        busy = true
+        let err = await hub.saveWeComSettings(modules: mods)
+        busy = false
+        if let err { message = "保存失败：\(err)" }
+    }
+
+    private func test() async {
+        busy = true
+        message = "发送中…"
+        let result = await hub.testWeCom()
+        busy = false
+        message = result ?? "已发送"
+    }
+
+    private func openQR(show: Bool) async {
+        busy = true
+        let result = await hub.fetchWeComQR()
+        busy = false
+        qr = result
+        if let msg = result.message, !msg.isEmpty {
+            message = msg
+            return
+        }
+        if show { showQR = true }
+    }
+}
+
+struct WeComQRCodeSheet: View {
+    let qr: NotifyHubWeComQR?
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 16) {
+                if let image = decodedImage {
+                    Image(uiImage: image)
+                        .interpolation(.none)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(maxWidth: 280, maxHeight: 280)
+                        .padding(8)
+                        .background(Color.white)
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
+                } else if let urlString = qr?.url, let url = URL(string: urlString) {
+                    AsyncImage(url: url) { phase in
+                        switch phase {
+                        case .success(let image):
+                            image.resizable().scaledToFit().frame(maxWidth: 280, maxHeight: 280)
+                        case .failure:
+                            placeholder
+                        default:
+                            ProgressView()
+                        }
+                    }
+                } else {
+                    placeholder
+                }
+
+                Text("用微信扫一扫关注「企业微信」插件，才能收到公寓管家的企业微信消息。")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+
+                Text("二维码约 7 天有效；过期或扫不出来，请在后台「企业微信通道」重新上传。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+
+                if let updated = qr?.updatedAt, !updated.isEmpty {
+                    Text("更新于 \(updated)")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            .padding(.top, 24)
+            .navigationTitle("微信关注码")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private var decodedImage: UIImage? {
+        guard let dataURL = qr?.data, !dataURL.isEmpty else { return nil }
+        let base64: String
+        if let comma = dataURL.firstIndex(of: ",") {
+            base64 = String(dataURL[dataURL.index(after: comma)...])
+        } else {
+            base64 = dataURL
+        }
+        guard let data = Data(base64Encoded: base64) else { return nil }
+        return UIImage(data: data)
+    }
+
+    private var placeholder: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "qrcode")
+                .font(.system(size: 76))
+                .foregroundStyle(.secondary)
+            Text(qr?.message ?? "后台还没有上传关注码")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: 280, minHeight: 200)
+    }
+}
+
+// MARK: - b41 微信公众号推送（Server酱 / PushPlus / WxPusher / 喵提醒）
+
+struct WeChatPushSettingsView: View {
+    @ObservedObject private var hub = NotifyHub.shared
+    @State private var settings = WeChatPushSettings()
+    @State private var loaded = false
+    @State private var busy = false
+    @State private var message = ""
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("Server 酱", isOn: $settings.serverChan.enabled)
+                if settings.serverChan.enabled {
+                    SecureField("SendKey（SCT...）", text: $settings.serverChan.sendKey)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                }
+            } header: {
+                Text("Server 酱")
+            } footer: {
+                Text("sct.ftqq.com 微信扫码登录 → 「SendKey」页复制 SCT 开头的 Key；免费版有每日条数限制，超额会发送失败。")
+            }
+
+            Section {
+                Toggle("PushPlus", isOn: $settings.pushPlus.enabled)
+                if settings.pushPlus.enabled {
+                    SecureField("Token", text: $settings.pushPlus.token)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                }
+            } header: {
+                Text("PushPlus")
+            } footer: {
+                Text("pushplus.plus 微信扫码登录 → 「一对一推送」复制 token；关注公众号「pushplus 推送加」后才能收到。")
+            }
+
+            Section {
+                Toggle("WxPusher", isOn: $settings.wxPusher.enabled)
+                if settings.wxPusher.enabled {
+                    SecureField("appToken", text: $settings.wxPusher.appToken)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    TextField("UID，多个用英文逗号分隔（可留空走主题）", text: $settings.wxPusher.uids)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    TextField("主题 ID（可选，多个用英文逗号分隔）", text: $settings.wxPusher.topicIds)
+                        .keyboardType(.numberPad)
+                }
+            } header: {
+                Text("WxPusher")
+            } footer: {
+                Text("wxpusher.zjiecode.com 微信扫码登录 → 创建应用，复制 AT 开头的 appToken；微信关注该应用后，在「用户管理」复制 UID（UID_ 开头）。UID 和主题至少填一项。")
+            }
+
+            Section {
+                Toggle("喵提醒", isOn: $settings.miao.enabled)
+                if settings.miao.enabled {
+                    TextField("提醒码（例如 ABC123）", text: $settings.miao.id)
+                        .textInputAutocapitalization(.characters).autocorrectionDisabled()
+                }
+            } header: {
+                Text("喵提醒")
+            } footer: {
+                Text("miaotixing.com 微信扫码登录 → 新建提醒，复制「提醒码」（即 t 参数）；按官方 trigger 接口发送。")
+            }
+
+            Section {
+                Button {
+                    Task { await save() }
+                } label: {
+                    HStack {
+                        Text("保存到服务器")
+                        Spacer()
+                        if busy { ProgressView() }
+                    }
+                }
+                .disabled(busy || !hub.isBound)
+                Button("发送测试通知") {
+                    Task { await test() }
+                }
+                .disabled(busy || !hub.isBound)
+                if !message.isEmpty {
+                    Text(message).font(.footnote)
+                        .foregroundStyle(message.contains("成功") ? Color.green : Color.red)
+                }
+                if !hub.wechatLastError.isEmpty {
+                    Text(hub.wechatLastError).font(.caption).foregroundStyle(.red)
+                }
+            } footer: {
+                Text(hub.isBound ? "配置保存在服务器推送中心，对所有设备生效；总开关在上一级「远程推送」页。" : "请先到「设置 → 远程推送」绑定 BARK 账号。")
+            }
+        }
+        .navigationTitle("微信公众号推送")
+        .task {
+            guard !loaded else { return }
+            loaded = true
+            await hub.fetchWeChatSettings()
+            settings = hub.wechatSettings
+        }
+    }
+
+    private func save() async {
+        busy = true; message = ""
+        let err = await hub.saveWeChatSettings(settings)
+        busy = false
+        if let err {
+            message = "保存失败：\(err)"
+        } else {
+            settings = hub.wechatSettings
+            message = "已保存到服务器，测试通知可直接点上方按钮"
+        }
+    }
+
+    private func test() async {
+        busy = true; message = ""
+        let result = await hub.testWeChat()
+        busy = false
+        message = result ?? "已发送"
     }
 }

@@ -62,8 +62,8 @@ struct MeterManageView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(meter.uid)
                                 .font(.system(size: 14, weight: .bold, design: .rounded))
-                            if !meter.room.isEmpty {
-                                Text(meter.room)
+                            if !meter.displayRoom.isEmpty {
+                                Text(meter.displayRoom)
                                     .font(.system(size: 12))
                                     .foregroundColor(.themeText3)
                             }
@@ -83,7 +83,7 @@ struct MeterManageView: View {
             } header: {
                 Text("已管理电表（\(store.meters.count)）")
             } footer: {
-                Text("左滑可删除；「备注」为该户号绑定房号，列表第一行会显示。")
+                Text("左滑可删除；「备注」为手动房号，留空时按户号自动识别，列表会显示识别结果。")
             }
 
             Section {
@@ -171,7 +171,12 @@ struct MeterRoomNoteSheet: View {
                 Text("电表 \(uid)")
                     .font(.system(size: 13))
                     .foregroundColor(.themeText3)
-                TextField("如 1座2334上（留空=不显示）", text: $room)
+                if !MeterRoomRule.format(uid: uid).isEmpty {
+                    Text("自动识别：\(MeterRoomRule.format(uid: uid))（留空就显示这个）")
+                        .font(.system(size: 12))
+                        .foregroundColor(.themeAccentDark)
+                }
+                TextField("如 1座2334上（留空=自动识别）", text: $room)
                     .padding(12)
                     .background(Color.themeBorder.opacity(0.3))
                     .clipShape(RoundedRectangle(cornerRadius: 10))

@@ -19,9 +19,16 @@
 from __future__ import annotations
 
 import secrets
+import sys
 import time
 from pathlib import Path
 from typing import Any
+
+try:
+    from meter_room import room_fields
+except ImportError:  # 源码树/单测兜底
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "meter-watch"))
+    from meter_room import room_fields
 
 CODE_ROTATE_SEC = 24 * 3600
 
@@ -98,7 +105,18 @@ class MeterConsole:
         recent = list(user.get("events", []) or [])[-3:]
         push_enabled = prefs.get("enabled", True) is not False
         meter_enabled = modules.get("meter", True) is not False
-        push_ok = push_enabled and meter_enabled and len(devices) > 0
+        # b75：推送是否正常不能只看 Bark 总开关。Bark 关闭但企业微信/公众号
+        # 仍可用时，电表照样能送达；按聚合通道的实际可用状态判定。
+        channel_view: dict[str, Any] = {}
+        try:
+            channel_view = self.hub.channels_status(notify_token)
+        except Exception:
+            channel_view = {}
+        active_channels = [str(x) for x in (channel_view.get("active") or []) if x]
+        if channel_view.get("ok"):
+            push_ok = meter_enabled and bool(active_channels)
+        else:
+            push_ok = push_enabled and meter_enabled and len(devices) > 0
         return {
             "bound": True,
             "username": user.get("username", ""),
@@ -106,6 +124,8 @@ class MeterConsole:
             "pushEnabled": bool(push_enabled),
             "meterModuleEnabled": bool(meter_enabled),
             "devicesCount": len(devices),
+            "activeChannels": active_channels,
+            "channels": channel_view.get("channels") or [],
             "devices": [{
                 "name": d.get("name", ""), "platform": d.get("platform", ""),
                 "keyMasked": d.get("keyMasked") if "keyMasked" in d else "",
@@ -130,12 +150,23 @@ class MeterConsole:
             ms = mstates.get(uid, {}) if isinstance(mstates.get(uid), dict) else {}
             shengyu = float(ms.get("shengyu") or 0.0)
             threshold = float((tenant.get("settings") or {}).get("lowThreshold") or 30.0)
+            rooms = room_fields(uid, m.get("room") or "")
+            last_ok = float(ms.get("last_ok_ts") or 0.0)
+            last_read = str(ms.get("shijian") or "")
+            if not last_read and last_ok > 0:
+                last_read = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(last_ok))
             rows.append({
-                "uid": uid, "room": str(m.get("room") or ""),
+                "uid": uid,
+                "room": rooms["room"],
+                "roomManual": rooms["roomManual"],
+                "roomAuto": rooms["roomAuto"],
+                "roomSource": rooms["roomSource"],
                 "shengyu": shengyu, "leiji": float(ms.get("leiji") or 0.0),
                 "zhuangtai": str(ms.get("zhuangtai") or ""),
                 "time": str(ms.get("shijian") or ""),
-                "lastOkTs": float(ms.get("last_ok_ts") or 0.0),
+                "lastReadAt": last_read,
+                "lastReadTs": last_ok,
+                "lastOkTs": last_ok,
                 "low": shengyu <= threshold,
             })
         return rows
@@ -171,6 +202,8 @@ class MeterConsole:
                     "lowThreshold": float(settings.get("lowThreshold") or 30.0),
                     "lowAlertEnabled": bool(settings.get("lowAlertEnabled", True)),
                     "pollIntervalSeconds": int(settings.get("pollIntervalSeconds") or 3600),
+                    "pollMode": str(settings.get("pollMode") or "interval"),
+                    "fixedPollTime": str(settings.get("fixedPollTime") or "08:00"),
                     "provider": str(settings.get("provider") or "direct"),
                 },
                 "meters": rows,
@@ -211,6 +244,104 @@ class MeterConsole:
         if res is None:
             return {"ok": False, "error": "update_failed"}
         return {"ok": True, "settings": res.get("settings")}
+
+    def set_meter_room(self, token: str, uid: str, room: str) -> dict[str, Any]:
+        """后台手动修改某块表的房号备注；空字符串表示恢复自动识别。"""
+        full = self.resolve_token(token)
+        if full is None:
+            return {"ok": False, "error": "tenant_not_found"}
+        uid = str(uid or "").strip()
+        room = str(room or "").strip()[:100]
+        tenant = self.store.load_tenants().get(full)
+        if not isinstance(tenant, dict):
+            return {"ok": False, "error": "tenant_not_found"}
+        meters = tenant.get("meters") if isinstance(tenant.get("meters"), list) else []
+        found = False
+        cleaned: list[dict[str, Any]] = []
+        for m in meters:
+            if not isinstance(m, dict):
+                continue
+            item = dict(m)
+            if str(item.get("uid") or "").strip() == uid:
+                # 户号误填进房号时按清空处理，展示层会回退到自动识别。
+                item["room"] = "" if (room.isdigit() and room == uid) else room
+                found = True
+            cleaned.append(item)
+        if not found:
+            return {"ok": False, "error": "meter_not_found"}
+        res = self.store.upsert_config(full, {"meters": cleaned})
+        if res is None:
+            return {"ok": False, "error": "update_failed"}
+        rooms = room_fields(uid, room if not (room.isdigit() and room == uid) else "")
+        # 同步 state.json，后台弹窗和 App 快照立即可见，不必等下一轮轮询。
+        doc = self.store.load_state_doc()
+        tstate = (doc.get("tenants") or {}).get(full)
+        if isinstance(tstate, dict):
+            ms = (tstate.get("meters") or {}).get(uid)
+            if isinstance(ms, dict):
+                ms["room"] = rooms["room"]
+                self.store.save_state_doc(doc)
+        return {"ok": True, "uid": uid, **rooms}
+
+    def meter_history(self, token: str, uid: str) -> dict[str, Any]:
+        """单块表的服务器刷新记录：t=Unix 秒、s=剩余、l=累计，最多 200 条。
+
+        单独接口按需读，避免 /api/meter/tenants 列表把几十块表 × 200 条历史
+        一次性塞进后台首屏；App 的 /api/meter/state 仍整包带 history。
+        """
+        full = self.resolve_token(token)
+        if full is None:
+            return {"ok": False, "error": "tenant_not_found"}
+        uid = str(uid or "").strip()
+        tenant = self.store.load_tenants().get(full) or {}
+        doc = self.store.load_state_doc()
+        tstate = (doc.get("tenants") or {}).get(full) or {}
+        ms = ((tstate.get("meters") or {}).get(uid)
+              if isinstance(tstate.get("meters"), dict) else None)
+        if not isinstance(ms, dict):
+            return {"ok": True, "uid": uid, "room": "", "history": []}
+        history: list[dict[str, float]] = []
+        for p in (ms.get("history") if isinstance(ms.get("history"), list) else [])[-200:]:
+            if not isinstance(p, dict):
+                continue
+            try:
+                history.append({"t": round(float(p.get("t") or 0.0), 3),
+                                "s": round(float(p.get("s") or 0.0), 3),
+                                "l": round(float(p.get("l") or 0.0), 3)})
+            except (TypeError, ValueError):
+                continue
+        room = ""
+        for m in tenant.get("meters") or []:
+            if isinstance(m, dict) and str(m.get("uid") or "").strip() == uid:
+                room = str(room_fields(uid, m.get("room") or "")["room"] or "")
+                break
+        return {"ok": True, "uid": uid, "room": room or str(ms.get("room") or ""),
+                "history": history, "count": len(history)}
+
+    def delete_tenant(self, token: str) -> dict[str, Any]:
+        """从电表值守移除账户：删 tenants.json 里的租户与 state.json 里的对应运行态。
+
+        只动电表值守本身，不删通知中心登录账户、不删房源、不删历史抄表数据库；
+        移除后 App 的那台设备需要重新接入才能恢复云端值守。用于清理 PC/Windows
+        这类没有电表、却占用值守账户列表的僵尸租户。
+        """
+        full = self.resolve_token(token)
+        if full is None:
+            return {"ok": False, "error": "tenant_not_found"}
+        tenants = self.store.load_tenants()
+        tenant = tenants.pop(full, None)
+        if tenant is None:
+            return {"ok": False, "error": "tenant_not_found"}
+        self.store.save_tenants(tenants)
+
+        doc = self.store.load_state_doc()
+        states = doc.get("tenants")
+        if isinstance(states, dict):
+            states.pop(full, None)
+            self.store.save_state_doc(doc)
+        return {"ok": True, "removed": True,
+                "device": str((tenant or {}).get("device") or ""),
+                "username": str((tenant or {}).get("username") or "")}
 
     def _find_tenant(self, token: str) -> dict[str, Any] | None:
         full = self.resolve_token(token)

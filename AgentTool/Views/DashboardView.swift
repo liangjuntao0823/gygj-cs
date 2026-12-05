@@ -61,6 +61,7 @@ struct DashboardView: View {
     /// v1.3：工作台「新增房源」→ 直接弹出登记表单（保存后房源列表自动刷新）
     @State private var showAddHouse = false
     @State private var viewingProperty: Property?
+    @State private var renewingProperty: Property?
     @State private var viewingPayout: PayoutRecord?
 
     // 顶栏用户信息
@@ -189,6 +190,12 @@ struct DashboardView: View {
         default: return nil
         }
         return (meta.imageName, meta.icon, meta.label, meta.color, action)
+    }
+
+    /// 服务器后台网页（8082 /admin），与房源/电表共用同一服务器端点
+    private var adminURL: URL {
+        let base = NotifyHub.shared.endpoint
+        return URL(string: base + "/admin") ?? URL(string: MeterCloudConfig.defaultEndpoint + "/admin")!
     }
 
     private var currentMonth: Int {
@@ -715,7 +722,7 @@ struct DashboardView: View {
                 DashboardTodoSection(todos: todos, isCollapsed: $todosCollapsed, completingTodo: $completingTodo, editingTodo: $editingTodo, showAllTodos: $showAllTodos, modelContext: modelContext)
                 DashboardRentSection(reminders: rentReminders, isCollapsed: $rentReminderCollapsed, quickCollectReminder: $quickCollectReminder, quickCollectRent: $quickCollectRent, viewingProperty: $viewingProperty)
                 DashboardPayoutSection(reminders: payoutReminders, isCollapsed: $payoutReminderCollapsed, quickPayPayout: $quickPayPayout, quickPayAmount: $quickPayAmount, quickPayMonth: $quickPayMonth, quickPayRecordMonth: $quickPayRecordMonth, viewingPayout: $viewingPayout)
-                DashboardExpirySection(properties: stats?.expiringSoon ?? [], isCollapsed: $expiryCollapsed, viewingProperty: $viewingProperty)
+                DashboardExpirySection(properties: stats?.expiringSoon ?? [], isCollapsed: $expiryCollapsed, viewingProperty: $viewingProperty, renewingProperty: $renewingProperty)
 
                     Spacer().frame(height: 16)
                 }
@@ -804,9 +811,11 @@ struct DashboardView: View {
             QuickActionEditSheet(dashOrder: $qaDashOrder, moreOrder: $qaMoreOrder)
         }
         .sheet(isPresented: $showAdmin) {
-            // v1.37：App 内管理后台改用原生后台（获客分析/分享记录/桶管理），完全免登录、不走网页、无缓存问题；
-            // 需要手机/电脑自适应网页版时，在原生后台右上角「safari」一键跳浏览器（带免登录口令）
-            AdminDashboardView()
+            NavigationStack {
+                AdminWebView(url: adminURL)
+                    .navigationTitle("管理后台")
+                    .navigationBarTitleDisplayMode(.inline)
+            }
         }
         .sheet(isPresented: $showAddDeal) {
             NavigationStack { AddDealView() }
@@ -883,6 +892,9 @@ struct DashboardView: View {
                 quickPayPayout = nil
                 return true
             })
+        }
+        .sheet(item: $renewingProperty) { prop in
+            LeaseRenewalSheet(property: prop)
         }
         .sheet(item: $viewingProperty) { prop in
             NavigationStack {
@@ -1054,7 +1066,7 @@ private struct DashboardPayoutSection: View {
 }
 
 private struct DashboardExpirySection: View {
-    let properties: [Property]; @Binding var isCollapsed: Bool; @Binding var viewingProperty: Property?
+    let properties: [Property]; @Binding var isCollapsed: Bool; @Binding var viewingProperty: Property?; @Binding var renewingProperty: Property?
     var body: some View {
         DashboardSectionCard(title: "即将到期", subtitle: "\(properties.count)套", isCollapsed: $isCollapsed) {
             ForEach(properties, id: \.id) { prop in
@@ -1078,6 +1090,11 @@ private struct DashboardExpirySection: View {
                             .foregroundColor(days >= 0 ? .themeAccentDark : .red)
                             .lineLimit(1)
                     }
+                    Button("续") { renewingProperty = prop }
+                        .font(.system(size: 13, weight: .semibold)).foregroundColor(.white)
+                        .frame(width: 36, height: 36)
+                        .background(Circle().fill(Color.themeAccent))
+                        .accessibilityLabel("续租 \(prop.roomNumber)")
                 }
                 .contentShape(Rectangle()).onTapGesture { viewingProperty = prop }
             }
@@ -1570,7 +1587,7 @@ struct ImagePickerView: UIViewControllerRepresentable {
     }
 }
 
-// MARK: - v1.17 需求5 云端后台 WebView（App 内管理后台直接加载云端后台网页，免登录）
+// MARK: - 服务器后台 WebView（App 内打开服务器 admin-console 网页，登录会话 cookie 由 WKWebView 持久化维持）
 
 struct AdminWebView: UIViewRepresentable {
     let url: URL
@@ -1720,12 +1737,19 @@ struct UpdateDetailView: View {
     let update: UpdateCenter.Available
 
     @Environment(\.dismiss) private var dismiss
-    @StateObject private var downloader = UpdateDownloader()
+    @ObservedObject private var downloader = UpdateDownloader.shared
     @State private var showShareSheet = false
 
     private var sizeText: String {
         guard update.sizeBytes > 0 else { return "—" }
         return String(format: "%.1f MB", Double(update.sizeBytes) / 1_048_576)
+    }
+
+    private var downloadByteText: String {
+        let got = String(format: "%.1f MB", Double(downloader.receivedBytes) / 1_048_576)
+        guard downloader.expectedBytes > 0 else { return "已下载 \(got)" }
+        let total = String(format: "%.1f MB", Double(downloader.expectedBytes) / 1_048_576)
+        return "已下载 \(got) / \(total)"
     }
 
     private var primaryTitle: String {
@@ -1796,6 +1820,9 @@ struct UpdateDetailView: View {
                     if case .downloading = downloader.phase {
                         ProgressView(value: min(max(downloader.progress, 0), 1))
                             .tint(AppTheme.primary)
+                        Text(downloadByteText)
+                            .font(.system(size: 12))
+                            .foregroundColor(.themeText3)
                     }
                     if case let .failed(msg) = downloader.phase {
                         Text(msg)
@@ -1863,6 +1890,7 @@ struct UpdateDetailView: View {
             .background(AppTheme.background)
             .navigationTitle("发现新版本")
             .navigationBarTitleDisplayMode(.inline)
+            .onAppear { downloader.restoreIfDownloaded(update) }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("稍后") { dismiss() }

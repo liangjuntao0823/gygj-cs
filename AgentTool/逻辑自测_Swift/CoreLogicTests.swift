@@ -36,16 +36,16 @@ expect(mediaNormKey("1-2334上_1.jpg") == "1-2334上_1", "1.4 中文+下划线�
 expect(mediaNormKey("photo") == "photo", "1.5 无扩展名原样")
 
 // ============================================================================
-// 2. 云端 h/ 平铺路径归组（v1.83 preflightMediaSnapshots 新增逻辑的等价实现）
-//    输入：h/<房号>/<文件> 列表 → 输出：房号 → 归一化文件名集合
+// 2. 服务器 houses/ 媒体路径归组（v1.83 preflightMediaSnapshots 新增逻辑的等价实现）
+//    输入：houses/<房号>/<文件> 列表 → 输出：房号 → 归一化文件名集合
 // ============================================================================
 func groupCloudMedia(_ objects: [String]) -> [String: Set<String>] {
     var out: [String: Set<String>] = [:]
-    let prefixLen = "h/".count
+    let prefix = "houses/"
     for raw in objects {
         var name = raw
-        guard name.hasPrefix("h/") else { continue }
-        name.removeFirst(prefixLen)
+        guard name.hasPrefix(prefix) else { continue }
+        name.removeFirst(prefix.count)
         guard let slash = name.firstIndex(of: "/") else { continue }
         let roomKey = String(name[..<slash])
         guard !roomKey.isEmpty, !roomKey.hasPrefix("_") else { continue }
@@ -57,8 +57,8 @@ func groupCloudMedia(_ objects: [String]) -> [String: Set<String>] {
 }
 
 let cloudObjs = [
-    "h/1-2334上/IMG_1.jpg", "h/1-2334上/IMG_2.MOV",
-    "h/1-2059/IMG_1.jpg", "h/_system/x.txt", "h/scattered.json",
+    "houses/1-2334上/IMG_1.jpg", "houses/1-2334上/IMG_2.MOV",
+    "houses/1-2059/IMG_1.jpg", "houses/_system/x.txt", "houses/scattered.json",
 ]
 let grouped = groupCloudMedia(cloudObjs)
 expect(grouped["1-2334上"] == ["img_1", "img_2"], "2.1 房号归组+归一化")

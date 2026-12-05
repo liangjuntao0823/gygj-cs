@@ -1,35 +1,32 @@
 //
 //  HouseServerMode.swift
-//  公寓管家 · 房源服务器模式总开关（灰度路由）
+//  公寓管家 · 房源服务器模式
 //
-//  服务器模式开启且已接入租户令牌时，房源读写走 8082 house-keeper 权威接口；
-//  否则回退旧 COS 直连链路兜底，保证任何情况下功能不丢。
-//  迁移验证稳定后（P4），旧链路与本开关一并移除。
+//  房源读写统一走 8082 house-keeper 权威接口；未绑定账号令牌时只写本机并挂待补传，
+//  绑定后在任务中心手动补传。服务器为唯一权威，不再提供本地回退开关。
 //
 
 import Foundation
 
-// 仅读写 UserDefaults 与令牌状态，无 UI 状态隔离需求；nonisolated 以便账本存储等非 MainActor 路径同步读取
+// 仅读令牌状态，无 UI 状态隔离需求；nonisolated 以便账本存储等非 MainActor 路径同步读取
 enum HouseServerMode {
-    private static let modeKey = "house.serverMode.v1"
-
-    /// 服务器模式开关（默认开启；可在设置页关闭以回退旧链路）
-    static var enabled: Bool {
-        get {
-            if let v = UserDefaults.standard.object(forKey: modeKey) as? Bool { return v }
-            return true
-        }
-        set { UserDefaults.standard.set(newValue, forKey: modeKey) }
+    /// 用户是否显式填写并保存过服务器地址。
+    /// 不能用 MeterSettings.cloudEndpoint（空值会回退 defaultEndpoint），否则新装 App
+    /// 地址栏是空的，却仍会被当成“已配置”。
+    static var hasConfiguredEndpoint: Bool {
+        SharedBridge.defaults.bool(forKey: MeterCloudConfig.endpointConfiguredKey)
     }
 
-    /// 是否已具备走服务器的条件：开关开 + 已接入租户令牌
+    /// 是否已具备走服务器的条件：地址已配置 + 已接入账号令牌。
+    /// 两个条件缺一不可：新装 App 可能因 Keychain 跨卸载保留旧令牌，地址却为空；
+    /// 此时必须按未接入处理，避免显示“已接入服务器/已绑定令牌”并发出 401 请求。
     static var ready: Bool {
-        enabled && MeterCloudSync.hasPersistedToken()
+        hasConfiguredEndpoint && MeterCloudSync.hasPersistedToken()
     }
 
     /// 未接入时给用户的引导文案
     static var notReadyReason: String {
-        if !enabled { return "服务器模式已关闭" }
-        return "尚未接入服务器，请到「电表监控设置」完成接入"
+        if !hasConfiguredEndpoint { return "请先配置服务器" }
+        return "尚未绑定账号令牌"
     }
 }

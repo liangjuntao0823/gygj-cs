@@ -2,6 +2,12 @@ name: Build Unsigned IPA
 
 on:
   workflow_dispatch:
+    inputs:
+      runs_on:
+        description: "Runner label (macos-15 default; macos-14 fallback)"
+        required: false
+        default: "macos-15"
+        type: string
   push:
     branches:
       - main
@@ -38,7 +44,7 @@ env:
 jobs:
   build:
     name: Build unsigned IPA
-    runs-on: macos-15
+    runs-on: ${{ inputs.runs_on || 'macos-15' }}
     timeout-minutes: 30
     steps:
       - name: Checkout source

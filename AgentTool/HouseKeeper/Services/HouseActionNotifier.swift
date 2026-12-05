@@ -60,6 +60,31 @@ final class HouseActionNotifier: ObservableObject {
         ))
     }
 
+    /// 仅“断网/连不上服务器”算离线失败；字段冲突、403、409 等业务错误不算，
+    /// 避免用户看到“已存本机”却其实服务器根本没收到可重试的改动。
+    nonisolated static func isConnectivityFailure(_ error: Error) -> Bool {
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .notConnectedToInternet, .networkConnectionLost,
+                 .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed,
+                 .timedOut, .secureConnectionFailed, .dataNotAllowed:
+                return true
+            default:
+                return false
+            }
+        }
+        let ns = error as NSError
+        guard ns.domain == NSURLErrorDomain else { return false }
+        return isConnectivityFailure(URLError(URLError.Code(rawValue: ns.code)))
+    }
+
+    /// 编辑者断网导致上传失败时，才给自己补一条本地通知。
+    /// 其他用户由服务端远程广播；编辑者联网时也走远程，不再有本地成功通知。
+    func sendOfflineFailureIfNeeded(error: Error, key: String, title: String, body: String) {
+        guard Self.isConnectivityFailure(error) else { return }
+        send(key: key, title: title, body: body)
+    }
+
     private func showFallback(_ text: String) {
         fallbackToken += 1
         let token = fallbackToken

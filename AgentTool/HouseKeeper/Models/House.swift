@@ -19,6 +19,9 @@ enum HouseStatus: String, Codable, CaseIterable, Identifiable {
 /// 房源模型
 @Model
 final class House {
+    /// 服务器房源代际 ID（不可变）。旧库没有此列 → nil；首次拉取/推送成功时补上。
+    /// 同房号被删除后重录会换新 uid，旧页面带旧 uid 写入会被服务器 409 拒绝。
+    var houseUid: String?
     @Attribute(.unique) var id: UUID
     var roomNo: String
     var tower: Int              // 1 = 1座，2 = 2座
@@ -70,6 +73,7 @@ final class House {
         status: HouseStatus = .available
     ) {
         self.id = UUID()
+        self.houseUid = UUID().uuidString.lowercased()
         self.roomNo = roomNo
         self.tower = tower
         self.landlord = landlord

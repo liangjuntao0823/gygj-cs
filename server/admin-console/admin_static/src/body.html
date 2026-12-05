@@ -1,0 +1,480 @@
+<body>
+<svg width="0" height="0" style="position:absolute;overflow:hidden" aria-hidden="true">
+  <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
+  <symbol id="i-home" viewBox="0 0 24 24"><path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1Z"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></symbol>
+  <symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></symbol>
+  <symbol id="i-gauge" viewBox="0 0 24 24"><path d="M4 19a9 9 0 1 1 16 0"/><path d="m12 13 4-4"/><path d="M4 19h16"/></symbol>
+  <symbol id="i-bell" viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/><path d="M10 21h4"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></symbol>
+  <symbol id="i-database" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.88-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.11-1.55 1.7 1.7 0 0 0-1.88.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 8.9a1.7 1.7 0 0 0-.34-1.88l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 8.9 4.6h.01A1.7 1.7 0 0 0 10 3.05V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.88-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 8.9v.01a1.7 1.7 0 0 0 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.55 1Z"/></symbol>
+  <symbol id="i-server" viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><path d="M6 6h.01M6 18h.01"/></symbol>
+  <symbol id="i-share" viewBox="0 0 24 24"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="m8.6 10.5 6.8-4M8.6 13.5l6.8 4"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></symbol>
+  <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 21V9"/><path d="m7 14 5-5 5 5"/><path d="M5 3h14"/></symbol>
+  <symbol id="i-filter" viewBox="0 0 24 24"><path d="M4 5h16l-6 7v6l-4 2v-8Z"/></symbol>
+  <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="i-chevron-left" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol>
+  <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+  <symbol id="i-arrow-up-right" viewBox="0 0 24 24"><path d="M7 17 17 7M8 7h9v9"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+  <symbol id="i-zap" viewBox="0 0 24 24"><path d="m13 2-9 12h7l-1 8 9-12h-7Z"/></symbol>
+  <symbol id="i-building" viewBox="0 0 24 24"><path d="M4 21V4a1 1 0 0 1 1-1h9a1 1 0 0 1 1 1v17"/><path d="M15 9h4a1 1 0 0 1 1 1v11"/><path d="M8 7h3M8 11h3M8 15h3M2 21h20"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></symbol>
+  <symbol id="i-list" viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m20 6-11 11-5-5"/></symbol>
+  <symbol id="i-check-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 2.5 2.5L16 9"/></symbol>
+  <symbol id="i-video" viewBox="0 0 24 24"><rect x="2" y="6" width="13" height="12" rx="2"/><path d="m15 10 7-4v12l-7-4"/></symbol>
+  <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></symbol>
+  <symbol id="i-edit" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v6M14 11v6"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
+  <symbol id="i-calendar" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M16 3v4M8 3v4M3 11h18"/></symbol>
+  <symbol id="i-activity" viewBox="0 0 24 24"><path d="M3 12h4l2-7 4 14 2-7h6"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></symbol>
+  <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.8 0"/></symbol>
+  <symbol id="i-alert-triangle" viewBox="0 0 24 24"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4M12 17h.01"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></symbol>
+  <symbol id="i-wifi" viewBox="0 0 24 24"><path d="M5 12.5a10 10 0 0 1 14 0M8.5 16a5 5 0 0 1 7 0M12 20h.01"/></symbol>
+  <symbol id="i-smartphone" viewBox="0 0 24 24"><rect x="6" y="2" width="12" height="20" rx="2"/><path d="M11 18h2"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></symbol>
+  <symbol id="i-key" viewBox="0 0 24 24"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m11 12 8-8M15 4h5v5"/></symbol>
+  <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M17.5 19a4.5 4.5 0 0 0 .5-9 6.5 6.5 0 0 0-12.6-1A5 5 0 0 0 6 19Z"/></symbol>
+  <symbol id="i-bar-chart" viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="M7 16v-4M12 16V7M17 16v-7"/></symbol>
+  <symbol id="i-message" viewBox="0 0 24 24"><path d="M21 15a4 4 0 0 1-4 4H8l-5 3V7a4 4 0 0 1 4-4h10a4 4 0 0 1 4 4Z"/><path d="M8 9h8M8 13h5"/></symbol>
+  <symbol id="i-inbox" viewBox="0 0 24 24"><path d="M4 4h16l2 10v5a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-5Z"/><path d="M2 14h6l2 3h4l2-3h6"/></symbol>
+</svg>
+
+<!-- 登录 -->
+<div id="view-login" class="auth-view" style="display:none">
+  <div class="auth-shell">
+    <div class="auth-brand">
+      <div class="brand">
+        <div class="logo"><span>公</span></div>
+        <div class="brand-txt"><div class="brand-name">公寓管家</div><div class="brand-sub">SERVER CONSOLE</div></div>
+      </div>
+      <h1>把房源、电表和推送<br><em>收进一个工作台</em></h1>
+      <p>米兰公馆租赁业务的服务器管理后台。房源、电表值守、推送通道、用户权限与数据安全，都在这里统一处理。</p>
+      <div class="auth-points">
+        <div class="auth-point"><i><svg class="ico sm"><use href="#i-home"/></svg></i>房源库与实拍媒体统一管理</div>
+        <div class="auth-point"><i><svg class="ico sm"><use href="#i-gauge"/></svg></i>电表低电量预警与值守监控</div>
+        <div class="auth-point"><i><svg class="ico sm"><use href="#i-bell"/></svg></i>Bark / 微信 / 企业微信三通道推送</div>
+      </div>
+      <div class="auth-foot">仅授权管理员可访问 · 所有操作写入审计日志</div>
+    </div>
+    <div class="auth-card">
+      <span class="auth-tag"><svg class="ico sm"><use href="#i-shield"/></svg>管理后台</span>
+      <h2>欢迎回来</h2>
+      <div class="auth-sub">登录后进入工作台，查看今天的经营与设备状态。</div>
+      <div class="field"><label>账号</label><input id="li-user" autocomplete="username" placeholder="请输入管理员账号"></div>
+      <div class="field"><label>密码</label><input id="li-pass" type="password" autocomplete="current-password" placeholder="请输入密码"></div>
+      <button id="li-btn" class="btn primary">登录后台</button>
+      <p id="li-err" class="auth-err"></p>
+    </div>
+  </div>
+</div>
+
+<!-- 首次改密 -->
+<div id="view-changepw" class="auth-view" style="display:none">
+  <div class="auth-shell">
+    <div class="auth-brand">
+      <div class="brand"><div class="logo"><span>公</span></div><div class="brand-txt"><div class="brand-name">公寓管家</div><div class="brand-sub">SERVER CONSOLE</div></div></div>
+      <h1>先给后台<br><em>换一把新锁</em></h1>
+      <p>首次登录需要修改初始密码。设置完成后会直接进入工作台。</p>
+      <div class="auth-foot">密码只保存在服务器，后台不会明文回显。</div>
+    </div>
+    <div class="auth-card">
+      <span class="auth-tag"><svg class="ico sm"><use href="#i-lock"/></svg>安全设置</span>
+      <h2>修改初始密码</h2>
+      <div class="auth-sub">新密码不设复杂度限制，但请妥善保管。</div>
+      <div class="field"><label>新密码</label><input id="np-pass" type="password" placeholder="输入新密码"></div>
+      <button id="np-btn" class="btn primary">确认修改并进入</button>
+      <p id="np-err" class="auth-err"></p>
+    </div>
+  </div>
+</div>
+
+<!-- 主界面 -->
+<div id="view-app" style="display:none">
+  <div class="app-shell">
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <div class="logo"><span>公</span></div>
+        <div class="brand-txt"><div class="brand-name">公寓管家</div><div class="brand-sub">SERVER CONSOLE</div></div>
+      </div>
+      <nav class="nav" aria-label="主导航">
+        <button class="nav-item active" data-tab="dashboard"><svg class="ico"><use href="#i-grid"/></svg><span>工作台</span></button>
+        <div class="nav-label">业务</div>
+        <button class="nav-item" data-tab="house"><svg class="ico"><use href="#i-home"/></svg><span>房源管理</span><span class="nav-badge" id="nav-house-count">—</span></button>
+        <button class="nav-item" data-tab="insight"><svg class="ico"><use href="#i-share"/></svg><span>获客 / 分享</span></button>
+        <button class="nav-item" data-tab="reminders" data-board="business"><svg class="ico"><use href="#i-message"/></svg><span>经营提醒</span></button>
+        <button class="nav-item" data-tab="reminders" data-board="todo"><svg class="ico"><use href="#i-check-circle"/></svg><span>待办事项</span><span class="nav-badge warn" id="nav-todo-count">0</span></button>
+        <div class="nav-label">设备与通知</div>
+        <button class="nav-item" data-tab="meter"><svg class="ico"><use href="#i-gauge"/></svg><span>电表值守</span><span class="nav-badge" id="nav-meter-count">—</span></button>
+        <button class="nav-item" data-tab="push"><svg class="ico"><use href="#i-wifi"/></svg><span>推送通道</span><span class="nav-badge" id="nav-push-count">—</span></button>
+        <button class="nav-item" data-tab="notify"><svg class="ico"><use href="#i-send"/></svg><span>通知模板</span></button>
+        <div class="nav-label">系统</div>
+        <button class="nav-item" data-tab="sys"><svg class="ico"><use href="#i-server"/></svg><span>服务器</span></button>
+        <button class="nav-item" data-tab="users"><svg class="ico"><use href="#i-users"/></svg><span>用户与权限</span></button>
+        <button class="nav-item" data-tab="backup"><svg class="ico"><use href="#i-database"/></svg><span>数据备份</span></button>
+        <button class="nav-item" data-tab="config"><svg class="ico"><use href="#i-settings"/></svg><span>远程配置</span></button>
+      </nav>
+      <div class="sidebar-foot">
+        <div class="status-mini">
+          <span class="dot" id="side-dot"></span>
+          <div class="st"><b id="side-status">正在读取服务状态…</b><span id="side-services">meter-watch · nginx · relay</span></div>
+        </div>
+        <button class="side-user" id="side-user" title="账号菜单">
+          <span class="avatar" id="side-avatar">涛</span>
+          <span class="side-user-txt"><b id="side-name">涛</b><span id="side-role">管理员</span></span>
+          <svg class="ico sm"><use href="#i-chevron-down"/></svg>
+        </button>
+      </div>
+    </aside>
+
+    <div class="main">
+      <header class="topbar">
+        <button class="menu-btn" id="sidebar-toggle" aria-label="打开导航"><svg class="ico"><use href="#i-menu"/></svg></button>
+        <div class="top-title"><b id="page-title">工作台</b><span id="page-sub">房源、电表、推送与今天的待办</span></div>
+        <button class="search" id="global-search" aria-label="全局搜索"><svg class="ico"><use href="#i-search"/></svg><span>搜索房号、房东、用户…</span><kbd>⌘K</kbd></button>
+        <button class="icon-btn" id="top-refresh" aria-label="刷新当前页" title="刷新当前页"><svg class="ico"><use href="#i-refresh"/></svg></button>
+        <button class="icon-btn" id="top-bell" aria-label="提醒" title="提醒"><svg class="ico"><use href="#i-bell"/></svg><span class="dot hidden" id="bell-dot"></span></button>
+        <button class="top-user" id="top-user" aria-label="账号菜单">
+          <span class="avatar" id="me-initial">涛</span>
+          <span class="uname" id="me-name">admin</span>
+          <svg class="ico chev"><use href="#i-chevron-down"/></svg>
+        </button>
+        <div class="user-menu" id="user-menu">
+          <button id="btn-pw"><svg class="ico sm"><use href="#i-lock"/></svg>修改密码</button>
+          <div class="sep"></div>
+          <button id="btn-out"><svg class="ico sm"><use href="#i-power"/></svg>退出登录</button>
+        </div>
+      </header>
+
+      <main class="content">
+        <!-- 工作台 -->
+        <section class="panel active" id="panel-dashboard">
+          <div class="panel-head dash-head">
+            <div><h1 id="dash-greeting">工作台</h1><p>这是公寓管家今天的运营概览，关键数据一屏掌握。</p></div>
+            <div class="page-actions"><button class="btn ghost" id="dash-report"><svg class="ico"><use href="#i-download"/></svg>导出日报</button><button class="btn primary" id="dash-add-house"><svg class="ico"><use href="#i-plus"/></svg>新增房源</button></div>
+          </div>
+          <div class="health" id="dash-health"><span class="dot"></span><b>正在读取服务器状态…</b><span>稍候</span><div class="right"></div></div>
+          <div class="kpis" id="dash-kpis">
+            <div class="kpi kpi-enroll">
+              <div class="kpi-top"><span class="kpi-label">App 接入码</span><span class="kpi-icon"><svg class="ico"><use href="#i-key"/></svg></span></div>
+              <div class="kpi-value kpi-code-value"><code id="meter-code" class="kpi-code">读取中…</code></div>
+              <div class="kpi-sub kpi-enroll-sub"><span id="meter-code-ttl">读取中…</span><span class="sep"></span><button class="link" id="meter-rotate">立即轮换</button></div>
+            </div>
+            <div class="kpi"><div class="skeleton" style="width:60%"></div><div class="skeleton" style="width:35%;height:28px;margin-top:14px"></div></div>
+            <div class="kpi"><div class="skeleton" style="width:60%"></div><div class="skeleton" style="width:35%;height:28px;margin-top:14px"></div></div>
+            <div class="kpi"><div class="skeleton" style="width:60%"></div><div class="skeleton" style="width:35%;height:28px;margin-top:14px"></div></div>
+          </div>
+          <div class="dash-grid">
+            <div class="card">
+              <div class="card-head"><div class="card-title"><b>房源分布</b><span>按座别统计 · 数据实时</span></div><div class="seg mini" id="dash-tower-seg"><button class="on" data-dash-tower="">全部</button><button data-dash-tower="1">1座</button><button data-dash-tower="2">2座</button></div></div>
+              <div class="donut-wrap">
+                <div class="donut" id="dash-donut"><div class="donut-center"><b id="dash-donut-total">—</b><span>在库房源</span></div></div>
+                <div class="legend" id="dash-house-legend"></div>
+              </div>
+              <div class="stacked" id="dash-stacked"></div>
+              <div class="chart-foot"><span id="dash-house-foot">—</span><span>房源库</span></div>
+            </div>
+            <div class="card">
+              <div class="card-head"><div class="card-title"><b>快捷操作</b><span>常用动作一步直达</span></div></div>
+              <div class="quick-grid">
+                <button class="quick quick-lg" id="dash-quick-add"><span class="q-ico"><svg class="ico"><use href="#i-plus"/></svg></span><span class="q-txt"><b>新增房源</b><span>登记房号 / 租金 / 图片</span></span></button>
+                <button class="quick quick-lg" id="dash-quick-send"><span class="q-ico green"><svg class="ico"><use href="#i-send"/></svg></span><span class="q-txt"><b>发送通知</b><span>Bark / 微信 / 企微</span></span></button>
+                <button class="quick quick-lg" id="dash-quick-export"><span class="q-ico amber"><svg class="ico"><use href="#i-download"/></svg></span><span class="q-txt"><b>导出房源表</b><span>CSV / JSON 一键导出</span></span></button>
+                <button class="quick quick-lg" id="dash-quick-backup"><span class="q-ico purple"><svg class="ico"><use href="#i-database"/></svg></span><span class="q-txt"><b>立即备份</b><span>数据库与媒体引用</span></span></button>
+              </div>
+              <div class="quick-foot"><span>最近使用：房源管理</span><button class="link" data-nav="house">全部功能 <svg class="ico"><use href="#i-arrow-up-right"/></svg></button></div>
+            </div>
+          </div>
+          <div class="dash-bottom">
+            <div class="card">
+              <div class="card-head"><div class="card-title"><b>电表值守</b><span>2 个账户 · 83 块电表 · 0 异常</span></div><button class="btn ghost sm" data-nav="meter">查看全部<svg class="ico"><use href="#i-arrow-up-right"/></svg></button></div>
+              <div class="meter-list" id="dash-meter-list"><div class="loading">读取中…</div></div>
+              <div class="chart-foot" id="dash-meter-foot-wrap"><span id="dash-meter-foot">—</span><span id="dash-meter-pct">—</span></div>
+              <div class="meter-progress" id="dash-meter-progress"><i style="width:0"></i></div>
+            </div>
+            <div class="card">
+              <div class="card-head"><div class="card-title"><b>最近动态</b><span>后台操作与推送</span></div><button class="btn ghost sm" data-nav="sys">全部<svg class="ico"><use href="#i-arrow-up-right"/></svg></button></div>
+              <div class="activity-list" id="dash-activity"><div class="loading">读取中…</div></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 房源 -->
+        <section class="panel" id="panel-house">
+          <div class="panel-head">
+            <div><h1>房源管理</h1><p><b id="house-head-count">—</b> 套&nbsp;&nbsp;1座 <span id="house-head-t1">—</span> · 2座 <span id="house-head-t2">—</span> · 最后同步 <span id="house-sync">—</span></p></div>
+            <div class="page-actions">
+              <button class="btn ghost" id="h-export-csv"><svg class="ico"><use href="#i-download"/></svg>导出</button>
+              <button class="btn primary" id="h-add-house"><svg class="ico"><use href="#i-plus"/></svg>新增房源</button>
+              <button class="hidden" id="h-export-json" aria-hidden="true"></button>
+            </div>
+          </div>
+          <div class="house-toolbar">
+            <div class="search house-search"><svg class="ico"><use href="#i-search"/></svg><input id="h-q" type="search" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="搜索房号 / 房东 / 户型 / 备注" style="border:0;background:transparent;box-shadow:none;height:auto;padding:0"></div>
+            <div class="seg mini" id="tower-seg">
+              <button class="on" data-tower="">全部</button><button data-tower="1">1座</button><button data-tower="2">2座</button>
+            </div>
+            <select id="h-tower" class="hidden" aria-hidden="true"><option value="">全部座别</option><option value="1">1座</option><option value="2">2座</option></select>
+            <div class="seg mini" id="status-seg">
+              <button class="on" data-status="">全部状态</button><button data-status="available">待租</button><button data-status="rented">已租</button>
+            </div>
+            <select id="h-status" class="hidden" aria-hidden="true"><option value="">全部状态</option><option value="available">待租</option><option value="rented">已租</option></select>
+            <button class="btn ghost sm" id="h-more-filter"><svg class="ico sm"><use href="#i-filter"/></svg>更多筛选</button>
+            <div class="right"><span class="note" id="house-filter-note">已筛选 — 套</span><button class="icon-btn" id="h-refresh" aria-label="刷新房源" title="刷新"><svg class="ico"><use href="#i-refresh"/></svg></button></div>
+          </div>
+          <div class="table-card">
+            <div class="table-card-head">
+              <div class="table-card-title"><b>全部房源</b><span class="muted" id="house-list-summary">按更新时间倒序</span></div>
+              <div class="bulk" id="house-bulk-bar">
+                <span id="house-bulk-count">已选择 0 套</span>
+                <div class="menu-wrap">
+                  <button class="row-btn" id="house-bulk-menu">批量操作<svg class="ico sm"><use href="#i-chevron-down"/></svg></button>
+                  <div class="menu-pop" id="house-bulk-pop">
+                    <button id="house-bulk-on">设为待租</button>
+                    <button id="house-bulk-off">设为已租</button>
+                    <button class="danger" id="house-bulk-delete">永久删除</button>
+                  </div>
+                </div>
+                <button class="row-btn" id="house-bulk-export"><svg class="ico sm"><use href="#i-download"/></svg>导出当前结果</button>
+              </div>
+            </div>
+            <div class="table-wrap" style="border:0;border-radius:0">
+              <table id="house-table">
+                <thead><tr>
+                  <th style="width:36px"><input type="checkbox" id="house-check-all" aria-label="全选当前页"></th>
+                  <th>房号</th><th>房东</th><th>户型</th><th>租金</th><th>状态</th><th>实拍</th><th>维护人</th><th>更新时间</th><th style="width:88px">操作</th>
+                </tr></thead>
+                <tbody><tr><td colspan="10"><div class="loading"><div class="skeleton" style="width:100%;margin-bottom:8px"></div><div class="skeleton" style="width:94%;margin-bottom:8px"></div><div class="skeleton" style="width:88%"></div></div></td></tr></tbody>
+              </table>
+            </div>
+            <div class="table-foot">
+              <div class="pager-summary"><span class="sync-dot"></span><span id="house-total">数据已同步</span></div>
+              <div class="pager" id="house-pager"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 获客 / 分享 -->
+        <section class="panel" id="panel-insight">
+          <div class="panel-head">
+            <div><h1>获客 / 分享</h1><p>分享链接的访问、来源与有效期</p></div>
+            <div class="page-actions"><select id="insight-days" style="width:110px;height:34px"><option value="7">近 7 天</option><option value="30" selected>近 30 天</option><option value="90">近 90 天</option></select><button class="btn ghost" id="insight-refresh"><svg class="ico"><use href="#i-refresh"/></svg>刷新</button></div>
+          </div>
+          <div class="kpis" id="insight-stats"></div>
+          <div class="insight-grid">
+            <div class="card"><div class="card-head"><div class="card-title"><b>访问趋势</b><span>按天统计的分享页访问次数</span></div><span class="chip blue" id="insight-range-label">近 30 天</span></div><div class="bar-chart" id="insight-chart"></div><div class="chart-legend"><span><i></i>访问次数</span></div></div>
+            <div class="card"><div class="card-head"><div class="card-title"><b>按分享方式</b><span>单房 / 合集 / 选房页</span></div></div><div class="table-wrap"><table id="insight-modes"><thead><tr><th>方式</th><th>访问次数</th></tr></thead><tbody></tbody></table></div></div>
+          </div>
+          <div class="insight-grid insight-split">
+            <div class="card"><div class="card-head"><div class="card-title"><b>来源</b><span>分享链接带来的访问</span></div></div><div class="table-wrap"><table id="insight-refs"><thead><tr><th>来源</th><th>访问次数</th></tr></thead><tbody></tbody></table></div></div>
+            <div class="card insight-daily"><div class="card-head"><div class="card-title"><b>每日明细</b><span>访问次数按日汇总</span></div></div><div class="table-wrap"><table id="insight-daily"><thead><tr><th>日期</th><th>访问次数</th></tr></thead><tbody></tbody></table></div></div>
+          </div>
+          <div class="card"><div class="card-head"><div class="card-title"><b>分享记录</b><span>最近生成的分享链接</span></div></div><div class="table-wrap"><table id="insight-shares"><thead><tr><th>时间</th><th>类型</th><th>方式</th><th>房源</th><th>摘要</th><th>操作人</th><th>有效期至</th><th>状态</th></tr></thead><tbody></tbody></table></div></div>
+        </section>
+
+        <!-- 提醒中心 -->
+        <section class="panel" id="panel-reminders">
+          <div class="panel-head">
+            <div><h1>提醒中心</h1><p>经营提醒与待办事项，到点后由推送中心发送</p></div>
+            <div class="page-actions"><button class="btn ghost" id="reminders-refresh"><svg class="ico"><use href="#i-refresh"/></svg>刷新</button></div>
+          </div>
+          <div class="seg" id="reminders-tabs"><button class="on" data-board="business">经营提醒</button><button data-board="todo">待办事项</button></div>
+          <div id="board-business">
+            <div class="kpis" id="business-summary"></div>
+            <div class="table-card" style="margin-top:12px"><div class="table-card-head"><div class="table-card-title"><b>经营提醒</b><span class="muted">收租、租期到期、包租付租</span></div><button class="btn ghost sm" id="business-refresh"><svg class="ico"><use href="#i-refresh"/></svg>刷新</button></div><div class="table-wrap" style="border:0;border-radius:0"><table id="business-table"><thead><tr><th>App 用户</th><th>事项</th><th>内容</th><th>到期时间</th><th>状态</th></tr></thead><tbody></tbody></table></div></div>
+          </div>
+          <div id="board-todo" class="hidden">
+            <div class="kpis" id="todo-summary"></div>
+            <div class="table-card" style="margin-top:12px"><div class="table-card-head"><div class="table-card-title"><b>待办事项</b><span class="muted">App 上报的到点提醒</span></div><button class="btn ghost sm" id="todo-refresh"><svg class="ico"><use href="#i-refresh"/></svg>刷新</button></div><div class="table-wrap" style="border:0;border-radius:0"><table id="todo-table"><thead><tr><th>App 用户</th><th>事项</th><th>内容</th><th>到期时间</th><th>状态</th></tr></thead><tbody></tbody></table></div></div>
+          </div>
+        </section>
+
+        <!-- 电表 -->
+        <section class="panel" id="panel-meter">
+          <div class="panel-head">
+            <div><h1>电表值守</h1><p>83 块电表的低电量预警与轮询状态</p></div>
+            <div class="page-actions"><button class="btn ghost" id="meter-export"><svg class="ico"><use href="#i-download"/></svg>导出快照</button><button class="btn ghost" id="meter-refresh"><svg class="ico"><use href="#i-refresh"/></svg>刷新</button></div>
+          </div>
+          <div class="kpis" id="meter-summary"></div>
+          <div class="table-card">
+            <div class="table-card-head"><div class="table-card-title"><b>值守账户</b><span class="muted">按用户查看设备、轮询和推送状态</span></div><span class="chip green" id="meter-push-summary">—</span></div>
+            <div class="table-wrap" style="border:0;border-radius:0"><table id="meter-table"><thead><tr><th>App 用户</th><th>设备</th><th>状态</th><th>阈值 / 轮询</th><th>电表</th><th>推送</th><th>最近错误</th><th>操作</th></tr></thead><tbody></tbody></table></div>
+          </div>
+        </section>
+
+        <!-- 推送通道 -->
+        <section class="panel" id="panel-push">
+          <div class="panel-head">
+            <div><h1>推送通道</h1><p>Bark、微信公众号、企业微信统一接入与测试</p></div>
+            <div class="page-actions"><button class="btn ghost" id="push-refresh"><svg class="ico"><use href="#i-refresh"/></svg>刷新</button><button class="btn primary" id="push-send-open"><svg class="ico"><use href="#i-send"/></svg>发送通知</button></div>
+          </div>
+          <div class="kpis" id="push-summary"></div>
+          <div class="card"><div class="card-head"><div class="card-title"><b>三通道总览</b><span>各通道独立接入、独立测试、独立移除</span></div></div><div class="channel-grid" id="push-channel-overview" style="margin-top:12px"></div><div class="push-modules" id="push-modules"></div></div>
+          <div class="seg" id="push-tabs"><button class="on" data-ch="bark">BARK</button><button data-ch="wechat">微信公众号</button><button data-ch="wecom">企业微信</button></div>
+          <div class="channel-pane on" id="bark-card">
+            <div class="card">
+              <div class="card-head"><div class="card-title"><b>BARK 推送通道</b><span>主通道，按用户绑定多台设备</span></div><div class="page-actions"><button class="btn ghost sm" onclick="testBarkAdmin()">测试（仅管理员）</button></div></div>
+              <div id="bark-status" class="hint-box" style="margin-top:10px">加载中…</div>
+              <div class="row" style="margin-top:10px"><label style="flex:1;min-width:260px">自定义通知图标 URL<input id="push-icon" placeholder="https://.../icon.png" style="width:100%;margin-top:5px"></label><button class="btn primary" id="push-settings-save">保存图标</button></div>
+              <p class="subtitle" style="margin:6px 0 10px">图标只影响 Bark 通知左侧图标；留空用 Bark 默认图标。</p>
+              <div class="table-wrap"><table id="bark-users"><thead><tr><th>App 用户</th><th>接收设备</th><th>设备状态</th><th>最近结果</th><th>操作</th></tr></thead><tbody></tbody></table></div>
+            </div>
+          </div>
+          <div class="channel-pane" id="wechat-card">
+            <div class="card">
+              <div class="card-head"><div class="card-title"><b>微信公众号通道</b><span>用户在 App 内填写，后台只读展示接入状态</span></div><button class="btn ghost sm" onclick="testWechatAdmin()">测试（仅管理员）</button></div>
+              <div id="wechat-status" class="hint-box" style="margin-top:10px">加载中…</div>
+              <div class="table-wrap" style="margin-top:10px"><table id="wechat-users"><thead><tr><th>App 用户</th><th>通道开关</th><th>已启用渠道</th><th>最近结果</th><th>操作</th></tr></thead><tbody></tbody></table></div>
+            </div>
+          </div>
+          <div class="channel-pane" id="wecom-card">
+            <div class="card">
+              <div class="card-head"><div class="card-title"><b>企业微信通道</b><span>自建中继统一管理，App 只填 UserID，不接触 Secret</span></div><div class="page-actions"><button class="btn ghost sm" id="wecom-refresh">刷新状态</button></div></div>
+              <div id="wecom-status" class="hint-box" style="margin-top:10px">加载中…</div>
+              <div class="wecom-grid" style="margin-top:12px">
+                <div>
+                  <details class="guide"><summary>第一次配置，按这 6 步做</summary><ol><li>企业微信管理后台 →「我的企业」→ 复制<b>企业ID</b>。</li><li>「应用管理」→ 自建 → 创建应用，名字随便，比如「公寓管家推送」。</li><li>进应用详情，复制 <b>AgentId</b> 和 <b>Secret</b>。</li><li>应用「可见范围」把自己加进去；「企业可信IP」加入 <span class="mono">114.132.200.210</span>。</li><li>「我的企业」→「微信插件」→ 获取邀请关注二维码，用微信扫码关注。</li><li>「通讯录」里点开自己，复制 <b>UserID</b>（不是姓名、不是手机号），填到下面「接入用户」里。</li></ol><p class="subtitle" style="margin-top:8px">扫了微信插件二维码后，微信通讯录会出现「企业微信」联系人；应用消息会进这个联系人，不需要安装企业微信 App。</p></details>
+                  <div class="form-grid" style="margin-top:12px">
+                    <div class="field"><label>通道总开关</label><label class="chk" style="height:36px;border:1px solid var(--line);border-radius:9px;padding:0 10px"><input type="checkbox" id="wecom-enabled"> 开启企业微信通道</label></div>
+                    <div class="field"><label>中继地址</label><input id="wecom-relay-url" placeholder="http://127.0.0.1:8090"></div>
+                    <div class="field"><label>企业 ID</label><input id="wecom-corpid" placeholder="已保存则留空"></div>
+                    <div class="field"><label>AgentId</label><input id="wecom-agentid" placeholder="应用 AgentId"></div>
+                    <div class="field"><label>Secret</label><input id="wecom-secret" type="password" placeholder="不填＝保留"></div>
+                    <div class="field"><label>默认接收人</label><input id="wecom-touser" placeholder="可选，仅中继兜底"></div>
+                  </div>
+                  <div class="row"><button class="btn primary" id="wecom-save">保存并验证</button><button class="btn ghost" id="wecom-test">测试（仅管理员）</button><span id="wecom-test-result" class="subtitle"></span></div>
+                </div>
+                <div>
+                  <div class="field"><label>微信关注码</label><div class="row"><input id="wecom-qr-file" type="file" accept="image/*" style="flex:1;min-width:160px"><button class="btn ghost sm" id="wecom-qr-upload">上传</button><button class="btn ghost sm" id="wecom-qr-clear">清除</button></div><span id="wecom-qr-info" class="subtitle"></span></div>
+                  <div id="wecom-qr-preview" class="qr-preview"></div>
+                  <p class="subtitle">企业微信「微信插件 → 邀请关注」里下载二维码，上传到这里；App 接入成功后会弹出最新码。二维码约 7 天有效，过期请重新上传。</p>
+                </div>
+              </div>
+              <div class="divider"></div>
+              <div class="row" style="justify-content:space-between"><h3 style="font-size:13px;margin:0">接入用户</h3><span class="subtitle">每个账号填自己的企业微信 UserID；房源动态两个账号都推，其余板块按账号各收各的</span></div>
+              <div class="table-wrap" style="margin-top:8px"><table id="wecom-users"><thead><tr><th>App 用户</th><th>企业微信 UserID</th><th>通道开关</th><th>板块</th><th>最近状态</th><th>操作</th></tr></thead><tbody></tbody></table></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 通知模板 -->
+        <section class="panel" id="panel-notify">
+          <div class="panel-head"><div><h1>通知模板</h1><p>按业务板块维护，保存后立即生效</p></div><div class="page-actions"><button class="btn ghost" id="notify-refresh"><svg class="ico"><use href="#i-refresh"/></svg>重新读取</button></div></div>
+          <div class="card">
+            <div class="card-head"><div class="card-title"><b>通知文案</b><span>标题和正文留空＝使用系统默认文案</span></div></div>
+            <div class="tpl-module-tabs seg" id="notify-tabs"><button class="on" data-tpl="system">系统通知</button><button data-tpl="meter">电表通知</button><button data-tpl="house">房源通知</button><button data-tpl="business">经营通知</button><button data-tpl="todo">待办通知</button></div>
+            <div class="tpl-host" id="tpl-system" data-ch="bark"></div>
+            <div class="tpl-host hidden" id="tpl-meter" data-ch="bark"></div>
+            <div class="tpl-host hidden" id="tpl-house" data-ch="bark"></div>
+            <div class="tpl-host hidden" id="tpl-business" data-ch="bark"></div>
+            <div class="tpl-host hidden" id="tpl-todo" data-ch="bark"></div>
+          </div>
+        </section>
+
+        <!-- 服务器 -->
+        <section class="panel" id="panel-sys">
+          <div class="panel-head"><div><h1>服务器</h1><p>CPU、内存、流量、服务进程与后台操作日志</p></div><div class="page-actions"><button class="btn ghost" id="sys-refresh"><svg class="ico"><use href="#i-refresh"/></svg>刷新</button></div></div>
+          <div class="kpis" id="sys-stats"></div>
+          <div class="card"><div class="card-head"><div class="card-title"><b>服务进程</b><span>meter-watch、麻将与推送中继运行状态</span></div></div><div class="table-wrap" style="margin-top:10px"><table id="sys-svc"><thead><tr><th>服务</th><th>状态</th><th>子状态</th><th>PID</th><th>内存</th><th>操作</th></tr></thead><tbody></tbody></table></div></div>
+          <div class="card">
+            <div class="card-head"><div class="card-title"><b>后台操作日志</b><span>登录、配置、房源、电表、推送、备份等后台操作 · 最近 200 条 · 重启保留</span></div></div>
+            <div class="audit-tools"><input id="audit-q" type="search" placeholder="筛选操作人 / 动作 / 目标 / 详情" style="max-width:320px"><button class="btn ghost sm" id="audit-export"><svg class="ico"><use href="#i-download"/></svg>导出 CSV</button></div>
+            <div class="table-wrap"><table id="sys-audit"><thead><tr><th>时间</th><th>操作人</th><th>动作</th><th>目标</th><th>详情</th></tr></thead><tbody></tbody></table></div>
+          </div>
+        </section>
+
+        <!-- 用户与权限 -->
+        <section class="panel" id="panel-users">
+          <div class="panel-head"><div><h1>用户与权限</h1><p>用户身份、设备、房源接入与推送通道合并管理</p></div><div class="page-actions"><input id="users-q" type="search" placeholder="搜索用户 / 设备" style="width:220px;height:34px"><button class="btn ghost" id="users-refresh"><svg class="ico"><use href="#i-refresh"/></svg>刷新</button></div></div>
+          <div class="kpis" id="users-summary"></div>
+          <div class="table-card"><div class="table-card-head"><div class="table-card-title"><b>全部用户</b><span class="muted">删除用户会立即断开其全部服务器通道，房源数据不会删除</span></div></div><div class="table-wrap" style="border:0;border-radius:0"><table id="user-table"><thead><tr><th>用户</th><th>身份</th><th>设备</th><th>房源接入</th><th>电表</th><th>推送通道</th><th>更新时间</th><th>操作</th></tr></thead><tbody></tbody></table></div></div>
+        </section>
+
+        <!-- 数据备份 -->
+        <section class="panel" id="panel-backup">
+          <div class="panel-head"><div><h1>数据备份</h1><p>房源、账本、媒体引用、审计与 outbox 的完整快照</p></div><div class="page-actions"><button class="btn ghost" id="backup-refresh"><svg class="ico"><use href="#i-refresh"/></svg>刷新</button><button class="btn primary" id="backup-create"><svg class="ico"><use href="#i-database"/></svg>立即备份</button></div></div>
+          <div class="kpis" id="backup-summary"></div>
+          <div class="table-card"><div class="table-card-head"><div class="table-card-title"><b>备份文件</b><span class="muted">还原前会自动把当前库备份为 manual-before-restore</span></div></div><div class="table-wrap" style="border:0;border-radius:0"><table id="backup-table"><thead><tr><th>文件</th><th>时间</th><th>大小</th><th>内容统计</th><th>操作</th></tr></thead><tbody></tbody></table></div></div>
+          <div class="card">
+            <div class="card-head"><div class="card-title"><b>服务器数据备份通知</b><span>手动备份和每天 03:00 自动备份完成后，只发给勾选的用户</span></div></div>
+            <div class="row" style="margin-top:10px"><label class="chk"><input type="checkbox" id="backup-notify-enabled"> 启用备份完成通知</label><span class="muted">接收人：</span><span id="backup-recipients"></span></div>
+            <div class="field" style="margin-top:10px"><label>标题</label><input id="backup-title" placeholder="服务器数据备份完成"></div>
+            <div class="field"><label>正文</label><textarea id="backup-body" rows="3" placeholder="备份文件：{file}&#10;房屋 {houses} 套｜账本 {ledger} 条｜媒体 {media} 个&#10;时间：{time}"></textarea></div>
+            <div class="hint-box"><strong>可用占位符：</strong><code>{file}</code> 备份文件名 <code>{size}</code> 文件大小 <code>{houses}</code> 房源套数 <code>{ledger}</code> 账本事件数 <code>{media}</code> 媒体引用数 <code>{rows}</code> 合计行数 <code>{time}</code> 发送时间 <code>{mode}</code> 手动/自动/测试<div class="muted" style="margin-top:6px">示例：服务器备份完成 · {file}（{size}），房源 {houses} 套、账本 {ledger} 条。</div></div>
+            <div class="row" style="margin-top:10px"><button class="btn primary" id="backup-notify-save">保存接收人与文案</button><button class="btn ghost" id="backup-notify-test">测试（仅管理员）</button><span class="muted" id="backup-notify-status"></span></div>
+          </div>
+        </section>
+
+        <!-- 远程配置 -->
+        <section class="panel" id="panel-config">
+          <div class="panel-head"><div><h1>远程配置</h1><p>与 App「远程配置」同源，保存后 App 启动/刷新即生效</p></div><div class="page-actions"><button class="btn ghost" id="cfg-load"><svg class="ico"><use href="#i-refresh"/></svg>重新加载</button><button class="btn primary" id="cfg-save">保存并生效</button></div></div>
+          <div class="card">
+            <div class="card-head"><div class="card-title"><b>配置内容</b><span>常用项用表单改，完整字段用高级 JSON；保存前会显示变更并校验</span></div><div class="seg cfg-tabs" id="cfg-mode"><button class="on" data-mode="form">常用项</button><button data-mode="json">高级 JSON</button></div></div>
+            <div id="cfg-form" style="margin-top:12px">
+              <div class="form-grid">
+                <div class="field full"><label>公告</label><label class="chk"><input type="checkbox" id="cfg-ann-enabled"> 启用公告横幅</label><textarea id="cfg-ann-text" rows="2" placeholder="公告正文，例如：本周六上午 9 点至 11 点服务器维护"></textarea><input id="cfg-ann-link" placeholder="公告跳转链接（可选）"></div>
+                <div class="field"><label>最低可运行版本</label><input id="cfg-min-version" placeholder="例如 1.0.0"></div>
+                <div class="field"><label>配置版本号</label><input id="cfg-version" type="number" placeholder="0"></div>
+                <div class="field full"><label>在线更新</label><div class="form-grid"><div class="field"><label>最新版本</label><input id="cfg-upd-version" placeholder="例如 1.0.0"></div><div class="field"><label>构建号</label><input id="cfg-upd-build" type="number" placeholder="例如 74"></div><div class="field"><label>发布时间</label><input id="cfg-upd-released" placeholder="2026-12-03T12:00:00+08:00"></div><div class="field"><label>包大小（字节）</label><input id="cfg-upd-size" type="number" placeholder="10921662"></div><div class="field"><label>对象路径（ObjectKey）</label><input id="cfg-upd-object" placeholder="releases/公寓管家1.0-b74.ipa"></div><div class="field"><label>下载地址</label><input id="cfg-upd-url" placeholder="https://.../api/public/release/..."></div><div class="field"><label>安装页（可选）</label><input id="cfg-upd-page" placeholder="https://..."></div><div class="field"><label>SHA256</label><input id="cfg-upd-sha" placeholder="64 位十六进制"></div></div><div class="field"><label>更新说明（每行一条）</label><textarea id="cfg-upd-notes" rows="2" placeholder="修复若干问题"></textarea></div></div>
+                <div class="field"><label>功能开关（每行 key=true/false）</label><textarea id="cfg-features" rows="4" placeholder="newHouseList=true"></textarea></div>
+                <div class="field"><label>数值参数（每行 key=数字）</label><textarea id="cfg-params" rows="4" placeholder="lowThreshold=20"></textarea></div>
+                <div class="field"><label>提示文案（每行 key=文案）</label><textarea id="cfg-tips" rows="3" placeholder="sync=同步完成"></textarea></div>
+                <div class="field"><label>帮助说明（每行 key=文案）</label><textarea id="cfg-help" rows="3" placeholder="backup=备份说明"></textarea></div>
+              </div>
+            </div>
+            <div id="cfg-json-wrap" class="hidden"><div class="field"><label>完整配置 JSON</label><textarea id="cfg-json" rows="22" spellcheck="false" style="font-family:var(--mono);font-size:12px"></textarea></div></div>
+            <div id="cfg-diff"></div>
+            <div class="row" style="margin-top:8px"><span id="cfg-msg" class="muted"></span><span class="spacer"></span><button class="btn ghost sm" id="cfg-rollback">回滚上一版</button></div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+</div>
+
+<!-- 通用弹窗 -->
+<div class="modal" id="modal"><div class="box" id="modal-box"></div></div>
+
+<!-- 确认弹窗 -->
+<div class="confirm-modal" id="confirm-modal"><div class="confirm-box"><div class="ct"><svg class="ico"><use href="#i-alert-triangle"/></svg><span id="confirm-title">确认操作</span></div><div class="cm" id="confirm-msg"></div><div class="ca"><button class="btn ghost" id="confirm-cancel">取消</button><button class="btn danger" id="confirm-ok">确认</button></div></div></div>
+
+<!-- 全局搜索 -->
+<div class="modal command-modal" id="command-modal"><div class="box">
+  <div class="command-input"><svg class="ico"><use href="#i-search"/></svg><input id="command-q" placeholder="搜索房号、房东、用户…" autocomplete="off"><button class="icon-btn" onclick="closeCommand()" aria-label="关闭"><svg class="ico"><use href="#i-x"/></svg></button></div>
+  <div class="command-results" id="command-results"><div class="command-empty">输入房号、房东或用户名开始搜索</div></div>
+</div></div>
+
+<!-- 发送通知抽屉 -->
+<div class="modal" id="send-modal"><div class="box wide drawer" id="send-modal-box">
+  <div class="modal-close"><button class="btn ghost sm" onclick="closeSendDrawer()">关闭</button></div>
+  <h3>发送通知</h3>
+  <p class="subtitle" style="margin-bottom:12px">定向给单个用户或批量勾选用户；不选设备则投给该用户全部启用设备。通道可多选。</p>
+  <div class="seg" id="push-send-mode"><button class="on" data-mode="single">定向用户</button><button data-mode="batch">批量用户</button></div>
+  <div id="send-single" style="margin-top:12px">
+    <div class="form-grid"><div class="field"><label>App 用户</label><select id="push-send-user"></select></div><div class="field"><label>设备</label><select id="push-send-device"></select></div></div>
+    <div class="field"><label>标题</label><input id="push-send-title" value="管理员通知"></div>
+    <div class="field"><label>推送通道</label><div><label class="chk"><input type="checkbox" id="push-send-ch-bark" checked>BARK</label><label class="chk"><input type="checkbox" id="push-send-ch-wechat">微信公众号</label><label class="chk"><input type="checkbox" id="push-send-ch-wecom">企业微信</label></div></div>
+    <div class="field"><label>正文</label><textarea id="push-send-body" rows="3" placeholder="通知正文"></textarea></div>
+    <div class="row"><button class="btn primary" id="push-send">发送通知</button><span class="subtitle">发送结果会以提示条显示</span></div>
+  </div>
+  <div id="send-batch" class="hidden" style="margin-top:12px">
+    <div class="field"><label>接收用户</label><div id="target-custom-users" class="row" style="gap:4px"></div></div>
+    <div class="field"><label>推送通道</label><div><label class="chk"><input type="checkbox" id="target-custom-ch-bark" checked>BARK</label><label class="chk"><input type="checkbox" id="target-custom-ch-wechat">微信公众号</label><label class="chk"><input type="checkbox" id="target-custom-ch-wecom">企业微信</label></div></div>
+    <div class="field"><label>标题</label><input id="target-custom-title" value="管理员通知"></div>
+    <div class="field"><label>正文</label><textarea id="target-custom-body" rows="3" placeholder="输入要定向发送的内容"></textarea></div>
+    <div class="row"><button class="btn primary" id="target-custom-send">发送给选中用户</button><span class="muted" id="target-custom-status"></span></div>
+  </div>
+</div></div>
+
+<div class="toast-root" id="toast-root"></div>

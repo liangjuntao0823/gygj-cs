@@ -25,6 +25,7 @@ HTTPS 反代/证书作为随后的加固项，不在本文件内硬编码证书�
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import logging
 import sys
@@ -56,6 +57,7 @@ try:  # 管理后台（admin-console）：生产同目录导入，本地源码�
     import admin_sys as asym
     import admin_meter as amet
     import admin_house as ahou
+    import admin_push as apush
 except ImportError:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "admin-console"))
     import admin_web as aw
@@ -63,10 +65,11 @@ except ImportError:
     import admin_sys as asym
     import admin_meter as amet
     import admin_house as ahou
+    import admin_push as apush
 
 log = logging.getLogger("meter-watch.api")
 
-BODY_LIMIT = 65536
+BODY_LIMIT = 4 * 1024 * 1024  # b59：待办/经营提醒一次可上报数千条，64KB 会把 500 条就顶成 400 bad_json
 ENROLL_WINDOW_SEC = 600
 ENROLL_MAX_FAILS = 10
 
@@ -110,10 +113,19 @@ class CloudHandler(BaseHTTPRequestHandler):
 
     def _send(self, obj: dict, code: int = 200, extra_headers: dict[str, str] | None = None) -> None:
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        # 房源列表等大响应按客户端能力 gzip；小响应不压缩，避免无谓开销。
+        accept = (self.headers.get("Accept-Encoding") or "").lower()
+        encoded = False
+        if len(body) >= 1024 and "gzip" in accept:
+            body = gzip.compress(body, 5)
+            encoded = True
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if encoded:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
@@ -140,6 +152,15 @@ class CloudHandler(BaseHTTPRequestHandler):
         return obj if isinstance(obj, dict) else None
 
     def _require_auth(self) -> tuple[str, dict] | None:
+        auth = self.headers.get("Authorization") or ""
+        raw = auth[7:].strip() if auth.startswith("Bearer ") else ""
+        # b54：被管理员删除的用户令牌先命中 revoked 墓碑，回明确的 user_revoked；
+        # 不能只回 401，否则 App 分不清“没绑定”和“被管理员断开”，也就弹不出指定提示。
+        hub = getattr(self.ctx, "hub", None)
+        if raw and hub is not None and hub.is_token_revoked(raw):
+            self._send({"ok": False, "error": "user_revoked",
+                        "message": "服务器已断开与你的连接，请与管理员联系"}, 403)
+            return None
         token, tenant = self.ctx.store.tenant_for_token(self.headers.get("Authorization"))
         if not token or tenant is None:
             self._send({"ok": False, "error": "unauthorized"}, 401,
@@ -171,6 +192,17 @@ class CloudHandler(BaseHTTPRequestHandler):
             return False
         return aw.route_request(self, method, path, admin)
 
+    def _request_path(self) -> str:
+        path = self.path.split("?", 1)[0].rstrip("/") or "/"
+        # b57 兼容：老客户端把服务器地址末尾的反引号带进了 URL，
+        # 实际请求会变成 /api/public/app-update%60。服务端容忍这一种尾字符，
+        # 让仍停留在 b54 的设备也能刷新到新版本并完成更新检查。
+        if path.endswith("%60"):
+            path = path[:-3].rstrip("/") or "/"
+        elif path.endswith("`"):
+            path = path[:-1].rstrip("/") or "/"
+        return path
+
     # ---- GET ----
     def do_GET(self) -> None:  # noqa: N802
         try:
@@ -180,13 +212,15 @@ class CloudHandler(BaseHTTPRequestHandler):
             self._send({"ok": False, "error": "server_error"}, 500)
 
     def _route_get(self) -> None:
-        path = self.path.split("?", 1)[0].rstrip("/") or "/"
+        path = self._request_path()
         if self._admin_route("GET", path):
             return
         if path == nh.PREFIX or path.startswith(nh.PREFIX + "/"):
             nh.route_request(self, "GET", path, self.ctx.hub)
             return
-        if path == ha.PREFIX or path.startswith(ha.PREFIX + "/"):
+        if (path == ha.PREFIX or path.startswith(ha.PREFIX + "/")
+                or path == ha.PUBLIC_PREFIX or path.startswith(ha.PUBLIC_PREFIX + "/")
+                or path == "/s" or path.startswith("/s/")):
             ha.route_request(self, "GET", path, self.ctx.house_store, self.ctx.hub)
             return
         if path == "/api/meter/health":
@@ -210,6 +244,8 @@ class CloudHandler(BaseHTTPRequestHandler):
                 "settings": tenant.get("settings", {}),
                 "meters": tenant.get("meters", []),
                 "notifyUserBound": bool(tenant.get("notify_user_token")),
+                "username": str(tenant.get("username") or tenant.get("name") or ""),
+                "role": str(tenant.get("role") or "normal"),
                 "barkKeysCount": len(keys),
                 "barkKeysMasked": masked,
                 # 兼容下划线命名
@@ -245,6 +281,17 @@ class CloudHandler(BaseHTTPRequestHandler):
         meters = []
         for uid in ordered:
             ms = mstates.get(uid, {}) if isinstance(mstates.get(uid), dict) else {}
+            history = ms.get("history") if isinstance(ms.get("history"), list) else []
+            points: list[dict[str, float]] = []
+            for p in history[-200:]:
+                if not isinstance(p, dict):
+                    continue
+                try:
+                    points.append({"t": round(float(p.get("t") or 0.0), 3),
+                                   "s": round(float(p.get("s") or 0.0), 3),
+                                   "l": round(float(p.get("l") or 0.0), 3)})
+                except (TypeError, ValueError):
+                    continue
             meters.append({
                 "uid": uid,
                 "room": room_map.get(uid) or str(ms.get("room") or ""),
@@ -253,6 +300,8 @@ class CloudHandler(BaseHTTPRequestHandler):
                 "zhuangtai": str(ms.get("zhuangtai") or ""),
                 "shijian": str(ms.get("shijian") or ""),
                 "last_ok_ts": float(ms.get("last_ok_ts") or 0.0),
+                # App/后台共用服务器刷新记录（t=时间戳秒，s=剩余，l=累计），最多 200 条。
+                "history": points,
             })
         return {
             "server_time": mw.now_ts(),
@@ -273,13 +322,14 @@ class CloudHandler(BaseHTTPRequestHandler):
             self._send({"ok": False, "error": "server_error"}, 500)
 
     def _route_post(self) -> None:
-        path = self.path.split("?", 1)[0].rstrip("/") or "/"
+        path = self._request_path()
         if self._admin_route("POST", path):
             return
         if path == nh.PREFIX or path.startswith(nh.PREFIX + "/"):
             nh.route_request(self, "POST", path, self.ctx.hub)
             return
-        if path == ha.PREFIX or path.startswith(ha.PREFIX + "/"):
+        if (path == ha.PREFIX or path.startswith(ha.PREFIX + "/")
+                or path == ha.PUBLIC_PREFIX or path.startswith(ha.PUBLIC_PREFIX + "/")):
             ha.route_request(self, "POST", path, self.ctx.house_store, self.ctx.hub)
             return
         if path == "/api/meter/enroll":
@@ -294,7 +344,9 @@ class CloudHandler(BaseHTTPRequestHandler):
             code = str(body.get("code") or "")
             device = str(body.get("device") or "")
             user_token = str(body.get("userToken") or body.get("user_token") or "")
-            token = self.ctx.store.enroll(code, device, user_token=user_token)
+            username = str(body.get("username") or body.get("name") or "")
+            token = self.ctx.store.enroll(code, device, user_token=user_token,
+                                          username=username)
             if not token:
                 self._enroll_add_fail(ip)
                 self._send({"ok": False, "error": "invalid_code"}, 403)
@@ -346,34 +398,48 @@ class CloudHandler(BaseHTTPRequestHandler):
             if not auth:
                 return
             _, tenant = auth
-            svc = self.ctx.store.svc
             user_token = str(tenant.get("notify_user_token") or "")
-            # 已绑定统一推送用户：测试事件也走通知中心，顺带验证框架投递与设备隔离
-            if user_token and getattr(self.ctx, "hub", None) is not None:
-                try:
-                    res = self.ctx.hub.dispatch(
-                        user_token, "meter", "test",
-                        "公寓管家云端值守测试", "收到此条说明统一推送通道（电表告警）链路正常。")
-                    total = int(res.get("total") or 0)
-                    if total > 0:
-                        self._send({"ok": int(res.get("sent") or 0) > 0,
-                                    "sent": int(res.get("sent") or 0), "total": total,
-                                    "via": "notify-hub"})
-                        return
-                    if res.get("reason") in ("user_disabled", "module_disabled"):
-                        self._send({"ok": False, "sent": 0, "total": 0,
-                                    "error": "notify_disabled", "reason": res.get("reason")}, 409)
-                        return
-                except Exception:
-                    log.exception("test-push 通知中心异常，降级 Bark 直推")
-            keys = mw.Engine.tenant_keys(svc, tenant)
-            if not keys:
+            if not user_token:
                 self._send({"ok": False, "sent": 0, "total": 0,
-                            "error": "no_bark_device"})
+                            "error": "notify_user_unbound",
+                            "note": "请先在 App 的推送通道里登记并绑定 Bark 设备"}, 409)
                 return
-            ok, total = self.ctx.engine.pusher(svc).push_many(
-                keys, "公寓管家云端值守测试", "收到此条说明云端电表告警推送链路正常。")
-            self._send({"ok": ok > 0, "sent": ok, "total": total, "via": "legacy"})
+            if getattr(self.ctx, "hub", None) is None:
+                self._send({"ok": False, "sent": 0, "total": 0,
+                            "error": "notify_hub_unavailable"}, 503)
+                return
+            try:
+                res = self.ctx.hub.dispatch(
+                    user_token, "meter", "test",
+                    "公寓管家云端值守测试", "收到此条说明统一推送通道（电表告警）链路正常。")
+                total = int(res.get("total") or 0)
+                # b65：Bark/企微/微信任一主通道成功即算测试成功；不能只看 Bark 设备数。
+                wecom_ok = bool((res.get("wecom") or {}).get("ok"))
+                wechat_ok = bool((res.get("wechat") or {}).get("ok"))
+                if res.get("ok") or wecom_ok or wechat_ok:
+                    via = "bark" if int(res.get("sent") or 0) > 0 else (
+                        "wecom" if wecom_ok else "wechat")
+                    self._send({"ok": True,
+                                "sent": int(res.get("sent") or 0),
+                                "total": total,
+                                "via": via,
+                                "wecom": res.get("wecom") or {},
+                                "wechat": res.get("wechat") or {}})
+                    return
+                if total > 0:
+                    self._send({"ok": False, "sent": int(res.get("sent") or 0),
+                                "total": total,
+                                "error": "delivery_failed",
+                                "reason": res.get("reason")})
+                    return
+                self._send({"ok": False, "sent": 0, "total": 0,
+                            "error": "notify_disabled" if res.get("reason") in
+                            ("user_disabled", "module_disabled") else "no_device",
+                            "reason": res.get("reason")}, 409)
+            except Exception:
+                log.exception("test-push 通知中心异常")
+                self._send({"ok": False, "sent": 0, "total": 0,
+                            "error": "notify_hub_error"}, 502)
             return
         self._send({"ok": False, "error": "not_found"}, 404)
 
@@ -386,8 +452,12 @@ class CloudHandler(BaseHTTPRequestHandler):
             self._send({"ok": False, "error": "server_error"}, 500)
 
     def _route_put(self) -> None:
-        path = self.path.split("?", 1)[0].rstrip("/") or "/"
+        path = self._request_path()
         if self._admin_route("PUT", path):
+            return
+        if (path == ha.PREFIX or path.startswith(ha.PREFIX + "/")
+                or path == ha.PUBLIC_PREFIX or path.startswith(ha.PUBLIC_PREFIX + "/")):
+            ha.route_request(self, "PUT", path, self.ctx.house_store, self.ctx.hub)
             return
         if path != "/api/meter/config":
             self._send({"ok": False, "error": "not_found"}, 404)
@@ -406,7 +476,10 @@ class CloudHandler(BaseHTTPRequestHandler):
             return
         wake = getattr(self.ctx, "wake", None)
         if wake is not None and tenant.get("enabled"):
-            wake.set()   # 打开开关/同步后尽快跑一轮（worker 内有 3s 合并防抖）
+            # 只唤醒调度器重新判断“是否到期”，不在这里强制跑一轮。
+            # 否则用户半夜保存一次设置就会立刻触发一次电表查询和推送，
+            # 固定 11:00 的租户也会在保存时被提前跑掉。
+            wake.set()
         self._send({"ok": True, "enabled": bool(tenant.get("enabled")),
                     "meters": len(tenant.get("meters") or []),
                     "updated_at": tenant.get("updated_at", "")})
@@ -427,7 +500,7 @@ class CloudHandler(BaseHTTPRequestHandler):
 
     def _route_nonstandard(self, method: str) -> None:
         try:
-            path = self.path.split("?", 1)[0].rstrip("/") or "/"
+            path = self._request_path()
             if self._admin_route(method, path):
                 return
             if path == nh.PREFIX or path.startswith(nh.PREFIX + "/"):
@@ -462,16 +535,87 @@ def serve(store: mw.Store, engine: mw.Engine) -> int:
     hub = nh.HubRuntime(str(store.home / "notify.json"), config=svc)
     engine.hub = hub
 
-    # 房源板块：SQLite 权威库（house.db，600），与租户文件同目录
-    house_store = hs.HouseStore(str(store.home / "house.db"))
+    # b55：Bark 首绑自动使用 App 已绑定服务器的租户持久令牌。
+    # 令牌本身就是账号级凭据；服务端只把它当作“这个租户已在本服务器接入”的证明，
+    # 不把租户令牌存进通知档案，也不在日志里明文打印。
+    _tenant_link_lock = threading.Lock()
+
+    def _tenant_token_ok(raw: str) -> bool:
+        token = str(raw or "").strip()
+        if not token:
+            return False
+        tenant = store.load_tenants().get(token)
+        return isinstance(tenant, dict)
+
+    def _tenant_notify_token(raw: str) -> str | None:
+        token = str(raw or "").strip()
+        if not token:
+            return None
+        tenant = store.load_tenants().get(token)
+        if not isinstance(tenant, dict):
+            return None
+        mapped = str(tenant.get("notify_user_token") or "").strip()
+        return mapped or None
+
+    def _link_tenant_notify(tenant_token: str, notify_token: str) -> None:
+        if not tenant_token or not notify_token:
+            return
+        with _tenant_link_lock:
+            tenants = store.load_tenants()
+            tenant = tenants.get(tenant_token)
+            if not isinstance(tenant, dict):
+                return
+            tenant["notify_user_token"] = str(notify_token).strip()[:128]
+            tenant["updated_at"] = mw.iso_now()
+            store.save_tenants(tenants)
+            mw.log.info("通知用户已回写租户 tenant=%s notify=%s",
+                        mw.mask_secret(tenant_token, 6, 4),
+                        mw.mask_secret(notify_token, 6, 4))
+
+    hub.tenant_token_checker = _tenant_token_ok
+    hub.tenant_notify_token = _tenant_notify_token
+    hub.tenant_linker = _link_tenant_notify
+
+    # 房源板块：SQLite 权威库。全新架构用独立空库 house_v2.db + media_v2/，
+    # 不承接旧 house.db 存量（历史数据由用户后续自行导入迁移）；可用 HOUSE_DB 覆盖。
+    import os
+    house_db = str(store.home / os.environ.get("HOUSE_DB", "house_v2.db"))
+    house_media = str(store.home / os.environ.get("HOUSE_MEDIA_DIR", "media_v2"))
+    house_backup = str(store.home / os.environ.get("HOUSE_BACKUP_DIR", "backups_v2"))
+    house_store = hs.HouseStore(house_db, media_root=house_media,
+                                backup_root=house_backup)
 
     # 管理后台：鉴权会话 + 服务器看板 + 电表值守 + 房源管理，复用现有 store/hub/house_store
     admin_auth = aauth.AdminAuth(store.home)
-    admin_sys = asym.SystemBoard()
+    admin_sys = asym.SystemBoard(store.home / asym.AUDIT_FILE,
+                                     store.home / asym.TRAFFIC_FILE)
+    admin_sys.record("system", "start", "meter-watch", "后台服务启动")
     admin_meter = amet.MeterConsole(store, hub)
-    admin_house = ahou.HouseConsole(house_store)
+    admin_house = ahou.HouseConsole(house_store, hub)
+    admin_push = apush.PushConsole(hub, admin_meter)
+    import admin_backup as abackup
+    admin_backup = abackup.BackupConsole(house_store)
     admin_ctx = types.SimpleNamespace(auth=admin_auth, sys=admin_sys,
-                                       meter=admin_meter, house=admin_house, hub=hub)
+                                       meter=admin_meter, house=admin_house,
+                                       push=admin_push, backup=admin_backup, hub=hub)
+
+    # 房源板块准入优先于推送中心：house_access=False 的用户不接收 house 通知。
+    # 同一 notify_user_token 可能有多台设备/租户，任一租户关闭即按关闭处理。
+    def _notify_module_access(user_token: str, module: str) -> bool:
+        if module != "house":
+            return True
+        matched = False
+        for tenant in store.load_tenants().values():
+            if not isinstance(tenant, dict):
+                continue
+            if str(tenant.get("notify_user_token") or "") != str(user_token or ""):
+                continue
+            matched = True
+            if tenant.get("house_access", True) is False:
+                return False
+        return matched
+
+    hub.access_checker = _notify_module_access
 
     httpd = ThreadingHTTPServer((host, port), CloudHandler)
     httpd.daemon_threads = True
@@ -500,12 +644,19 @@ def serve(store: mw.Store, engine: mw.Engine) -> int:
     signal.signal(signal.SIGINT, _handle_stop)
 
     # 常驻 worker 以固定细粒度 tick 唤醒：定时分支只跑“按各自间隔到期”的租户（间隔由 App 下发并随
-    # tenants.json 每轮热加载，改间隔无需重启服务）；App 保存配置触发的 wake 仍立即全量跑一轮（3s 合并防抖）。
+    # tenants.json 每轮热加载，改间隔无需重启服务）；App 保存配置只唤醒“到期检查”，不再强制跑一轮；
+    # 只有 App 的“立即轮询”会通过 kick_tokens 定向强制跑。
     tick_seconds = max(15, min(300, int(svc.get("scheduler_tick_seconds") or 30)))
     try:
-        engine.run_all(startup=True)
+        # 启动也只跑到期的租户：固定 11:00 的租户在凌晨重启时不能补跑。
+        engine.run_all(startup=True, only_due=True)
     except Exception:
         mw.log.exception("启动首轮值守异常（不影响同步 API）")
+    try:
+        hub.run_due_reminders()
+        ha.ops_tick(house_store, hub)
+    except Exception:
+        mw.log.exception("启动首轮待办提醒/运维任务异常")
 
     while not stop.is_set():
         awakened = wake.wait(timeout=tick_seconds)
@@ -531,13 +682,20 @@ def serve(store: mw.Store, engine: mw.Engine) -> int:
                     for kick_token in kick_tokens:
                         engine.run_all(startup=False, only_token=kick_token)
                 else:
-                    engine.run_all(startup=False)
+                    # 普通配置保存/同步只触发“到期检查”，不再强制全量跑。
+                    engine.run_all(startup=False, only_due=True)
             except Exception:
                 mw.log.exception("唤醒值守轮询异常，下一轮重试")
+            try:
+                hub.run_due_reminders()
+            except Exception:
+                mw.log.exception("唤醒轮待办提醒扫描异常")
         else:
             try:
                 engine.run_all(startup=False, only_due=True)
                 ha.deliver_pending(house_store, hub)  # 兜底：异步投递失败的 outbox 下轮补发
+                ha.ops_tick(house_store, hub)        # 磁盘余量 / 每日服务器库备份 / 失败告警
+                hub.run_due_reminders()
             except Exception:
                 mw.log.exception("值守调度异常，下一 tick 重试")
 

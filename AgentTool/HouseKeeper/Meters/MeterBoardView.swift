@@ -128,7 +128,7 @@ struct MeterBoardView: View {
         .alert("删除电表", isPresented: $showDeleteConfirm) {
             Button("删除", role: .destructive) {
                 if let m = pendingDeleteMeter {
-                    let name = m.room.isEmpty ? m.uid : m.room
+                    let name = m.roomOrUID
                     store.remove(uid: m.uid)
                     showToast("已删除 \(name)")
                 }
@@ -332,7 +332,7 @@ struct MeterBoardView: View {
         case .balAsc: arr.sort { $0.shengyu < $1.shengyu }
         case .balDesc: arr.sort { $0.shengyu > $1.shengyu }
         case .usageDesc: arr.sort { $0.leiji > $1.leiji }
-        case .roomAsc: arr.sort { ($0.room.isEmpty ? $0.uid : $0.room) < ($1.room.isEmpty ? $1.uid : $1.room) }
+        case .roomAsc: arr.sort { $0.roomOrUID < $1.roomOrUID }
         }
         // v2.39：置顶分组必须放在排序之后——先排序再前后分组，置顶项永远在最前，
         // 且置顶组内部仍按当前排序规则排列（不会被排序打散）
@@ -441,7 +441,7 @@ struct MeterBoardView: View {
             if !failed.isEmpty {
                 let provider = currentProvider()
                 for (j, uid) in failed.enumerated() {
-                    let display = store.meters.first(where: { $0.uid == uid })?.room ?? uid
+                    let display = store.meters.first(where: { $0.uid == uid })?.roomOrUID ?? uid
                     refreshProgress = store.meters.count + j + 1
                     refreshTotal = store.meters.count + failed.count
                     refreshLabel = "重刷失败户 \(j + 1)/\(failed.count) \(display)"
@@ -459,7 +459,7 @@ struct MeterBoardView: View {
             // 仍失败：弹窗列出房间名提示手动刷新
             if !stillFailed.isEmpty {
                 let names = stillFailed.map { uid in
-                    store.meters.first(where: { $0.uid == uid })?.room ?? uid
+                    store.meters.first(where: { $0.uid == uid })?.roomOrUID ?? uid
                 }
                 failedAlertText = "以下房间自动重刷后仍刷新失败，请手动刷新：\n" + names.joined(separator: "、")
             }
@@ -471,7 +471,7 @@ struct MeterBoardView: View {
     private func refreshOne(_ meter: MeterLedger) async {
         refreshingUID = meter.uid
         defer { refreshingUID = nil }
-        let display = meter.room.isEmpty ? meter.uid : meter.room
+        let display = meter.roomOrUID
         do {
             let result = try await currentProvider().query(store: store, uid: meter.uid)
             store.applyQueryResult(uid: meter.uid, result: result)
@@ -534,8 +534,8 @@ struct MeterCardRow: View {
                 Text(meter.uid)
                     .font(.system(size: 16, weight: .heavy, design: .rounded))
                     .foregroundColor(warn ? .red : .themeText)
-                if !meter.room.isEmpty {
-                    Text(meter.room)
+                if !meter.displayRoom.isEmpty {
+                    Text(meter.displayRoom)
                         .font(.system(size: 12))
                         .foregroundColor(warn ? .red : .themeText3)
                 }
@@ -649,7 +649,7 @@ struct MeterSearchSheet: View {
         let k = keyword.trimmingCharacters(in: .whitespaces)
         guard !k.isEmpty else { return store.meters }
         return store.meters.filter {
-            $0.uid.contains(k) || $0.room.contains(k)
+            $0.uid.contains(k) || $0.displayRoom.contains(k)
         }
     }
 
@@ -689,8 +689,8 @@ struct MeterSearchSheet: View {
                             Text(meter.uid)
                                 .font(.system(size: 15, weight: .semibold))
                                 .foregroundColor(.themeText)
-                            if !meter.room.isEmpty {
-                                Text(meter.room)
+                            if !meter.displayRoom.isEmpty {
+                                Text(meter.displayRoom)
                                     .font(.system(size: 12))
                                     .foregroundColor(.themeText3)
                             }
@@ -889,11 +889,16 @@ struct MeterAddSheet: View {
                 Text("备注房号（选填）")
                     .font(.system(size: 13))
                     .foregroundColor(.themeText3)
-                TextField("如 1座2334上", text: $room)
+                TextField("如 1座2334上（留空=自动识别）", text: $room)
                     .padding(12)
                     .background(Color.themeBorder.opacity(0.3))
                     .clipShape(RoundedRectangle(cornerRadius: 10))
                     .font(.system(size: 16))
+                if !MeterRoomRule.format(uid: uid).isEmpty {
+                    Text("自动识别：\(MeterRoomRule.format(uid: uid))")
+                        .font(.system(size: 11))
+                        .foregroundColor(.themeAccentDark)
+                }
             }
             .padding(.top, 14)
             HStack(spacing: 8) {

@@ -44,6 +44,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
+from meter_room import format_uid_room, normalize_room, room_fields
+
 # ---------------------------------------------------------------------------
 # 常量
 # ---------------------------------------------------------------------------
@@ -85,6 +87,41 @@ MAX_BARK_KEYS = 10
 DEFAULT_TENANT_POLL_SECONDS = 3600
 MIN_TENANT_POLL_SECONDS = 3600
 MAX_TENANT_POLL_SECONDS = 43200
+
+# b64：轮询两种模式二选一。interval=按小时间隔；fixed=每天固定 HH:mm。
+POLL_MODE_INTERVAL = "interval"
+POLL_MODE_FIXED = "fixed"
+
+# 固定时刻模式的补跑宽限：只在计划时间后 2 小时内补跑。
+# 超过宽限就等下一次计划时间，避免服务器半夜启动/保存设置时补跑昨天的任务。
+FIXED_POLL_GRACE_SECONDS = 2 * 60 * 60
+
+
+def parse_fixed_time(raw: Any) -> tuple[int, int] | None:
+    """解析 HH:mm / H:mm；非法返回 None。"""
+    s = str(raw or "").strip()
+    if ":" not in s:
+        return None
+    hh, mm = s.split(":", 1)
+    try:
+        h, m = int(hh), int(mm)
+    except (TypeError, ValueError):
+        return None
+    if 0 <= h <= 23 and 0 <= m <= 59:
+        return h, m
+    return None
+
+
+def normalize_fixed_time(raw: Any) -> str:
+    """固定为 HH:mm；非法时默认 08:00，避免服务端无配置时整天空跑。"""
+    parsed = parse_fixed_time(raw)
+    if not parsed:
+        return "08:00"
+    return f"{parsed[0]:02d}:{parsed[1]:02d}"
+
+
+def normalize_poll_mode(raw: Any) -> str:
+    return POLL_MODE_FIXED if str(raw or "").strip().lower() == POLL_MODE_FIXED else POLL_MODE_INTERVAL
 
 logging.basicConfig(
     level=logging.INFO,
@@ -399,7 +436,8 @@ class Store:
             return None, None
         return token, tenant
 
-    def enroll(self, code: str, device: str = "", user_token: str = "") -> str | None:
+    def enroll(self, code: str, device: str = "", user_token: str = "",
+               username: str = "") -> str | None:
         expected = str(self.svc.get("enroll_code") or "")
         if not expected or not code or not hmac.compare_digest(str(code).strip(), expected):
             return None
@@ -411,15 +449,21 @@ class Store:
             for existing_token, existing in tenants.items():
                 if (str(existing.get("notify_user_token") or "") == user_token
                         and str(existing.get("device") or "") == str(device or "")):
+                    if username:
+                        existing["username"] = str(username).strip()[:40]
+                        existing["updated_at"] = iso_now()
+                        self.save_tenants(tenants)
                     log.info("重复接入复用既有租户 device=%s token=%s",
                              str(device or "")[:40], mask_secret(existing_token, 6, 4))
                     return existing_token
         token = secrets.token_hex(24)
         tenants[token] = {
             "enabled": False,           # App 打开云端值守开关并 PUT config 后才置 true
+            "house_access": True,       # 房源库访问授权；后台可置 False 仅保留电表通道
             "created_at": iso_now(),
             "updated_at": iso_now(),
             "device": str(device or "")[:120],
+            "username": str(username or "").strip()[:40],
             "settings": {
                 "queryLink": "",
                 "openId": "",
@@ -442,8 +486,12 @@ class Store:
             return None
         if "enabled" in payload:
             tenant["enabled"] = bool(payload["enabled"])
+        if "house_access" in payload:
+            tenant["house_access"] = bool(payload["house_access"])
         if "device" in payload:
             tenant["device"] = str(payload.get("device") or "")[:120]
+        if "username" in payload:
+            tenant["username"] = str(payload.get("username") or "").strip()[:40]
         tenant["updated_at"] = iso_now()
 
         incoming_s = payload.get("settings")
@@ -465,6 +513,10 @@ class Store:
             except (TypeError, ValueError):
                 poll_iv = DEFAULT_TENANT_POLL_SECONDS
             poll_iv = max(MIN_TENANT_POLL_SECONDS, min(MAX_TENANT_POLL_SECONDS, poll_iv))
+            cur_mode = normalize_poll_mode(cur.get("pollMode", POLL_MODE_INTERVAL))
+            poll_mode = normalize_poll_mode(incoming_s.get("pollMode", cur_mode))
+            fixed_time = normalize_fixed_time(incoming_s.get(
+                "fixedPollTime", cur.get("fixedPollTime", "08:00")))
             tenant["settings"] = {
                 "queryLink": str(incoming_s.get("queryLink", cur.get("queryLink", "")))[:2000],
                 "openId": str(incoming_s.get("openId", cur.get("openId", "")))[:200],
@@ -472,6 +524,8 @@ class Store:
                 "lowAlertEnabled": bool(incoming_s.get("lowAlertEnabled", cur.get("lowAlertEnabled", True))),
                 "provider": provider,
                 "pollIntervalSeconds": poll_iv,
+                "pollMode": poll_mode,
+                "fixedPollTime": fixed_time,
             }
             # 若 App 只给了链接没解析出 openId，服务端兜底解析一次
             if not tenant["settings"]["openId"] and tenant["settings"]["queryLink"]:
@@ -534,26 +588,22 @@ def parse_open_id(link: str) -> str:
         return ""
 
 
-def format_uid_room(uid: str) -> str:
-    """按用户给定户号规则推导房号（仅作显示兜底，不替代 App 台账权威房号备注）。
+def _meter_vars(uid: str, label: str, shengyu: float, threshold: float) -> dict[str, Any]:
+    """给后台电表文案模板提供与 App 一致的占位符。
 
-    规则：6 位数字，前两位为座号（仅 01=1座、02=2座），后四位为楼层+房号（不再拆分）；
-    电表户号不分上层/下层（同一房号上层/下层共用一块电表）。无法识别时返回空串。
+    b64：新增 {room} 作为 {label} 的显式别名；{label} 仍保留兼容旧模板。
+    两个值都由统一规则生成，绝不再把户号当房号。
     """
-    u = str(uid or "").strip()
-    if len(u) == 6 and u.isdigit() and u[:2] in ("01", "02"):
-        return ("1座" if u[:2] == "01" else "2座") + u[2:]
-    return ""
+    room = str(label or "").strip()
+    return {"label": room, "room": room, "uid": uid, "remain": f"{shengyu:g}",
+            "threshold": f"{threshold:g}"}
 
 
 def meter_label(uid: str, room: str = "") -> str:
     """告警/汇总文案里的电表显示名：App 同步房号备注优先，缺失时按户号规则兜底，再不行用户号尾号。"""
-    room = str(room or "").strip()
-    if room:
-        return room
-    derived = format_uid_room(uid)
-    if derived:
-        return derived
+    display, _, _ = normalize_room(uid, room)
+    if display:
+        return display
     u = str(uid or "").strip()
     return f"电表{u[-4:]}" if len(u) > 4 else (u or "未知电表")
 
@@ -562,12 +612,44 @@ def meter_label(uid: str, room: str = "") -> str:
 # 值守引擎
 # ---------------------------------------------------------------------------
 
+METER_HISTORY_LIMIT = 200
+METER_HISTORY_MERGE_SECONDS = 30
+
+
+def append_meter_history(mstate: dict[str, Any], ts: float, shengyu: float,
+                         leiji: float) -> None:
+    """追加一条成功抄表快照，与 App 同一口径：30 秒内合并、每户最多 200 条。
+
+    后台刷新记录与 App 用电趋势共用这份历史，避免两边各算一套。
+    """
+    history = mstate.get("history")
+    if not isinstance(history, list):
+        history = []
+    point = {"t": round(float(ts or 0.0), 3),
+             "s": round(float(shengyu or 0.0), 3),
+             "l": round(float(leiji or 0.0), 3)}
+    last = history[-1] if history and isinstance(history[-1], dict) else None
+    if last:
+        try:
+            last_t = float(last.get("t") or 0.0)
+            # 同一轮重试/重复回调落在 30 秒内，视为同一次刷新，直接覆盖末条。
+            if point["t"] - last_t < METER_HISTORY_MERGE_SECONDS:
+                history[-1] = point
+                mstate["history"] = history[-METER_HISTORY_LIMIT:]
+                return
+        except (TypeError, ValueError):
+            pass
+    history.append(point)
+    mstate["history"] = history[-METER_HISTORY_LIMIT:]
+
+
 def _new_meter_state(room: str = "") -> dict[str, Any]:
     return {
         "room": room, "shengyu": 0.0, "leiji": 0.0, "zhuangtai": "", "shijian": "",
         "last_ok_ts": 0.0,
         "low_active": False, "low_since": 0.0, "last_low_push": 0.0,
         "off_active": False, "off_since": 0.0, "last_off_push": 0.0,
+        "history": [],
     }
 
 
@@ -626,6 +708,51 @@ class Engine:
             iv = DEFAULT_TENANT_POLL_SECONDS
         return max(MIN_TENANT_POLL_SECONDS, min(MAX_TENANT_POLL_SECONDS, iv))
 
+    @staticmethod
+    def tenant_poll_mode(tenant: dict[str, Any]) -> str:
+        settings = tenant.get("settings") if isinstance(tenant.get("settings"), dict) else {}
+        return normalize_poll_mode(settings.get("pollMode"))
+
+    @staticmethod
+    def tenant_fixed_time(tenant: dict[str, Any]) -> tuple[int, int]:
+        settings = tenant.get("settings") if isinstance(tenant.get("settings"), dict) else {}
+        return parse_fixed_time(settings.get("fixedPollTime")) or (8, 0)
+
+    @classmethod
+    def tenant_poll_period(cls, svc: dict[str, Any], tenant: dict[str, Any]) -> int:
+        """告警重复抑制/摘要文案使用的周期：固定模式按一天。"""
+        if cls.tenant_poll_mode(tenant) == POLL_MODE_FIXED:
+            return 86400
+        return cls.tenant_poll_interval(svc, tenant)
+
+    @classmethod
+    def tenant_poll_text(cls, svc: dict[str, Any], tenant: dict[str, Any]) -> str:
+        if cls.tenant_poll_mode(tenant) == POLL_MODE_FIXED:
+            h, m = cls.tenant_fixed_time(tenant)
+            return f"每天 {h:02d}:{m:02d} 轮询"
+        period = cls.tenant_poll_interval(svc, tenant)
+        if period % 3600 == 0:
+            return f"每 {period // 3600:g} 小时轮询"
+        return f"每 {period // 60:g} 分钟轮询"
+
+    @classmethod
+    def tenant_poll_due(cls, svc: dict[str, Any], tenant: dict[str, Any],
+                        last_round: float, now: float | None = None) -> bool:
+        """固定模式只在每天 HH:mm 后 2 小时宽限内跑一次；间隔模式沿用 last_round + interval。"""
+        now = float(now if now is not None else now_ts())
+        if cls.tenant_poll_mode(tenant) != POLL_MODE_FIXED:
+            interval = cls.tenant_poll_interval(svc, tenant)
+            return last_round <= 0 or now - last_round >= interval
+        h, m = cls.tenant_fixed_time(tenant)
+        lt = time.localtime(now)
+        scheduled_today = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, h, m, 0, 0, 0, -1))
+        # 重要：固定时刻不能“什么时候发现漏了就什么时候补跑”。
+        # 凌晨启动/保存设置时如果发现昨天 11:00 没跑，不能在 00:36 补跑；
+        # 只允许计划时间后 2 小时内补跑，超过就等下一次计划时间。
+        if now < scheduled_today or now > scheduled_today + FIXED_POLL_GRACE_SECONDS:
+            return False
+        return last_round < scheduled_today
+
     def run_all(self, startup: bool = False, only_token: str | None = None,
                 only_due: bool = False) -> None:
         svc = self.store.svc
@@ -638,13 +765,13 @@ class Engine:
                     continue
                 ts = tstates.setdefault(token, _new_tenant_state())
                 if only_due:
-                    # 定时 tick（非 App 唤醒）：按该租户自己的间隔与上轮实际执行时间判断是否到期，
-                    # 多账号可各自 30/60/120 分钟而互不影响；未启用或未到期直接跳过，且不刷新 last_round_at。
+                    # 定时 tick（非 App 唤醒）：按该租户自己的模式判断是否到期；
+                    # interval=上轮 + 间隔，fixed=每天 HH:mm。未启用或未到期直接跳过，
+                    # 且不刷新 last_round_at。
                     if not tenant.get("enabled"):
                         continue
                     last_round = float(ts.get("last_round_at") or 0.0)
-                    interval = self.tenant_poll_interval(svc, tenant)
-                    if last_round > 0 and now_ts() - last_round < interval:
+                    if not self.tenant_poll_due(svc, tenant, last_round):
                         continue
                 try:
                     self.run_tenant(token, svc, tenant, ts, startup)
@@ -696,41 +823,86 @@ class Engine:
 
             mstates: dict[str, Any] = ts.setdefault("meters", {})
             ok_count = 0
-            for idx, uid in enumerate(targets):
-                m = mstates.setdefault(uid, _new_meter_state(room_map.get(uid, "")))
-                if uid in room_map:
-                    m["room"] = room_map[uid]
-                try:
-                    data = self._query_one(client, token, open_id, uid)
-                except PlatformError as e:
-                    log.warning("户号查询失败 %s：%s", uid, e)
-                    if idx < len(targets) - 1:
-                        time.sleep(float(svc.get("request_interval_seconds", 1.5)))
-                    continue
-                m["shengyu"] = to_float(data.get("shengyu"), m["shengyu"])
-                m["leiji"] = to_float(data.get("leiji"), m["leiji"])
-                m["zhuangtai"] = str(data.get("zhuangtai") or m["zhuangtai"] or "")
-                m["shijian"] = str(data.get("shijian") or m["shijian"] or "")
-                m["last_ok_ts"] = now_ts()
-                ok_count += 1
-                self.evaluate_meter(svc, tenant, uid, m, threshold, now_ts(),
-                                    period_seconds=float(self.tenant_poll_interval(svc, tenant)))
-                if idx < len(targets) - 1:
-                    time.sleep(float(svc.get("request_interval_seconds", 1.5)))
+            pending = list(targets)
+            # 每个轮询点先把所有户号查一遍；失败的表放进 pending，之后只重试
+            # pending 里的表，绝不重跑已经成功的表。首次查询之外最多再重试
+            # meter_retry_rounds 轮（默认 10，可在 service.json 调整）。
+            try:
+                max_retry_rounds = max(0, int(svc.get("meter_retry_rounds", 10)))
+            except (TypeError, ValueError):
+                max_retry_rounds = 10
+            try:
+                retry_wait = max(0.0, float(svc.get("meter_retry_wait_seconds",
+                                                    svc.get("request_interval_seconds", 1.5))))
+            except (TypeError, ValueError):
+                retry_wait = 1.5
+            try:
+                interval = max(0.0, float(svc.get("request_interval_seconds", 1.5)))
+            except (TypeError, ValueError):
+                interval = 1.5
+            for attempt in range(0, max_retry_rounds + 1):
+                if not pending:
+                    break
+                if attempt > 0:
+                    time.sleep(retry_wait)
+                next_pending: list[str] = []
+                for idx, uid in enumerate(pending):
+                    room_display = normalize_room(uid, room_map.get(uid, ""))[0]
+                    m = mstates.setdefault(uid, _new_meter_state(room_display))
+                    if uid in room_map or room_display:
+                        # 房号统一写“显示值”（手填优先、否则自动识别），不要把户号原样写进 state。
+                        m["room"] = room_display
+                    try:
+                        data = self._query_one(client, token, open_id, uid)
+                    except PlatformError as e:
+                        log.warning("户号查询失败 %s（第 %d/%d 次）：%s",
+                                    uid, attempt + 1, max_retry_rounds + 1, e)
+                        next_pending.append(uid)
+                        if idx < len(pending) - 1:
+                            time.sleep(interval)
+                        continue
+                    m["shengyu"] = to_float(data.get("shengyu"), m["shengyu"])
+                    m["leiji"] = to_float(data.get("leiji"), m["leiji"])
+                    m["zhuangtai"] = str(data.get("zhuangtai") or m["zhuangtai"] or "")
+                    m["shijian"] = str(data.get("shijian") or m["shijian"] or "")
+                    ok_ts = now_ts()
+                    m["last_ok_ts"] = ok_ts
+                    # 服务器落一份成功刷新历史：后台“刷新记录/用电趋势”和 App 打开电表页
+                    # 拉快照时都读这一份，避免后台只能看最近一次、App 只能看本机历史。
+                    append_meter_history(m, ok_ts, m["shengyu"], m["leiji"])
+                    ok_count += 1
+                    self.evaluate_meter(svc, tenant, uid, m, threshold, ok_ts,
+                                        period_seconds=float(self.tenant_poll_period(svc, tenant)))
+                    if idx < len(pending) - 1:
+                        time.sleep(interval)
+                pending = next_pending
 
-            if ok_count > 0:
-                was_failing = bool(ts.get("fail_alerted")) or int(ts.get("consecutive_failures", 0)) > 0
+            if not pending and ok_count == len(targets):
                 ts["consecutive_failures"] = 0
                 ts["fail_alerted"] = False
                 ts["last_error"] = ""
                 ts["last_ok_at"] = now_ts()
-                if was_failing:
-                    self._push_tenant(svc, tenant, "【电表监控恢复】", "电表查询已恢复正常。")
+                # 用户 2026-12-01 拍板：不论首次全查成功，还是重试后补齐，
+                # 都不再发“电表监控恢复”；只在失败重试耗尽后发失败清单。
                 if startup and svc.get("startup_summary", True) and not ts.get("startup_sent"):
                     self._startup_summary(svc, tenant, ts, threshold)
                     ts["startup_sent"] = True
             else:
-                self._register_failure(svc, tenant, ts, "本轮所有户号查询失败")
+                failed_uids = pending or list(targets)
+                labels = []
+                for uid in failed_uids:
+                    room = str((mstates.get(uid) or {}).get("room")
+                               or room_map.get(uid, ""))
+                    label = meter_label(uid, room)
+                    labels.append(uid if label == uid else f"{label}（{uid}）")
+                failed = "、".join(labels) or "未知户号"
+                error = (f"本轮 {len(failed_uids)}/{len(targets)} 个户号查询失败"
+                         f"（已重试 {max_retry_rounds} 轮）：{failed}")
+                ts["consecutive_failures"] = int(ts.get("consecutive_failures", 0)) + 1
+                ts["last_error"] = error
+                log.error("租户本轮查询失败：%s", error)
+                self._notify_failed_meters(svc, tenant, failed, len(failed_uids),
+                                           len(targets), max_retry_rounds)
         except PlatformError as e:
             self._register_failure(svc, tenant, ts, str(e)[:300])
 
@@ -755,6 +927,17 @@ class Engine:
             wid = self._ensure_wechat(client, token, open_id)
             return client.query_with_retry(wid, uid)
 
+    def _notify_failed_meters(self, svc: dict[str, Any], tenant: dict[str, Any],
+                              failed: str, failed_count: int, total: int,
+                              retry_rounds: int) -> None:
+        """本轮重试耗尽仍有失败：只发一条失败清单，然后等下一个轮询点。"""
+        self._push_tenant(
+            svc, tenant, "【电表查询失败】",
+            f"本轮已重试 {retry_rounds} 轮，仍有 {failed_count}/{total} 块表查询失败："
+            f"{failed}。服务器会在下一个轮询点继续查询。",
+            event_type="monitor",
+        )
+
     def _register_failure(self, svc: dict[str, Any], tenant: dict[str, Any],
                           ts: dict[str, Any], error: str) -> None:
         ts["consecutive_failures"] = int(ts.get("consecutive_failures", 0)) + 1
@@ -767,6 +950,7 @@ class Engine:
                 svc, tenant, "【电表监控异常】",
                 f"云端值守已连续 {ts['consecutive_failures']} 轮无法查询电表平台，"
                 "请检查服务器网络或在 App 重新粘贴微信查询链接。",
+                event_type="monitor",
             )
 
     # ---- 判定与推送（纯状态迁移，便于单测直接调用）----
@@ -784,7 +968,7 @@ class Engine:
             return None
         try:
             return self.hub.render_meter(user_token, event_key, {
-                "label": label, "uid": uid,
+                "label": label, "room": label, "uid": uid,
                 "remain": f"{shengyu:g}", "threshold": f"{threshold:g}",
             })
         except Exception:
@@ -816,7 +1000,8 @@ class Engine:
                         title, subtitle, body = rendered
                     else:
                         title, subtitle, body = "【电表拉闸】", "", f"{label} 电表已拉闸，请及时处理。"
-                    if self._push_tenant(svc, tenant, title, body, keys=keys, subtitle=subtitle) > 0:
+                    if self._push_tenant(svc, tenant, title, body, keys=keys, subtitle=subtitle,
+                                         event_type="off", data=_meter_vars(uid, label, shengyu, threshold)) > 0:
                         m["last_off_push"] = now
                         sent_titles.append(title)
             elif not self._within_period(m, "last_off_push", now, period_seconds):
@@ -826,7 +1011,8 @@ class Engine:
                     title, subtitle, body = rendered
                 else:
                     title, subtitle, body = "【电表拉闸提醒】", "", f"{label} 仍处于拉闸状态，请尽快处理。"
-                if self._push_tenant(svc, tenant, title, body, keys=keys, subtitle=subtitle) > 0:
+                if self._push_tenant(svc, tenant, title, body, keys=keys, subtitle=subtitle,
+                                     event_type="off", data=_meter_vars(uid, label, shengyu, threshold)) > 0:
                     m["last_off_push"] = now
                     sent_titles.append(title)
             # 拉闸期间挂起低电量状态，避免重复噪音
@@ -835,7 +1021,8 @@ class Engine:
             m["off_active"] = False
             if svc.get("notify_recovery", True):
                 title, body = "【电表恢复】", f"{label} 已恢复合闸供电。"
-                if self._push_tenant(svc, tenant, title, body, keys=keys) > 0:
+                if self._push_tenant(svc, tenant, title, body, keys=keys,
+                                     event_type="recover", data=_meter_vars(uid, label, shengyu, threshold)) > 0:
                     sent_titles.append(title)
 
         # 2) 低电量：边沿立即推 + 持续复提醒 + 回升恢复
@@ -849,7 +1036,8 @@ class Engine:
                         title, subtitle, body = rendered
                     else:
                         title, subtitle, body = "【电表低电量】", "", f"{label} 剩余 {shengyu:g} 度（阈值 {threshold:g} 度），请及时充值。"
-                    if self._push_tenant(svc, tenant, title, body, keys=keys, subtitle=subtitle) > 0:
+                    if self._push_tenant(svc, tenant, title, body, keys=keys, subtitle=subtitle,
+                                         event_type="low", data=_meter_vars(uid, label, shengyu, threshold)) > 0:
                         m["last_low_push"] = now
                         sent_titles.append(title)
             elif not self._within_period(m, "last_low_push", now, period_seconds):
@@ -859,7 +1047,8 @@ class Engine:
                     title, subtitle, body = rendered
                 else:
                     title, subtitle, body = "【电表低电量提醒】", "", f"{label} 仍剩 {shengyu:g} 度（阈值 {threshold:g} 度），请尽快充值。"
-                if self._push_tenant(svc, tenant, title, body, keys=keys, subtitle=subtitle) > 0:
+                if self._push_tenant(svc, tenant, title, body, keys=keys, subtitle=subtitle,
+                                     event_type="low", data=_meter_vars(uid, label, shengyu, threshold)) > 0:
                     m["last_low_push"] = now
                     sent_titles.append(title)
         elif m.get("low_active") and not is_off:
@@ -867,7 +1056,8 @@ class Engine:
             if low_alert_on and svc.get("notify_recovery", True) and shengyu > 0 and shengyu >= threshold:
                 title = "【电量恢复】"
                 body = f"{label} 剩余 {shengyu:g} 度，已高于阈值 {threshold:g} 度。"
-                if self._push_tenant(svc, tenant, title, body, keys=keys) > 0:
+                if self._push_tenant(svc, tenant, title, body, keys=keys,
+                                     event_type="recover", data=_meter_vars(uid, label, shengyu, threshold)) > 0:
                     sent_titles.append(title)
         return sent_titles
 
@@ -875,31 +1065,32 @@ class Engine:
                      title: str, body: str, keys: list[str] | None = None,
                      event_type: str = "alert", data: dict[str, Any] | None = None,
                      subtitle: str = "") -> int:
-        # 优先走统一通知中心：按租户绑定的用户投到该用户自己的 Bark 设备，实现多用户隔离
-        user_token = str(tenant.get("notify_user_token") or "")
-        if user_token and self.hub is not None:
-            try:
-                res = self.hub.dispatch(user_token, "meter", event_type, title, body,
-                                        data=data or {}, subtitle=subtitle)
-                total = int(res.get("total") or 0)
-                if total > 0:
-                    # 已找到用户设备并完成投递尝试（含全部失败 sent=0），不再降级重复推
-                    return int(res.get("sent") or 0)
-                reason = str(res.get("reason") or "")
-                if reason in ("user_disabled", "module_disabled"):
-                    log.info("用户在推送中心关闭该类通知（%s），不降级直推：%s", reason, title)
-                    return 0
-                # unknown_user / no_device：测试期平滑落到旧直推（租户自带 key + 全局兜底）
-                log.info("通知中心暂无可投设备（%s），降级租户直推：%s", reason or "empty", title)
-            except Exception:
-                log.exception("通知中心投递异常，降级 Bark 直推：%s", title)
+        """电表告警只走统一推送中心。
 
-        keys = keys if keys is not None else self.tenant_keys(svc, tenant)
-        if not keys:
-            log.info("（未配置 Bark 接收设备，仅记录告警）%s %s", title, body)
+        租户必须先在 App 里登记推送用户并绑定 Bark 设备；没有绑定时宁可
+        记录日志、返回 0，也不再回落到租户 bark_keys / 全局兜底 key。
+        keys 参数仅为兼容旧调用保留，不参与发送。
+        """
+        user_token = str(tenant.get("notify_user_token") or "")
+        if not user_token:
+            log.info("租户未绑定推送用户，电表告警不发送：%s", title)
             return 0
-        ok, _ = self.pusher(svc).push_many(keys, title, body)
-        return ok
+        if self.hub is None:
+            log.error("推送中心未装配，电表告警无法发送：%s", title)
+            return 0
+        try:
+            res = self.hub.dispatch(user_token, "meter", event_type, title, body,
+                                    data=data or {}, subtitle=subtitle)
+            total = int(res.get("total") or 0)
+            if total > 0:
+                # 已找到用户设备并完成投递尝试（含全部失败 sent=0）
+                return int(res.get("sent") or 0)
+            reason = str(res.get("reason") or "")
+            log.info("推送中心没有可投设备（%s），本次不发送：%s", reason or "empty", title)
+            return 0
+        except Exception:
+            log.exception("推送中心投递异常，本次不发送：%s", title)
+            return 0
 
     def _startup_summary(self, svc: dict[str, Any], tenant: dict[str, Any],
                         ts: dict[str, Any], threshold: float) -> None:
@@ -911,13 +1102,9 @@ class Engine:
         head = "，".join(f"{room} {s:g}度({st or '未知'})" for s, room, st in rows[:3]) or "暂无读数"
         total = len(rows)
         off_n = sum(1 for _, _, st in rows if st == "拉闸")
-        period = self.tenant_poll_interval(svc, tenant)
-        if period % 3600 == 0:
-            period_text = f"每 {period // 3600:g} 小时轮询"
-        else:
-            period_text = f"每 {period // 60:g} 分钟轮询"
+        period_text = self.tenant_poll_text(svc, tenant)
         body = f"云端值守已启动：共 {total} 块表，最低 {head}；拉闸 {off_n} 户。阈值 {threshold:g} 度，{period_text}。"
-        self._push_tenant(svc, tenant, "公寓管家电表值守", body)
+        self._push_tenant(svc, tenant, "公寓管家电表值守", body, event_type="summary")
 
     # ---- CLI 辅助 ----
     def cli_bindings(self) -> int:

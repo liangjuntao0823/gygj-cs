@@ -54,7 +54,7 @@ struct MeterSettingsDetailView: View {
             } header: {
                 Text("查询链接")
             } footer: {
-                Text("从微信复制电表缴费页链接粘贴到这里，App 会解析 openId 作为查询身份。换微信后需更换链接（openId 随微信账号变化）。链接默认仅保存在本机；若开启下方「云端轮询」，查询链接与 openId、电表清单会同步到你自己配置的服务器，用于服务器云端定时轮询（频率可在下方自行设置）；查出来的告警是否推送到手机，由设置一级菜单「云端推送」里的电表通知开关控制。")
+                Text("从微信复制电表缴费页链接粘贴到这里，App 会解析 openId 作为查询身份。换微信后需更换链接（openId 随微信账号变化）。链接默认仅保存在本机；若开启下方「云端轮询」，查询链接与 openId、电表清单会同步到你自己配置的服务器，用于服务器云端定时轮询（频率可在下方自行设置）；查出来的告警是否推送到手机，由「设置 → 远程推送」里的电表 BARK / 微信 / 企微开关控制。")
             }
 
             Section {
@@ -90,14 +90,10 @@ struct MeterSettingsDetailView: View {
                             .foregroundColor(.themeText3)
                     }
                 }
-                Toggle("低电量提醒", isOn: Binding(
-                    get: { store.settings.lowAlertEnabled },
-                    set: { store.settings.lowAlertEnabled = $0; store.saveSettings() }
-                ))
             } header: {
                 Text("预警")
             } footer: {
-                Text("刷新后剩余电量低于阈值的房号在列表标红；低电量提醒每天最多推送一次，避免骚扰。拉闸房号同样标红。")
+                Text("刷新后剩余电量低于阈值的房号在列表标红，拉闸房号同样标红。低电量/拉闸告警由服务器云端轮询按通道推送（在「设置 → 远程推送 → 电表推送」的 BARK / 微信 / 企微开关）；App 无法常驻后台，不再使用本机本地通知，避免漏报和重复弹。")
             }
 
             Section {
@@ -159,20 +155,16 @@ struct MeterSettingsDetailView: View {
 private struct MeterCloudWatchSection: View {
     @EnvironmentObject private var store: MeterStore
 
-    @State private var endpointInput = ""
-    @State private var codeInput = ""
     @State private var tip: String?
     @State private var busy = false
     @State private var tokenSaved = false
     @State private var pollTag: Int = 1          // 云端轮询间隔：1–12 小时
+    @State private var pollMode: String = "interval" // interval / fixed
+    @State private var fixedPollTime = Date()     // 每天固定轮询时间
     @State private var runningNow = false         // 「立即轮询一次」请求中
-    @State private var appearCount = 0           // 诊断：onAppear 触发次数
 
     @MainActor
     private var sync: MeterCloudSync { MeterCloudSync.shared }
-    private var codeEmpty: Bool {
-        codeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
     private var tipPositive: Bool {
         guard let t = tip else { return false }
         return t.contains("成功") || t.contains("已发送") || t.contains("已保存") || t.contains("已连接")
@@ -189,64 +181,15 @@ private struct MeterCloudWatchSection: View {
             }
             .disabled(busy || runningNow)
 
-            pollIntervalBlock
+            pollScheduleBlock
 
             VStack(alignment: .leading, spacing: 10) {
-                    Text("电表云端接入")
-                        .font(.system(size: 12))
-                        .foregroundColor(.themeText3)
-                    Text("服务器地址")
-                        .font(.system(size: 12))
-                        .foregroundColor(.themeText3)
-                    HStack(spacing: 8) {
-                        TextField("http://114.132.93.85:8082", text: $endpointInput)
-                            .keyboardType(.URL)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .font(.system(size: 13))
-                            .lineLimit(1)
-                        Button("保存") { saveEndpointOnly() }
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(.themeAccentDark)
-                    }
-                    .padding(9)
-                    .background(Color.themeBorder.opacity(0.3))
-                    .clipShape(RoundedRectangle(cornerRadius: 9))
-
-                    if tokenSaved {
-                        HStack(spacing: 6) {
-                            Label("本机已保存电表云端令牌", systemImage: "checkmark.shield.fill")
-                                .font(.system(size: 12))
-                                .foregroundColor(.themeAccentDark)
-                            Spacer()
-                            Button("清除", role: .destructive) { clearToken() }
-                                .font(.system(size: 12))
-                        }
-                    } else {
-                        VStack(alignment: .leading, spacing: 7) {
-                            TextField("首次使用填电表接入码（测试期 123456）", text: $codeInput)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .font(.system(size: 13))
-                                .padding(9)
-                                .background(Color.themeBorder.opacity(0.3))
-                                .clipShape(RoundedRectangle(cornerRadius: 9))
-                            Button {
-                                Task { await enrollOnly() }
-                            } label: {
-                                HStack(spacing: 8) {
-                                    if busy { ProgressView().controlSize(.small) }
-                                    Text("验证并保存接入码")
-                                        .font(.system(size: 13, weight: .bold))
-                                }
-                                .foregroundColor(.white)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 9)
-                                .background(codeEmpty ? Color.themeBorder : Color.themeAccentDark)
-                                .clipShape(RoundedRectangle(cornerRadius: 9))
-                            }
-                            .disabled(busy || codeEmpty)
-                        }
+                    // 服务器地址与授权码只在「设置 → 账号与服务器」维护，这里不再重复输入。
+                    if !tokenSaved {
+                        Text("尚未接入服务器：请到「设置 → 账号与服务器」填写服务器授权码完成授权，房源台账、电表值守与通知推送共用同一账号。")
+                            .font(.system(size: 11))
+                            .foregroundColor(.themeText3)
+                            .lineLimit(3)
                     }
 
                     if !store.cloudStatusText.isEmpty {
@@ -284,65 +227,73 @@ private struct MeterCloudWatchSection: View {
                     }
                 }
                 .padding(.vertical, 2)
-                // 关键修复：Form 内同 cell 多个 Button 默认走 cell 级样式，点击会被错误路由到「清除」。
-                // 用 borderless 让每个按钮只响应自身 label 范围，互不干扰。
                 .buttonStyle(.borderless)
 
-            let diag = sync.tokenDiagnostic
-            VStack(alignment: .leading, spacing: 3) {
-                Text("【测试诊断·正式版移除】onAppear=\(appearCount)次 tokenSaved=\(tokenSaved ? "T" : "F")")
-                Text("内存=\(diag.memory ? "有" : "无") 钥匙串=\(diag.keychain ? "有" : "无") 文件=\(diag.file ? "有" : "无")(exists=\(diag.fileExists)) 判定=\(diag.resolved ? "有令牌" : "无令牌")")
-                Text("路径: \(diag.filePath)")
-                    .lineLimit(2)
-            }
-            .font(.system(size: 9, design: .monospaced))
-            .foregroundColor(.red)
-            .padding(6)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.red.opacity(0.08))
-            .cornerRadius(8)
-
-            NavigationLink {
-                CloudPushSettingsView()
-            } label: {
-                Label("通知开关与 Bark 推送通道", systemImage: "bell.badge.fill")
-                    .font(.system(size: 13, weight: .semibold))
-            }
         } header: {
             Text("云端轮询（测试）")
         } footer: {
-            Text("这个开关只决定服务器要不要按间隔替你查询电表（查询链接/openId、阈值、间隔与电表清单会自动同步；开启时进电表首页自动拉取云端快照，关闭后保持纯手动刷新）。查出来的告警要不要推送到手机，由「设置 → 云端推送 → 电表推送」开关控制（需先在下方接入电表云端，并在云端推送页绑定 Bark）。长期令牌只存本机（钥匙串优先、私有目录兜底），不上云、不进备份。")
+            Text("这个开关只决定服务器要不要按间隔或每天固定时间替你查询电表（查询链接/openId、阈值、轮询方式与电表清单会自动同步；开启时进电表首页自动拉取云端快照，关闭后保持纯手动刷新）。查出来的告警要不要推送到手机，统一到「设置 → 远程推送」里控制；服务器授权统一在「设置 → 账号与服务器」里填写。")
         }
         .onAppear {
-            appearCount += 1
-            endpointInput = store.settings.cloudEndpoint
             tokenSaved = sync.hasToken
             let hours = store.settings.cloudPollMinutes / 60
             pollTag = (1...12).contains(hours) ? hours : 1
+            pollMode = store.settings.cloudPollMode
+            let t = store.settings.cloudFixedTime
+            fixedPollTime = Calendar.current.date(
+                bySettingHour: t.hour, minute: t.minute, second: 0, of: Date()) ?? Date()
         }
     }
 
     // MARK: 云端轮询间隔（租户级，随 config 下发，服务器热生效）
 
     @ViewBuilder
-    private var pollIntervalBlock: some View {
+    private var pollScheduleBlock: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("服务器轮询间隔")
+            Text("服务器轮询方式")
                 .font(.system(size: 12))
                 .foregroundColor(.themeText3)
-            Picker("服务器轮询间隔", selection: $pollTag) {
-                ForEach(1...12, id: \.self) { h in
-                    Text("\(h) 小时").tag(h)
-                }
+            Picker("服务器轮询方式", selection: $pollMode) {
+                Text("按小时间隔").tag("interval")
+                Text("每天固定时间").tag("fixed")
             }
-            .pickerStyle(.menu)
-            .font(.system(size: 13))
-            .onChange(of: pollTag) { _, tag in
-                store.settings.cloudPollMinutes = tag * 60
-                store.saveSettings()   // 防抖全量同步，pollIntervalSeconds 随 config 下发
+            .pickerStyle(.segmented)
+            .onChange(of: pollMode) { _, mode in
+                store.settings.cloudPollMode = mode
+                store.saveSettings()
             }
 
-            Text("云端轮询开启并同步后，由服务器按此频率（1–12 小时）代你查询电表平台；未开启时选择先保存在本机。它与本页上方仅在 App 打开时生效的「定时自动刷新」是两套机制。保存并同步后服务器下一轮即按新间隔调度，无需重启。")
+            if pollMode == "fixed" {
+                DatePicker("每天轮询时间",
+                           selection: $fixedPollTime,
+                           displayedComponents: .hourAndMinute)
+                    .datePickerStyle(.wheel)
+                    .labelsHidden()
+                    .frame(maxWidth: .infinity)
+                    .onChange(of: fixedPollTime) { _, date in
+                        let c = Calendar.current.dateComponents([.hour, .minute], from: date)
+                        store.settings.setCloudFixedTime(hour: c.hour ?? 8, minute: c.minute ?? 0)
+                        store.saveSettings()
+                    }
+                Text("每天 \(store.settings.cloudFixedTimeText) 轮询一次；选固定时间后不再按小时间隔轮询。")
+                    .font(.system(size: 10))
+                    .foregroundColor(.themeText3)
+                    .frame(maxWidth: .infinity, alignment: .center)
+            } else {
+                Picker("服务器轮询间隔", selection: $pollTag) {
+                    ForEach(1...12, id: \.self) { h in
+                        Text("\(h) 小时").tag(h)
+                    }
+                }
+                .pickerStyle(.menu)
+                .font(.system(size: 13))
+                .onChange(of: pollTag) { _, tag in
+                    store.settings.cloudPollMinutes = tag * 60
+                    store.saveSettings()   // 防抖全量同步，pollIntervalSeconds 随 config 下发
+                }
+            }
+
+            Text("两种方式二选一：按小时间隔会在上一轮结束后隔 N 小时再跑；固定时间则每天到点跑一次。保存并同步后服务器下一轮即按新设置调度，无需重启。")
                 .font(.system(size: 10))
                 .foregroundColor(.themeText3)
         }
@@ -368,17 +319,9 @@ private struct MeterCloudWatchSection: View {
         busy = true
         defer { busy = false }
         tip = nil
-        saveEndpointOnly(showTip: false)
 
-        if !sync.hasToken {
-            let code = codeInput.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !code.isEmpty {
-                let ok = await performEnroll()
-                if !ok { return }
-            }
-        }
         guard sync.hasToken else {
-            tip = "请先在下方「电表云端接入」填写接入码并验证成功，再开启云端轮询"
+            tip = "尚未接入服务器：请到「设置 → 账号与服务器」填写服务器授权码完成授权，再开启云端轮询"
             return
         }
         UserDefaults.standard.set(true, forKey: MeterCloudConfig.wasEnabledKey)
@@ -386,54 +329,6 @@ private struct MeterCloudWatchSection: View {
         store.saveSettings() // 落盘开关并触发防抖全量同步
         tokenSaved = true
         _ = await sync.pushConfig(store: store, enabled: true) // 立即同步一次，不必等防抖
-    }
-
-    @discardableResult
-    @MainActor
-    private func performEnroll() async -> Bool {
-        if sync.hasToken {
-            // 已有令牌绝不重复接入，从源头杜绝重复 enroll 产生重复租户
-            tokenSaved = true
-            return true
-        }
-        do {
-            _ = try await sync.enroll(store: store, code: codeInput)
-            codeInput = ""
-            tokenSaved = true
-            tip = "接入码验证成功，已连接云端"
-            return true
-        } catch {
-            tip = error.localizedDescription
-            return false
-        }
-    }
-
-    @MainActor
-    private func enrollOnly() async {
-        busy = true
-        defer { busy = false }
-        saveEndpointOnly(showTip: false)
-        if await performEnroll(), store.settings.cloudWatchEnabled {
-            _ = await sync.pushConfig(store: store, enabled: true)
-        }
-    }
-
-    @MainActor
-    private func saveEndpointOnly(showTip: Bool = true) {
-        let v = endpointInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !v.isEmpty else { return }
-        let old = store.settings.cloudEndpointRaw ?? ""
-        guard v != old else { return }
-        store.settings.cloudEndpoint = v
-        store.saveSettings() // 开关未开且未曾开启时，同步钩子不会发网络请求
-        if showTip { tip = "服务器地址已保存" }
-    }
-
-    @MainActor
-    private func clearToken() {
-        sync.clearToken()
-        tokenSaved = false
-        tip = "本机令牌已清除（服务器上已同步的配置仍保留）"
     }
 
     @MainActor
@@ -449,8 +344,8 @@ private struct MeterCloudWatchSection: View {
 
 struct NotifyHubSettingsView: View {
     @ObservedObject private var hub = NotifyHub.shared
+    @Environment(\.modelContext) private var modelContext
 
-    @State private var codeInput = ""
     @State private var usernameInput = ""
     @State private var barkInput = ""
     @State private var deviceNameInput = "我的 iPhone"
@@ -460,63 +355,59 @@ struct NotifyHubSettingsView: View {
     @State private var formTip: String?
     @State private var testTip: String?
     @State private var confirmLogout = false
+    @State private var renameDevice: NotifyHubDevice?
+    @State private var renameText = ""
+
+    private var hasServerToken: Bool {
+        !(MeterCloudSync.persistedToken() ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     private var canBind: Bool {
-        !barkInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        && !codeInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !barkInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && hasServerToken
     }
 
     var body: some View {
         Form {
-            Section {
-                HStack {
-                    Label("通道服务器", systemImage: "server.rack")
-                        .font(.system(size: 13))
-                    Spacer()
-                    Text(hub.endpoint)
-                        .font(.system(size: 11))
-                        .foregroundColor(.themeText3)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .frame(maxWidth: 175, alignment: .trailing)
-                }
-                HStack {
-                    Label("投递隔离", systemImage: "person.crop.circle.badge.checkmark")
-                        .font(.system(size: 13))
-                    Spacer()
-                    Text("仅发本账号设备")
-                        .font(.system(size: 12))
-                        .foregroundColor(.themeAccentDark)
-                }
-            } footer: {
-                Text("推送通道与电表云端轮询共用同一台服务器，地址可在「电表监控设置 → 云端轮询 → 电表云端接入」修改。通道按账号隔离：服务器只把事件发到该账号绑定的手机，将来多人使用也不会互推；各业务模块的通知开关在「设置 → 云端推送」首页。")
-            }
-
             if !hub.isBound {
                 bindSection
             } else {
                 accountSection
-                switchSection
                 devicesSection
                 testSection
-                eventsSection
             }
         }
-        .navigationTitle("云端推送通道")
+        .navigationTitle("BARK 推送设置")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
-            codeInput = hub.cachedEnrollCode()
             if usernameInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let cosName = CloudUser.username.trimmingCharacters(in: .whitespacesAndNewlines)
                 usernameInput = cosName.isEmpty ? hub.username : cosName
             }
             if hub.isBound { Task { await hub.refreshMe() } }
         }
+        .alert("重命名这台设备", isPresented: Binding(
+            get: { renameDevice != nil },
+            set: { if !$0 { renameDevice = nil } }
+        )) {
+            TextField("设备名称", text: $renameText)
+            Button("保存") {
+                if let d = renameDevice {
+                    Task { await hub.renameDevice(d, name: renameText) }
+                }
+                renameDevice = nil
+            }
+            Button("取消", role: .cancel) { renameDevice = nil }
+        } message: {
+            Text("只改这台设备在推送中心显示的名字，不影响 Bark Key 和推送。")
+        }
         .alert("退出本机通道登录？", isPresented: $confirmLogout) {
-            Button("退出", role: .destructive) { hub.logout() }
+            Button("退出", role: .destructive) {
+                hub.logout()
+                TodoReminderSync.shared.refresh(modelContext: modelContext)
+            }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("仅清除本机登录令牌与缓存，服务器上的账号和设备绑定仍保留。")
+            Text("这是“本机退出登录”，不是注销账号：只清除这台手机保存的推送登录令牌和本地缓存，服务器上的账号、设备绑定和其他手机都不受影响。换账号或借给别人登录前使用；之后要重新收推送，需要再次绑定。")
         }
     }
 
@@ -536,10 +427,6 @@ struct NotifyHubSettingsView: View {
                 .padding(8)
                 .background(Color.themeBorder.opacity(0.3))
                 .clipShape(RoundedRectangle(cornerRadius: 9))
-            TextField("接入码（测试期 123456）", text: $codeInput)
-                .textInputAutocapitalization(.never)
-                .keyboardType(.numberPad)
-                .font(.system(size: 14))
             TextField("本机名称（如：涛的 iPhone）", text: $deviceNameInput)
                 .font(.system(size: 14))
             Button {
@@ -563,13 +450,15 @@ struct NotifyHubSettingsView: View {
         } header: {
             Text("首次绑定")
         } footer: {
-            Text("先在 iPhone 的 Bark App 首页复制推送链接（形如 http://服务器地址/一串字符），整段粘贴到上面，App 会自动识别 Key。因 iOS 沙盒限制，公寓管家无法直接读取 Bark 的 Key，只需粘贴这一次。用户名用于在服务器建立独立推送档案，电表等业务事件只投到该账号名下设备；接入码测试期固定 123456，正式版可改为动态码。")
+            Text(hasServerToken
+                 ? "先在 iPhone 的 Bark App 首页复制推送链接（形如 http://服务器地址/一串字符），整段粘贴到上面，App 会自动识别 Key。因 iOS 沙盒限制，公寓管家无法直接读取 Bark 的 Key，只需粘贴这一次。用户名用于在服务器建立独立推送档案；绑定会自动使用「账号与服务器」里已保存的持久令牌，不用再填授权码。"
+                 : "请先到「设置 → 服务器配置」连接服务器；连上后这里会自动使用账号持久令牌绑定 Bark 设备，不用再填授权码。")
         }
     }
 
     @MainActor
     private func bind() async {
-        let err = await hub.register(code: codeInput, username: usernameInput,
+        let err = await hub.register(username: usernameInput,
                                      barkText: barkInput, deviceName: deviceNameInput)
         if err == nil {
             barkInput = ""
@@ -582,6 +471,7 @@ struct NotifyHubSettingsView: View {
             case .none:
                 testTip = "绑定成功，建议立即发送一条通道测试通知"
             }
+            TodoReminderSync.shared.refresh(modelContext: modelContext)
         } else {
             formTip = err
         }
@@ -618,21 +508,6 @@ struct NotifyHubSettingsView: View {
         }
     }
 
-    // MARK: 开关
-
-    private var switchSection: some View {
-        Section {
-            Toggle("启用云端推送通道（总开关）", isOn: Binding(
-                get: { hub.channelEnabled },
-                set: { on in Task { await hub.updatePrefs(channelEnabled: on) } }
-            ))
-        } header: {
-            Text("通道总开关")
-        } footer: {
-            Text("关闭后服务器不再向你的设备推送任何模块通知，也不会回退到服务器全局 Key。电表等业务模块的独立通知开关在「设置 → 云端推送」首页；后续到期提醒、收租提醒等也会加到那里。")
-        }
-    }
-
     // MARK: 设备
 
     private var devicesSection: some View {
@@ -647,6 +522,16 @@ struct NotifyHubSettingsView: View {
                     HStack {
                         Text(device.displayName)
                             .font(.system(size: 14, weight: .medium))
+                        Button {
+                            renameText = device.displayName
+                            renameDevice = device
+                        } label: {
+                            Image(systemName: "pencil")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(.themeAccentDark)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("重命名设备")
                         Spacer()
                         Text(device.keyMasked ?? "")
                             .font(.system(size: 11))
@@ -715,7 +600,7 @@ struct NotifyHubSettingsView: View {
         } header: {
             Text("我的设备")
         } footer: {
-            Text("同一账号最多绑 10 台手机，事件会发到每一台；在某台设备行左滑可删除。更换手机后在此添加新设备。")
+            Text("同一账号最多绑 10 台手机，事件会发到每一台；点设备名旁的铅笔可自定义名称，左滑可删除。名称只是给你自己辨认用，不影响推送。")
         }
     }
 
@@ -727,6 +612,7 @@ struct NotifyHubSettingsView: View {
         if err == nil {
             addBarkInput = ""
             showAddDevice = false
+            TodoReminderSync.shared.refresh(modelContext: modelContext)
         }
     }
 
@@ -760,46 +646,12 @@ struct NotifyHubSettingsView: View {
         }
     }
 
-    // MARK: 最近投递
-
-    private var eventsSection: some View {
-        Section {
-            if hub.events.isEmpty {
-                Text("暂无投递记录")
-                    .font(.system(size: 12))
-                    .foregroundColor(.themeText3)
-            }
-            ForEach(Array(hub.events.prefix(20))) { event in
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack {
-                        Text(event.title ?? "通知")
-                            .font(.system(size: 13, weight: .medium))
-                            .lineLimit(1)
-                        Spacer()
-                        Text(statusLabel(event.status))
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(statusColor(event.status))
-                    }
-                    if let body = event.body, !body.isEmpty {
-                        Text(body)
-                            .font(.system(size: 11))
-                            .foregroundColor(.secondary)
-                            .lineLimit(2)
-                    }
-                    Text("\(event.at ?? "") · \(moduleLabel(event.module)) · 成功 \(event.sent ?? 0)/\(event.total ?? 0)")
-                        .font(.system(size: 10))
-                        .foregroundColor(.themeText3)
-                }
-                .padding(.vertical, 2)
-            }
-        } header: {
-            Text("最近投递")
-        }
-    }
-
     private func moduleLabel(_ module: String?) -> String {
         switch module {
         case "meter": return "电表"
+        case "house": return "房源"
+        case "todo": return "待办"
+        case "business": return "经营"
         case "system": return "通道"
         default: return module ?? "通知"
         }
@@ -814,6 +666,8 @@ struct NotifyHubSettingsView: View {
         case "user_disabled": return "总开关关"
         case "module_disabled": return "模块关闭"
         case "pending": return "发送中"
+        case "stale": return "旧记录未回写"
+        case "wechat": return "旧记录·仅微信"
         default: return status ?? ""
         }
     }
@@ -828,101 +682,522 @@ struct NotifyHubSettingsView: View {
     }
 }
 
-// MARK: - 一级菜单「云端推送」（b206）
-// 统一通知设置首页：本页只放“收不收业务通知”的模块开关（当前仅电表推送，后续扩展到期/收租/待办）；
-// Bark 绑定、多设备、通道总开关、通道测试与最近投递记录收进二级页 NotifyHubSettingsView。
+// MARK: - 一级菜单「远程推送」（b43）
+// 统一通知设置首页：顶部总开关 + BARK/微信通道入口 + 各板块双开关（电表 / 待办 / 房源，后续扩展到期/收租）；
+// Bark 绑定、多设备、通道测试与最近投递记录收进三级页 NotifyHubSettingsView；总开关在本页顶部。
 // 注意与「电表监控设置 → 云端轮询」的分工：轮询开关决定服务器查不查电表，本页开关决定查出来的告警推不推到手机。
 
 struct CloudPushSettingsView: View {
     @ObservedObject private var hub = NotifyHub.shared
+    @Environment(\.modelContext) private var modelContext
 
     var body: some View {
         Form {
             Section {
                 Toggle(isOn: Binding(
-                    get: { hub.meterModuleEnabled },
-                    set: { on in Task { await hub.updatePrefs(meterEnabled: on) } }
+                    get: { hub.channelEnabled },
+                    set: { on in
+                        Task {
+                            await hub.updatePrefs(channelEnabled: on)
+                            await hub.fetchChannels()
+                            TodoReminderSync.shared.refresh(modelContext: modelContext)
+                            BusinessReminderSync.shared.refresh(modelContext: modelContext)
+                        }
+                    }
                 )) {
-                    Label("电表推送", systemImage: "bolt.fill")
-                        .font(.system(size: 14))
+                    Label("Bark 推送总开关", systemImage: "bell.badge.fill")
+                        .font(.system(size: 14, weight: .semibold))
                 }
-                .disabled(!hub.isBound || !hub.channelEnabled)
+                .disabled(!hub.isBound)
+                Toggle(isOn: Binding(
+                    get: { hub.wechatSettings.enabled },
+                    set: { on in
+                        var s = hub.wechatSettings
+                        s.enabled = on
+                        Task {
+                            await hub.saveWeChatSettings(s)
+                            await hub.fetchChannels()
+                        }
+                    }
+                )) {
+                    Label("微信公众号推送总开关", systemImage: "message.badge.filled.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                }
+                .disabled(!hub.isBound)
+                Toggle(isOn: Binding(
+                    get: { hub.wecomEnabled },
+                    set: { on in
+                        Task {
+                            _ = await hub.saveWeComSettings(enabled: on)
+                            await hub.fetchChannels()
+                        }
+                    }
+                )) {
+                    Label("企业微信推送总开关", systemImage: "building.2.crop.circle.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                }
+                .disabled(!hub.isBound || !hub.wecomGlobalEnabled || hub.wecomUserId.isEmpty)
             } header: {
-                Text("通知开关")
+                Text("推送总开关")
             } footer: {
-                Text(meterFooter)
+                Text(hub.isBound
+                     ? "三个总开关互相独立：Bark 关掉只停 Bark；微信总开关只控制公众号副本；企业微信不受前两个影响。通道未配置或总开关关闭时，下方板块开关会自动显示关闭且不能打开，避免误以为仍在推送。"
+                     : "先到下方「通道总览」绑定 Bark 账号，绑定后总开关才可操作。")
             }
 
             Section {
-                HStack {
-                    Label("推送通道", systemImage: "antenna.radiowaves.left.and.right")
-                        .font(.system(size: 13))
-                    Spacer()
-                    if hub.isBound {
-                        Text(channelSummary)
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack(alignment: .top, spacing: 8) {
+                        Circle()
+                            .fill(overallChannelColor)
+                            .frame(width: 9, height: 9)
+                            .padding(.top, 4)
+                        Text(hub.channelSummaryText)
+                            .font(.system(size: 13, weight: .semibold))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if !hub.channelsError.isEmpty {
+                        Text("状态读取失败：\(hub.channelsError)")
                             .font(.system(size: 11))
-                            .foregroundColor(.themeAccentDark)
-                            .lineLimit(1)
-                    } else {
-                        Text("未绑定")
-                            .font(.system(size: 12))
-                            .foregroundColor(.red)
+                            .foregroundStyle(.red)
+                    }
+                    ForEach(hub.channelWarnings, id: \.self) { warning in
+                        Text(warning)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.red)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
+                .padding(.vertical, 2)
+            } header: {
+                Text("当前状态")
+            } footer: {
+                Text("绿点＝已配置且通畅；红点＝已配置但当前不通，下面直接给失败原因；灰点＝未配置或总开关已关闭。")
+            }
+
+            Section {
                 NavigationLink {
                     NotifyHubSettingsView()
                 } label: {
-                    Label(hub.isBound ? "通道账号、设备、测试与投递记录" : "绑定 Bark 推送通道",
-                          systemImage: "bell.badge.fill")
-                        .font(.system(size: 13, weight: .semibold))
+                    HStack(spacing: 8) {
+                        Label {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("BARK 推送设置")
+                                Text(barkSummary)
+                                    .font(.caption2)
+                                    .foregroundStyle(hub.isBound ? Color.secondary : Color.red)
+                                if let reason = channelReason("bark") {
+                                    Text(reason)
+                                        .font(.caption2)
+                                        .foregroundStyle(.red)
+                                        .lineLimit(2)
+                                }
+                            }
+                        } icon: {
+                            Image(systemName: "bell.badge.fill")
+                        }
+                        Spacer(minLength: 4)
+                        channelDot("bark")
+                    }
+                }
+                NavigationLink {
+                    WeChatPushSettingsView()
+                } label: {
+                    HStack(spacing: 8) {
+                        Label {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("微信公众号推送设置")
+                                Text(wechatSummary)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                if let reason = channelReason("wechat") {
+                                    Text(reason)
+                                        .font(.caption2)
+                                        .foregroundStyle(.red)
+                                        .lineLimit(2)
+                                }
+                            }
+                        } icon: {
+                            Image(systemName: "message.badge.filled.fill")
+                        }
+                        Spacer(minLength: 4)
+                        channelDot("wechat")
+                    }
+                }
+                NavigationLink {
+                    WeComPushSettingsView()
+                } label: {
+                    HStack(spacing: 8) {
+                        Label {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("企业微信推送设置")
+                                Text(wecomSummary)
+                                    .font(.caption2)
+                                    .foregroundStyle(hub.wecomReady ? Color.secondary : Color.red)
+                                if let reason = channelReason("wecom") {
+                                    Text(reason)
+                                        .font(.caption2)
+                                        .foregroundStyle(.red)
+                                        .lineLimit(2)
+                                }
+                            }
+                        } icon: {
+                            Image(systemName: "building.2.crop.circle.fill")
+                        }
+                        Spacer(minLength: 4)
+                        channelDot("wecom")
+                    }
                 }
             } header: {
-                Text("推送通道")
+                Text("通道总览")
             } footer: {
-                Text("通道按账号隔离，事件只投到本账号绑定的手机；首次使用先进入上方绑定 Bark 首页推送链接。电表“要不要服务器轮询查询”在「电表监控设置 → 云端轮询」里控制，与本页“要不要接收通知”相互独立。后续到期、收租、待办等提醒会在本页增加独立开关。")
+                Text(channelOverviewFooter)
             }
 
             Section {
-                NavigationLink {
-                    MeterTemplateEditView(eventKey: "low", navTitle: "低电量文案")
-                } label: {
-                    Label("低电量通知文案", systemImage: "battery.25")
-                        .font(.system(size: 13))
-                }
-                NavigationLink {
-                    MeterTemplateEditView(eventKey: "off", navTitle: "拉闸文案")
-                } label: {
-                    Label("拉闸通知文案", systemImage: "power")
-                        .font(.system(size: 13))
-                }
+                moduleRow("电表推送", icon: "bolt.fill",
+                          bark: Binding(
+                            get: { barkModuleAvailable && hub.meterModuleEnabled },
+                            set: { on in Task { await hub.updatePrefs(meterEnabled: on) } }
+                          ),
+                          wechat: Binding(
+                            get: { wechatModuleAvailable && hub.meterWechatModuleEnabled },
+                            set: { on in Task { await hub.updatePrefs(meterWechatEnabled: on) } }
+                          ),
+                          wecom: Binding(
+                            get: { wecomModuleAvailable && hub.wecomModuleEnabled("meter") },
+                            set: { on in Task { _ = await hub.saveWeComSettings(modules: ["meter": on]) } }
+                          ))
+                moduleRow("待办提醒", icon: "checklist",
+                          bark: Binding(
+                            get: { barkModuleAvailable && hub.todoModuleEnabled },
+                            set: { on in
+                                Task {
+                                    await hub.updatePrefs(todoEnabled: on)
+                                    TodoReminderSync.shared.refresh(modelContext: modelContext)
+                                }
+                            }
+                          ),
+                          wechat: Binding(
+                            get: { wechatModuleAvailable && hub.todoWechatModuleEnabled },
+                            set: { on in
+                                Task {
+                                    await hub.updatePrefs(todoWechatEnabled: on)
+                                    TodoReminderSync.shared.refresh(modelContext: modelContext)
+                                }
+                            }
+                          ),
+                          wecom: Binding(
+                            get: { wecomModuleAvailable && hub.wecomModuleEnabled("todo") },
+                            set: { on in
+                                Task {
+                                    _ = await hub.saveWeComSettings(modules: ["todo": on])
+                                    TodoReminderSync.shared.refresh(modelContext: modelContext)
+                                }
+                            }
+                          ))
+                moduleRow("经营提醒", icon: "calendar.badge.clock",
+                          bark: Binding(
+                            get: { barkModuleAvailable && hub.businessModuleEnabled },
+                            set: { on in
+                                Task {
+                                    await hub.updatePrefs(businessEnabled: on)
+                                    BusinessReminderSync.shared.refresh(modelContext: modelContext)
+                                }
+                            }
+                          ),
+                          wechat: Binding(
+                            get: { wechatModuleAvailable && hub.businessWechatModuleEnabled },
+                            set: { on in
+                                Task {
+                                    await hub.updatePrefs(businessWechatEnabled: on)
+                                    BusinessReminderSync.shared.refresh(modelContext: modelContext)
+                                }
+                            }
+                          ),
+                          wecom: Binding(
+                            get: { wecomModuleAvailable && hub.wecomModuleEnabled("business") },
+                            set: { on in
+                                Task {
+                                    _ = await hub.saveWeComSettings(modules: ["business": on])
+                                    BusinessReminderSync.shared.refresh(modelContext: modelContext)
+                                }
+                            }
+                          ))
+                moduleRow("房源推送", icon: "building.2.fill",
+                          bark: Binding(
+                            get: { barkModuleAvailable && hub.houseModuleEnabled },
+                            set: { on in Task { await hub.updatePrefs(houseEnabled: on) } }
+                          ),
+                          wechat: Binding(
+                            get: { wechatModuleAvailable && hub.houseWechatModuleEnabled },
+                            set: { on in Task { await hub.updatePrefs(houseWechatEnabled: on) } }
+                          ),
+                          wecom: Binding(
+                            get: { wecomModuleAvailable && hub.wecomModuleEnabled("house") },
+                            set: { on in Task { _ = await hub.saveWeComSettings(modules: ["house": on]) } }
+                          ))
             } header: {
-                Text("自定义文案")
+                Text("板块通知开关")
             } footer: {
-                Text("自定义主标题、副标题、正文与时间显示，支持占位符，可先预览真实推送；留空字段自动回退默认文案。需先绑定推送通道。")
+                Text(moduleFooter)
             }
-            .disabled(!hub.isBound)
+
+            deliverySection
         }
-        .navigationTitle("云端推送")
+        .navigationTitle("远程推送")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
-            if hub.isBound { Task { await hub.refreshMe() } }
+            guard hub.isBound else { return }
+            Task {
+                await hub.refreshMe()
+                await hub.fetchChannels()
+                await hub.fetchWeChatSettings()
+                await hub.fetchWeComSettings()
+                TodoReminderSync.shared.refresh(modelContext: modelContext)
+                BusinessReminderSync.shared.refresh(modelContext: modelContext)
+            }
         }
     }
 
-    private var channelSummary: String {
+    /// 通道可用性只认服务端聚合状态：总开关关闭、通道未配置、或关键参数不完整时，
+    /// 板块开关强制显示关闭并禁用，避免出现“通道都关了但板块还亮着”的假象。
+    private func channelAvailable(_ key: String) -> Bool {
+        guard hub.isBound, let health = hub.channelHealth(key) else { return false }
+        return health.configured == true && health.enabled == true
+    }
+    private var barkModuleAvailable: Bool { channelAvailable("bark") }
+    private var wechatModuleAvailable: Bool { channelAvailable("wechat") }
+    private var wecomModuleAvailable: Bool { channelAvailable("wecom") }
+
+    /// b62：最近投递统一放在「远程推送」上级页，BARK/微信/企微三条通道共用。
+    private var deliverySection: some View {
+        Section {
+            if hub.events.isEmpty {
+                Text("暂无投递记录")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(Array(hub.events.prefix(20))) { event in
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .top, spacing: 6) {
+                        Text(event.title ?? "通知")
+                            .font(.system(size: 13, weight: .medium))
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Text(deliveryStatusLabel(event.status))
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(deliveryStatusColor(event.status))
+                    }
+                    if let body = event.body, !body.isEmpty {
+                        Text(body)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                    HStack(spacing: 5) {
+                        ForEach(deliveryChannels(event)) { channel in
+                            Text(channel.displayName)
+                                .font(.system(size: 9, weight: .semibold))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(channel.ok == false ? Color.red.opacity(0.12) : Color.accentColor.opacity(0.12))
+                                .foregroundStyle(channel.ok == false ? Color.red : Color.accentColor)
+                                .clipShape(Capsule())
+                        }
+                        Text("·")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.secondary)
+                        Text("\(event.at ?? "") · \(moduleLabel(event.module))")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    if let failed = event.channels?.first(where: { $0.ok == false && !($0.error ?? "").isEmpty }),
+                       let reason = failed.error, !reason.isEmpty {
+                        Text("\(failed.displayName)失败：\(reason)")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.red)
+                            .lineLimit(2)
+                    }
+                }
+                .padding(.vertical, 3)
+            }
+        } header: {
+            Text("最近投递")
+        } footer: {
+            Text("三条通道共用一个投递记录；左侧胶囊是来源通道，右侧是整体送达状态。旧记录没有通道字段时按历史状态推断，显示“未知通道”。")
+        }
+    }
+
+    private func deliveryChannels(_ event: NotifyHubEvent) -> [NotifyHubEventChannel] {
+        if let channels = event.channels, !channels.isEmpty { return channels }
+        if event.status == "wechat" {
+            return [NotifyHubEventChannel(key: "wechat", name: "微信公众号", ok: true,
+                                          status: "sent", error: nil, sent: nil, total: nil)]
+        }
+        if event.status == "wecom" {
+            return [NotifyHubEventChannel(key: "wecom", name: "企业微信", ok: true,
+                                          status: "sent", error: nil, sent: nil, total: nil)]
+        }
+        if (event.total ?? 0) > 0 {
+            return [NotifyHubEventChannel(key: "bark", name: "BARK", ok: event.status == "sent",
+                                          status: event.status, error: nil,
+                                          sent: event.sent, total: event.total)]
+        }
+        return [NotifyHubEventChannel(key: "unknown", name: "未知通道", ok: nil,
+                                      status: event.status, error: nil, sent: nil, total: nil)]
+    }
+
+    private func deliveryStatusLabel(_ status: String?) -> String {
+        switch status {
+        case "sent": return "已送达"
+        case "partial": return "部分送达"
+        case "failed": return "发送失败"
+        case "no_device": return "无设备"
+        case "user_disabled": return "总开关关"
+        case "module_disabled": return "模块关闭"
+        case "pending": return "发送中"
+        case "stale": return "旧记录未回写"
+        case "wechat": return "仅微信"
+        case "wecom": return "仅企微"
+        default: return status ?? ""
+        }
+    }
+
+    private func deliveryStatusColor(_ status: String?) -> Color {
+        switch status {
+        case "sent": return .themeAccentDark
+        case "partial": return .orange
+        case "failed": return .red
+        default: return .themeText3
+        }
+    }
+
+    private func moduleLabel(_ module: String?) -> String {
+        switch module {
+        case "meter": return "电表"
+        case "house": return "房源"
+        case "todo": return "待办"
+        case "business": return "经营"
+        case "system": return "通道"
+        default: return module ?? "通知"
+        }
+    }
+
+    /// 每个板块两行：上行标题，下行三等分开关。标准开关尺寸，避免标题被挤掉、开关互相压住。
+    private func moduleRow(_ title: String, icon: String,
+                           bark: Binding<Bool>, wechat: Binding<Bool>, wecom: Binding<Bool>) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 7) {
+                Image(systemName: icon)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Color.themeAccent)
+                    .frame(width: 18)
+                Text(title)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+            }
+            HStack(spacing: 0) {
+                channelToggle("BARK", isOn: bark, enabled: barkModuleAvailable)
+                channelToggle("微信副本", isOn: wechat, enabled: wechatModuleAvailable)
+                channelToggle("企微", isOn: wecom, enabled: wecomModuleAvailable)
+            }
+        }
+        .padding(.vertical, 5)
+    }
+
+    private func channelToggle(_ label: String, isOn: Binding<Bool>, enabled: Bool) -> some View {
+        VStack(spacing: 3) {
+            Toggle("", isOn: isOn)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .disabled(!enabled)
+                .accessibilityLabel("\(label)推送")
+            Text(label)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(enabled ? Color.secondary : Color.secondary.opacity(0.45))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func channelDot(_ key: String) -> some View {
+        let state = hub.channelHealth(key)?.state
+        let color: Color = state == "green" ? .green : (state == "red" ? .red : .gray)
+        return Circle()
+            .fill(color)
+            .frame(width: 9, height: 9)
+            .accessibilityLabel(state == "green" ? "通畅" : (state == "red" ? "不通" : "未配置或已关闭"))
+    }
+
+    private func channelReason(_ key: String) -> String? {
+        guard let health = hub.channelHealth(key), health.isRed,
+              let reason = health.reason?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !reason.isEmpty else { return nil }
+        return reason
+    }
+
+    private var overallChannelColor: Color {
+        if hub.channels.contains(where: { $0.isGreen }) { return .green }
+        if hub.channels.contains(where: { $0.isRed }) { return .red }
+        return .gray
+    }
+
+    private var barkSummary: String {
+        guard hub.isBound else { return "未绑定 · 点此绑定 Bark 账号" }
         let name = hub.username.isEmpty ? "已绑定" : hub.username
-        let state = hub.channelEnabled ? "总开关开" : "总开关关"
-        return "\(name) · \(hub.devices.count) 台设备 · \(state)"
+        return "\(name) · \(hub.devices.count) 台设备 · \(hub.channelEnabled ? "总开关开" : "总开关关")"
     }
 
-    private var meterFooter: String {
+    private var wechatSummary: String {
+        guard hub.isBound else { return "未绑定服务器，绑定后可配置" }
+        let s = hub.wechatSettings
+        if !s.enabled { return "未开启 · 点此配置" }
+        let count = [s.serverChan.enabled, s.pushPlus.enabled,
+                     s.wxPusher.enabled, s.miao.enabled].filter { $0 }.count
+        return count == 0 ? "已开启 · 尚未选渠道" : "已开启 · \(count) 个渠道"
+    }
+
+    private var wecomSummary: String {
+        guard hub.isBound else { return "未绑定服务器，绑定后可配置" }
+        if !hub.wecomGlobalEnabled { return "后台通道未开启" }
+        if !hub.wecomEnabled { return "未开启 · 点此接入" }
+        if hub.wecomUserId.isEmpty { return "已开启 · 还没填 UserID" }
+        return "已接入 · \(hub.wecomUserId)"
+    }
+
+    private var channelOverviewFooter: String {
+        var text = "绿点＝已配置且通畅；红点＝已配置但当前不通，行内会直接显示原因；灰点＝未配置或总开关已关闭。"
         if !hub.isBound {
-            return "请先在下方「推送通道」绑定 Bark，绑定成功后才能接收电表告警。"
+            text = "尚未绑定服务器推送账号；绑定后这里会显示三个通道的实时状态灯。" + "\n" + text
         }
+        if !hub.channelWarnings.isEmpty {
+            text += "\n当前失败原因已在上方「当前状态」逐条列出。"
+        }
+        return text + "\nBARK 和企业微信都是主通道，任一配置通畅即可接收；微信公众号是独立副本通道。三者各自开关打开就接收，不依赖其他通道是否开启；关掉就停止。"
+    }
+
+    private var moduleFooter: String {
+        if !hub.isBound {
+            return "请先绑定 BARK 推送通道；微信公众号和企微也都使用同一个服务器账号。"
+        }
+        var text = "每行下方三个开关互相独立：BARK 和企业微信都是主通道，任一通畅即可；微信公众号是独立副本。各自开关打开就接收，不依赖其他通道是否开启；关掉就停止。"
         if !hub.channelEnabled {
-            return "推送通道总开关已关闭；请先到下方「通道账号、设备、测试与投递记录」打开总开关，再设置电表推送。"
+            text += "\nBark 总开关已关闭，BARK 列暂不可操作；企业微信主通道和微信公众号副本仍按各自开关独立工作。"
         }
-        return "控制服务器云端轮询产生的低电量、拉闸、值守告警是否推送到本账号设备。关闭后服务器仍会按「电表监控设置 → 云端轮询」的开关与间隔查询并更新云端快照，但不发通知；重新打开即恢复推送。"
+        if !hub.wechatSettings.enabled {
+            text += "\n微信公众号总开关当前未开启，微信列即使打开也不会实际发送，先点「微信公众号推送设置」启用并选择渠道。"
+        }
+        if !hub.wecomReady {
+            text += "\n企业微信还没接入或后台未开启，企微列暂不可操作，先点「企业微信推送设置」填 UserID 并启用。"
+        }
+        text += "\n通道总开关关闭或通道未配置时，对应列的板块开关会自动显示关闭且不能打开；恢复通道后按原板块设置继续。"
+        text += "\n电表“服务器要不要轮询查询”仍在「电表监控设置 → 云端轮询」，与本页通知开关相互独立。"
+        return text
     }
 }
 

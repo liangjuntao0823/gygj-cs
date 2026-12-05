@@ -698,6 +698,282 @@ struct TerminationFormView: View {
 }
 
 // MARK: - 房源详情（收租/水电）
+/// b42：续租表单与「新增收租」保持同一套完整字段，不再固定“到期日+1天、默认加一年”。
+/// 上一段租期折进 renewalRecords；当前 Property 更新为续租后的租期、金额、预存、水电周期与底数。
+/// 旧月份收租记录不删不改，只按新租期补齐缺少的月份与水电结算点。
+struct LeaseRenewalSheet: View {
+    let property: Property
+    @Environment(\.modelContext) private var modelContext
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var startDate: Date
+    @State private var endDate: Date
+    @State private var rentText: String
+    @State private var depositText: String
+    @State private var prepaymentText: String
+    @State private var dueDay: Int
+    @State private var leaseDuration: String
+    @State private var firstRentYear: Int
+    @State private var firstRentMonth: Int
+    @State private var landlord: String
+    @State private var unitType: String
+    @State private var propertyType: String
+    @State private var waterMeterText: String
+    @State private var electricMeterText: String
+    @State private var utilityFrequency: String
+    @State private var note: String = ""
+
+    private let unitTypes = ["单间上层","单间下层","独立厨房上层","独立厨房下层","复式","复式独立厨房","中空复式","平层","双钥匙一套","三房"]
+    private let types = ["管理","包租","托管"]
+
+    private let df: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "yyyy.M.d"; return f
+    }()
+
+    init(property: Property) {
+        self.property = property
+        let f = DateFormatter(); f.dateFormat = "yyyy.M.d"
+        let oldEnd = f.date(from: property.leaseEnd) ?? Date()
+        let start = Calendar.current.date(byAdding: .day, value: 1, to: oldEnd) ?? Date()
+        let end = Calendar.current.date(byAdding: .year, value: 1, to: start) ?? start
+        let cal = Calendar.current
+        // 默认按日期给出租期文案；用户可改日期或直接改租期，保存时取两者更长的月份数。
+        let s = cal.date(from: cal.dateComponents([.year, .month], from: start)) ?? start
+        let e = cal.date(from: cal.dateComponents([.year, .month], from: end)) ?? end
+        let months = max(1, cal.dateComponents([.month], from: s, to: e).month ?? 0)
+        _startDate = State(initialValue: start)
+        _endDate = State(initialValue: end)
+        _rentText = State(initialValue: String(Int(property.rent)))
+        _depositText = State(initialValue: String(Int(property.deposit)))
+        _prepaymentText = State(initialValue: property.prepayment > 0 ? String(Int(property.prepayment)) : "")
+        _dueDay = State(initialValue: property.rentDueDay)
+        _leaseDuration = State(initialValue: LeaseRenewalSheet.durationText(for: months))
+        // 续租的“首次交租年月”默认是新租期起租月，而不是上一段的第一期。
+        _firstRentYear = State(initialValue: cal.component(.year, from: start))
+        _firstRentMonth = State(initialValue: cal.component(.month, from: start))
+        _landlord = State(initialValue: property.landlord)
+        _unitType = State(initialValue: property.unitType)
+        _propertyType = State(initialValue: property.propertyType)
+        _waterMeterText = State(initialValue: property.waterMeterBase > 0 ? String(property.waterMeterBase) : "")
+        _electricMeterText = State(initialValue: property.electricMeterBase > 0 ? String(property.electricMeterBase) : "")
+        _utilityFrequency = State(initialValue: property.utilitySettlementFrequency)
+        _note = State(initialValue: property.notes)
+    }
+
+    private static func durationText(for months: Int) -> String {
+        if months >= 12 {
+            let y = Double(months) / 12.0
+            return y.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(y))年" : String(format: "%.1f年", y)
+        }
+        return "\(months)个月"
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("基本信息") {
+                    LabeledContent("房号", value: property.roomNumber + "（续租不换房）")
+                    TextRow(label: "房东", text: $landlord)
+                    Picker("户型", selection: $unitType) {
+                        Text("请选择").tag("")
+                        ForEach(unitTypes, id: \.self) { Text($0).tag($0) }
+                    }
+                    Picker("房源类型", selection: $propertyType) {
+                        ForEach(types, id: \.self) { Text($0).tag($0) }
+                    }
+                }
+                Section("续租后的当前租期") {
+                    WheelDateField(label: "起租日", date: $startDate)
+                    WheelDateField(label: "到期日", date: $endDate)
+                    TextRow(label: "租期", text: $leaseDuration)
+                    WheelYearMonthField(label: "首次交租年月", year: $firstRentYear, month: $firstRentMonth)
+                    Picker("交租日", selection: $dueDay) {
+                        ForEach(1...31, id: \.self) { day in Text("每月\(day)号").tag(day) }
+                    }
+                }
+                Section("金额") {
+                    AmountField(label: "月租金", text: $rentText)
+                    AmountField(label: "押金", text: $depositText)
+                    AmountField(label: "预存", text: $prepaymentText)
+                }
+                Section("水电结算周期") {
+                    Picker("周期", selection: $utilityFrequency) {
+                        Text("按月").tag("monthly"); Text("按季").tag("quarterly")
+                    }.pickerStyle(.segmented)
+                }
+                Section("水电底数（整数）") {
+                    HStack { Text("水表底数"); Spacer()
+                        TextField("请输入", text: $waterMeterText)
+                            .keyboardType(.numberPad).multilineTextAlignment(.trailing).frame(width: 120)
+                    }
+                    HStack { Text("电表底数"); Spacer()
+                        TextField("请输入", text: $electricMeterText)
+                            .keyboardType(.numberPad).multilineTextAlignment(.trailing).frame(width: 120)
+                    }
+                }
+                Section("备注") {
+                    TextField("备注", text: $note, axis: .vertical)
+                }
+                Section {
+                    Text("保存后：上一段租期自动折叠到详情页「历史租期」；旧月份收租记录不删不改，新租期缺少的月份按「首次交租年月 + 租期」补齐；水电按新周期补结算点，旧的结算记录保留。")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                }
+            }
+            .navigationTitle("续租")
+            .navigationBarTitleDisplayMode(.inline)
+            .onChange(of: startDate) { _, _ in syncDurationWithDates() }
+            .onChange(of: endDate) { _, _ in syncDurationWithDates() }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存续租") { save() }
+                        .disabled(roomInvalid || endDate <= startDate)
+                }
+            }
+        }
+    }
+
+    private var roomInvalid: Bool {
+        property.roomNumber.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func syncDurationWithDates() {
+        let months = leaseMonths(from: startDate, to: endDate)
+        leaseDuration = LeaseRenewalSheet.durationText(for: months)
+    }
+
+    private func leaseMonths(from start: Date, to end: Date) -> Int {
+        let cal = Calendar.current
+        let s = cal.date(from: cal.dateComponents([.year, .month], from: start)) ?? start
+        let e = cal.date(from: cal.dateComponents([.year, .month], from: end)) ?? end
+        return max(1, cal.dateComponents([.month], from: s, to: e).month ?? 0)
+    }
+
+    private func durationText(_ months: Int) -> String {
+        LeaseRenewalSheet.durationText(for: months)
+    }
+
+    private func save() {
+        let cal = Calendar.current
+        let months = max(leaseMonths(from: startDate, to: endDate),
+                         parseLeaseDurationToMonths(leaseDuration))
+        let newRent = Double(rentText) ?? property.rent
+        let newDeposit = Double(depositText) ?? property.deposit
+        let newPrepayment = Double(prepaymentText) ?? property.prepayment
+
+        // 首次续租把原始租期折进历史；之后每次续租把上一次当前租期折进历史。
+        var history = property.renewalRecords
+        let last = history.last
+        let alreadyFolded = last?.leaseStart == property.leaseStart && last?.leaseEnd == property.leaseEnd
+        if !alreadyFolded, !property.leaseStart.isEmpty {
+            history.append(LeaseRenewalRecord(
+                leaseStart: property.leaseStart, leaseEnd: property.leaseEnd,
+                rent: property.rent, deposit: property.deposit,
+                leaseDuration: property.leaseDuration, rentDueDay: property.rentDueDay,
+                note: history.isEmpty ? "原始租期" : (last?.note.isEmpty == false ? "上次续租" : "续租")
+            ))
+        }
+        property.renewalRecords = history
+
+        property.leaseStart = df.string(from: startDate)
+        property.leaseEnd = df.string(from: endDate)
+        property.leaseDuration = leaseDuration
+        property.rent = newRent
+        property.deposit = newDeposit
+        property.prepayment = newPrepayment
+        property.rentDueDay = dueDay
+        property.landlord = landlord.trimmingCharacters(in: .whitespacesAndNewlines)
+        property.unitType = unitType
+        property.propertyType = propertyType
+        property.waterMeterBase = Int(waterMeterText) ?? property.waterMeterBase
+        property.electricMeterBase = Int(electricMeterText) ?? property.electricMeterBase
+        property.utilitySettlementFrequency = utilityFrequency
+        property.notes = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        property.isTerminated = false
+        property.terminationDate = nil
+        property.terminationReason = ""
+
+        // 补新租期缺少的月份；已在旧租期收过的月份保留不动。
+        let amount = newRent + newPrepayment
+        var y = firstRentYear
+        var m = firstRentMonth
+        var byMonth: [String: RentMonthRecord] = [:]
+        for r in property.monthlyRentRecords { byMonth["\(r.year)-\(r.month)"] = r }
+        for _ in 0..<months {
+            let key = "\(y)-\(m)"
+            if let old = byMonth[key] {
+                if !old.isPaid { old.amount = amount }
+            } else {
+                let rec = RentMonthRecord(year: y, month: m, amount: amount, isPaid: false)
+                modelContext.insert(rec)
+                property.monthlyRentRecords.append(rec)
+                byMonth[key] = rec
+            }
+            m += 1
+            if m > 12 { m = 1; y += 1 }
+        }
+
+        appendUtilityPlanIfNeeded(months: months)
+        try? modelContext.save()
+        BackupLogStore.log(category: "收租", action: "续租", result: "成功",
+                           detail: "房号 \(property.roomNumber)；新租期 \(property.leaseStart) 至 \(property.leaseEnd)，\(leaseDuration)，月租 \(Int(property.rent))")
+        dismiss()
+    }
+
+    /// 续租只补水电结算点，不删除上一段已结算/未结算记录。
+    private func appendUtilityPlanIfNeeded(months: Int) {
+        let cal = Calendar.current
+        guard months > 0 else { return }
+        var comps = DateComponents()
+        comps.year = firstRentYear
+        comps.month = firstRentMonth
+        comps.day = min(max(property.rentDueDay, 1), 28)
+        guard let first = cal.date(from: comps) else { return }
+        let step = utilityFrequency == "monthly" ? 1 : 3
+        var date = cal.date(byAdding: .month, value: step, to: first) ?? first
+        var keys = Set(property.utilitySettlementRecords.compactMap { rec -> String? in
+            guard let d = rec.dueDate else { return nil }
+            return Self.dayKey(d)
+        })
+        let end = df.date(from: property.leaseEnd) ?? date
+        while date < end {
+            let key = Self.dayKey(date)
+            if keys.insert(key).inserted {
+                let y = cal.component(.year, from: date)
+                let m = cal.component(.month, from: date)
+                let period = utilityFrequency == "monthly" ? m : ((m - 1) / 3 + 1)
+                let rec = UtilitySettlementRecord(year: y, period: period,
+                                                  frequency: utilityFrequency,
+                                                  electricAmount: 0, waterAmount: 0,
+                                                  balance: 0, isSettled: false,
+                                                  statement: "", settledAt: nil, dueDate: date)
+                modelContext.insert(rec)
+                property.utilitySettlementRecords.append(rec)
+            }
+            date = cal.date(byAdding: .month, value: step, to: date) ?? end
+        }
+        // 与「新增收租」一致：到期日当天也保留一个结算点（没有才补）。
+        let endKey = Self.dayKey(end)
+        if end >= first, keys.insert(endKey).inserted {
+            let y = cal.component(.year, from: end)
+            let m = cal.component(.month, from: end)
+            let period = utilityFrequency == "monthly" ? m : ((m - 1) / 3 + 1)
+            let rec = UtilitySettlementRecord(year: y, period: period,
+                                              frequency: utilityFrequency,
+                                              electricAmount: 0, waterAmount: 0,
+                                              balance: 0, isSettled: false,
+                                              statement: "", settledAt: nil, dueDate: end)
+            modelContext.insert(rec)
+            property.utilitySettlementRecords.append(rec)
+        }
+    }
+
+    private static func dayKey(_ date: Date) -> String {
+        let f = DateFormatter(); f.dateFormat = "yyyyMMdd"; return f.string(from: date)
+    }
+}
+
 struct PropertyDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
@@ -729,6 +1005,8 @@ struct PropertyDetailView: View {
     // 所以行只认这份值快照，真正写库时再按 id 去当前记录里查，查不到就跳过。
     @State private var rentRows: [RentMonthRowData] = []
     @State private var pendingUncheckRow: RentMonthRowData?
+    @State private var showRenewalSheet = false
+    @State private var showOldLeases = false
 
     private func rebuildRentCache() {
         let sorted = property.monthlyRentRecords.sorted {
@@ -829,6 +1107,37 @@ struct PropertyDetailView: View {
                         LabeledContent("联系电话", value: property.terminationPhone.isEmpty ? "未填写" : property.terminationPhone)
                     }
                 }
+                if !property.renewalRecords.isEmpty {
+                    Section {
+                        DisclosureGroup(isExpanded: $showOldLeases) {
+                            ForEach(property.renewalRecords) { old in
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("\(old.leaseStart) 至 \(old.leaseEnd)")
+                                        .font(.system(size: 13, weight: .semibold))
+                                    Text("月租 ¥\(Int(old.rent)) · 押金 ¥\(Int(old.deposit)) · 交租日 \(old.rentDueDay)号\(old.note.isEmpty ? "" : " · \(old.note)")")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(.themeText3)
+                                }
+                            }
+                        } label: {
+                            Label("历史租期（续租前，共 \(property.renewalRecords.count) 段）", systemImage: "clock.arrow.circlepath")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                    } footer: {
+                        Text("默认折叠；展开可查看续租前的每一段租期，当前生效租期仍显示在下方「房源信息」。")
+                    }
+                } else {
+                    Section {
+                        HStack {
+                            Label("续租", systemImage: "arrow.triangle.2.circlepath")
+                            Spacer()
+                            Button("追加续租") { showRenewalSheet = true }
+                                .font(.system(size: 13, weight: .semibold))
+                        }
+                    } footer: {
+                        Text("续租在原卡片上追加：上一段租期自动折叠到顶部，旧收租记录不动，新租期缺少的月份自动补齐。")
+                    }
+                }
                 Section("房源信息") {
                     LabeledContent("房号", value: property.roomNumber)
                     LabeledContent("房东", value: property.landlord)
@@ -908,7 +1217,12 @@ struct PropertyDetailView: View {
                 ToolbarItem(placement: .navigationBarLeading) {
                     HStack { Menu { Button("分享完整表单"){generateShareImage()}; Button("分享收租账单"){showBillMonths=true} } label:{Image(systemName:"ellipsis.circle").foregroundColor(.themeAccent)}; Button { showUtilitySheet=true } label:{Image(systemName:"bolt.fill").foregroundColor(.themeAmber)} }
                 }
-                ToolbarItem(placement: .confirmationAction) { Button("编辑") { if property.isTerminated { showTerminationForm = true } else { showEditProperty = true } }.foregroundColor(.themeAccent) }
+                ToolbarItem(placement: .confirmationAction) {
+                    HStack(spacing: 14) {
+                        Button("续租") { showRenewalSheet = true }.foregroundColor(.themeAccent)
+                        Button("编辑") { if property.isTerminated { showTerminationForm = true } else { showEditProperty = true } }.foregroundColor(.themeAccent)
+                    }
+                }
             }
                         .sheet(isPresented: $showShareSheet) { if let image = shareImage { StableShareView(image: image, onComplete: { showShareSheet = false }) } }
             .sheet(isPresented:$showUtilitySheet){UtilityView(presetProperty:property, onWriteSuccess:{ dataRefreshID = UUID() })}
@@ -917,6 +1231,7 @@ struct PropertyDetailView: View {
             .sheet(item:$extraFormToken){_ in BillExtraForm(items:$extraItems,name:$extraName,amount:$extraAmount){extraFormToken=nil;DispatchQueue.main.asyncAfter(deadline:.now()+0.2){if let r=pendingBill{makeBill(r)}}}}
             .sheet(isPresented:$showEditProperty){AddPropertyView(property:property)}
             .sheet(isPresented:$showRentPlanEditor){RentPlanEditorView(property:property)}
+            .sheet(isPresented:$showRenewalSheet){LeaseRenewalSheet(property:property)}
             .sheet(isPresented:$showUtilityPlanEditor){UtilityPlanEditorView(property:property)}
             .sheet(isPresented: $showTerminationForm) {
                 TerminationFormView(property: property) {

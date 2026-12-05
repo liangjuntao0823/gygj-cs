@@ -68,10 +68,42 @@ enum MediaStore {
     }
 
     /// 某套房源对应的媒体目录（Documents/media/<房号>/）
-    static func houseDirectory(roomKey: String) -> URL {
+    /// - Parameter createIfNeeded: 读路径传 false，避免删除房源后界面再读一次缩略图又把空目录建回来。
+    static func houseDirectory(roomKey: String, createIfNeeded: Bool = true) -> URL {
         let dir = mediaDirectory().appendingPathComponent(roomKey, isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if createIfNeeded {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
         return dir
+    }
+
+    /// b80：一次目录枚举拿到「房号 → 文件数」。
+    /// 手动刷新/深度核对有几百套房，逐套 existingFileNames() 会列三次目录；
+    /// 这里只做一次 IO，数量一致的房直接跳过细查。
+    static func fileCountsByRoom() -> [String: Int] {
+        let fm = FileManager.default
+        var counts: [String: Int] = [:]
+        var roots = [mediaDirectory(), legacyMediaDirectory]
+        if let shared = sharedMediaDirectory { roots.append(shared) }
+        var seen = Set<String>()
+        for root in roots {
+            let rootPath = root.standardizedFileURL.path
+            guard seen.insert(rootPath).inserted else { continue }
+            guard let e = fm.enumerator(at: root,
+                                        includingPropertiesForKeys: [.isRegularFileKey],
+                                        options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
+            for case let url as URL in e {
+                guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey]),
+                      values.isRegularFile == true else { continue }
+                // 只认「<媒体根>/<房号>/<文件>」这一层，避免把子目录里的东西算进来。
+                let parent = url.deletingLastPathComponent().standardizedFileURL
+                guard parent.deletingLastPathComponent().path == rootPath else { continue }
+                let room = parent.lastPathComponent
+                guard !room.isEmpty else { continue }
+                counts[room, default: 0] += 1
+            }
+        }
+        return counts
     }
 
     /// v1.41：8 位短唯一 ID（UUID 前缀），保证每次新增文件的云端对象名不同，同步时可区分新旧
@@ -113,7 +145,7 @@ enum MediaStore {
 
     /// 获取文件完整路径；优先按新目录读取，兼容旧版目录结构（备份/Media/<房号>/）与旧版平铺目录（备份/Media/<文件名>）
     static func url(for fileName: String, roomKey: String) -> URL {
-        let newURL = houseDirectory(roomKey: roomKey).appendingPathComponent(fileName)
+        let newURL = houseDirectory(roomKey: roomKey, createIfNeeded: false).appendingPathComponent(fileName)
         if FileManager.default.fileExists(atPath: newURL.path) {
             return newURL
         }
@@ -132,7 +164,7 @@ enum MediaStore {
         let ext = (fileName as NSString).pathExtension.lowercased()
         if ext == "mov" || ext == "mp4" {
             let swapped = ((fileName as NSString).deletingPathExtension) + (ext == "mov" ? ".mp4" : ".mov")
-            let swappedNew = houseDirectory(roomKey: roomKey).appendingPathComponent(swapped)
+            let swappedNew = houseDirectory(roomKey: roomKey, createIfNeeded: false).appendingPathComponent(swapped)
             if FileManager.default.fileExists(atPath: swappedNew.path) {
                 return swappedNew
             }
@@ -154,7 +186,7 @@ enum MediaStore {
     /// 防御：fileName 为空时绝不执行——否则 appendingPathComponent("") 会指向目录本身，removeItem 会误删整个房号目录
     static func delete(fileName: String, roomKey: String) {
         guard !fileName.isEmpty else { return }
-        let newURL = houseDirectory(roomKey: roomKey).appendingPathComponent(fileName)
+        let newURL = houseDirectory(roomKey: roomKey, createIfNeeded: false).appendingPathComponent(fileName)
         try? FileManager.default.removeItem(at: newURL)
         // v1.40：旧目录结构与平铺路径一并清理
         let legacyHouseURL = legacyMediaDirectory.appendingPathComponent(roomKey, isDirectory: true).appendingPathComponent(fileName)
@@ -167,6 +199,31 @@ enum MediaStore {
         }
     }
 
+    /// 清理房号目录中「磁盘有、但当前记录已不再引用」的媒体文件。
+    /// 只用于服务器已确认的房源（cloudStatus == .both 且无待上传队列），
+    /// 避免把刚拍、还没上传的本地素材误删；账本/系统文件永远保留。
+    static func pruneMediaFiles(roomKey: String, keeping: Set<String>) {
+        guard !roomKey.isEmpty else { return }
+        let keep = Set(keeping.map { MediaNaming.canonicalKey($0) })
+        var dirs: [URL] = [houseDirectory(roomKey: roomKey, createIfNeeded: false)]
+        dirs.append(legacyMediaDirectory.appendingPathComponent(roomKey, isDirectory: true))
+        if let shared = sharedMediaDirectory {
+            dirs.append(shared.appendingPathComponent(roomKey, isDirectory: true))
+        }
+        let skip: (String) -> Bool = {
+            $0 == "info.json" || $0 == "ledger.json" || $0 == "ledger.pending.json"
+                || $0 == ".DS_Store" || $0.hasSuffix(".part")
+        }
+        for dir in dirs {
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+            for name in names where !skip(name) {
+                if !keep.contains(MediaNaming.canonicalKey(name)) {
+                    delete(fileName: name, roomKey: roomKey)
+                }
+            }
+        }
+    }
+
     /// 删除房源关联的全部媒体文件
     static func deleteAll(files: [String], roomKey: String) {
         for fileName in files {
@@ -174,13 +231,17 @@ enum MediaStore {
         }
     }
 
-    /// v1.35：删除整套房源的全部本地文件——整个房号目录 + 旧版平铺文件 + 分享缓存一并清除
+    /// v1.35：删除整套房源的全部本地文件——整个房号目录 + 旧版目录 + 分享缓存一并清除
     /// （删除房源时调用，保证磁盘不留任何残留）
     static func deleteHouseDirectory(roomKey: String) {
         guard !roomKey.isEmpty else { return }
-        // 1) 删除 Documents/备份/Media/<房号>/ 整个目录
+        // 1) 删除 Documents/media/<房号>/ 整个目录
         let dir = mediaDirectory().appendingPathComponent(roomKey, isDirectory: true)
         try? FileManager.default.removeItem(at: dir)
+        // v1.40 兼容：旧版 Documents/备份/Media/<房号>/ 也一起删；此前只删了新目录，
+        // 升级前的旧空目录会一直留在「文件」里。
+        let legacyDir = legacyMediaDirectory.appendingPathComponent(roomKey, isDirectory: true)
+        try? FileManager.default.removeItem(at: legacyDir)
         // v2.68：共享容器里该房号目录一并删除
         if let sharedDir = sharedMediaDirectory?.appendingPathComponent(roomKey, isDirectory: true) {
             try? FileManager.default.removeItem(at: sharedDir)
@@ -191,12 +252,55 @@ enum MediaStore {
             let cache = cacheDir.appendingPathComponent(roomKey + suffix)
             try? FileManager.default.removeItem(at: cache)
         }
+        // v2.70：删除动作完成后界面可能还会重绘缩略图；读路径已经改成不建目录，
+        // 这里再延迟兜底扫一次，确保旧版本留下的空房号目录也能被清掉。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+            removeEmptyHouseDirectory(roomKey: roomKey)
+        }
+    }
+
+    /// 删除某房号目录，但只在它确实为空时删除；不碰有内容的目录。
+    static func removeEmptyHouseDirectory(roomKey: String) {
+        guard !roomKey.isEmpty else { return }
+        let fm = FileManager.default
+        var roots = [mediaDirectory(), legacyMediaDirectory]
+        if let shared = sharedMediaDirectory { roots.append(shared) }
+        for root in roots {
+            let dir = root.appendingPathComponent(roomKey, isDirectory: true)
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else { continue }
+            let contents = (try? fm.contentsOfDirectory(atPath: dir.path)) ?? []
+            let meaningful = contents.filter { $0 != ".DS_Store" }
+            if meaningful.isEmpty {
+                try? fm.removeItem(at: dir)
+            }
+        }
+    }
+
+    /// 启动时清理历史版本遗留的空房号目录（只删空目录，不动任何媒体文件）
+    static func cleanupEmptyHouseDirectories() {
+        let fm = FileManager.default
+        var roots = [mediaDirectory(), legacyMediaDirectory]
+        if let shared = sharedMediaDirectory { roots.append(shared) }
+        for root in roots {
+            guard let names = try? fm.contentsOfDirectory(atPath: root.path) else { continue }
+            for name in names where !name.hasPrefix(".") && name != "__MACOSX" {
+                let dir = root.appendingPathComponent(name, isDirectory: true)
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: dir.path, isDirectory: &isDir), isDir.boolValue else { continue }
+                let contents = (try? fm.contentsOfDirectory(atPath: dir.path)) ?? []
+                let meaningful = contents.filter { $0 != ".DS_Store" }
+                if meaningful.isEmpty {
+                    try? fm.removeItem(at: dir)
+                }
+            }
+        }
     }
 
     /// v1.37：列出某房号目录下实际存在的媒体文件名（用于检测本地媒体是否缺失、是否需要从云端回补）
     /// v1.63：带前缀目录（media/1-<房号>/）为空时回退 v1.62 时期遗留的无前缀目录
     static func existingFileNames(roomKey: String) -> Set<String> {
-        let dir = houseDirectory(roomKey: roomKey)
+        let dir = houseDirectory(roomKey: roomKey, createIfNeeded: false)
         // v1.69：目录名强制带前缀，不再回退 v1.62 无前缀目录
         let names = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
         // v1.75：排除本地账本镜像 info.json（v1.72 起每套一份）与系统杂项——
@@ -213,6 +317,19 @@ enum MediaStore {
             result.formUnion(sharedNames.filter(filter))
         }
         return result
+    }
+
+    /// 把已下载到临时路径的文件搬进房源媒体目录（下载不再整段 Data 进内存）
+    static func importFile(from source: URL, as fileName: String, roomKey: String) -> Bool {
+        guard !fileName.isEmpty else { return false }
+        let dest = houseDirectory(roomKey: roomKey).appendingPathComponent(fileName)
+        do {
+            if FileManager.default.fileExists(atPath: dest.path) {
+                try FileManager.default.removeItem(at: dest)
+            }
+            try FileManager.default.moveItem(at: source, to: dest)
+            return true
+        } catch { return false }
     }
 
     /// v1.37：按指定文件名写入媒体数据（云端同步回补用；已存在则覆盖），返回是否写入成功
@@ -264,18 +381,39 @@ enum MediaStore {
         }
     }
 
-    /// v1.35：已收录房源套数——以 Media/ 下房号文件夹数量为准（旧版平铺文件不计入）
-    static func houseCount() -> Int {
-        let dir = mediaDirectory()
-        guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return 0 }
-        var count = 0
-        for name in names {
-            var isDir: ObjCBool = false
-            if FileManager.default.fileExists(atPath: dir.appendingPathComponent(name).path, isDirectory: &isDir), isDir.boolValue {
-                count += 1
-            }
-        }
-        return count
+    /// 任务撤回：删除媒体前先复制一份到本机暂存区（成功后清掉，失败撤回时还原）
+    @discardableResult
+    static func stashForRollback(fileName: String, roomKey: String, stashID: String) -> Bool {
+        guard !fileName.isEmpty, !roomKey.isEmpty, !stashID.isEmpty else { return false }
+        let src = houseDirectory(roomKey: roomKey).appendingPathComponent(fileName)
+        guard FileManager.default.fileExists(atPath: src.path) else { return false }
+        let dir = DataRoot.url().appendingPathComponent("rollback", isDirectory: true)
+            .appendingPathComponent(stashID, isDirectory: true)
+            .appendingPathComponent(roomKey, isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dst = dir.appendingPathComponent(fileName)
+        try? FileManager.default.removeItem(at: dst)
+        do { try FileManager.default.copyItem(at: src, to: dst); return true } catch { return false }
+    }
+
+    /// 撤回时把暂存文件还原回房号目录
+    @discardableResult
+    static func restoreFromRollback(fileName: String, roomKey: String, stashID: String) -> Bool {
+        let src = DataRoot.url().appendingPathComponent("rollback", isDirectory: true)
+            .appendingPathComponent(stashID, isDirectory: true)
+            .appendingPathComponent(roomKey, isDirectory: true)
+            .appendingPathComponent(fileName)
+        guard FileManager.default.fileExists(atPath: src.path) else { return false }
+        let dst = houseDirectory(roomKey: roomKey).appendingPathComponent(fileName)
+        try? FileManager.default.removeItem(at: dst)
+        do { try FileManager.default.copyItem(at: src, to: dst); return true } catch { return false }
+    }
+
+    static func clearRollbackStash(_ stashID: String) {
+        guard !stashID.isEmpty else { return }
+        let dir = DataRoot.url().appendingPathComponent("rollback", isDirectory: true)
+            .appendingPathComponent(stashID, isDirectory: true)
+        try? FileManager.default.removeItem(at: dir)
     }
 
     /// 房号变更时，把旧房号目录整体迁移到新房号目录（编辑房号后媒体不丢失）
@@ -426,7 +564,7 @@ enum BackupGuide {
         App 数据放在「文件」App → 我的 iPhone → 公寓管家 下，分两个子文件夹：
 
         · 备份/ —— 房源信息数据库（housekeeper.store）、备份包（Backups/）、
-          恢复前快照（PreRestore/）、云端配置（CosConfig/）、分享缓存（ShareCache/）、
+          恢复前快照（PreRestore/）、分享缓存（ShareCache/）、
           名片二维码（qrcode.png）、操作日志（Logs/）、本说明文件
         · media/ —— 所有房源图片和视频，按房号分文件夹
 
@@ -446,14 +584,11 @@ enum BackupGuide {
 // MARK: - 分享链接缓存（v1.18：同一房源的媒体与信息都没变化时，点分享直接复用上次链接，不再重复上传）
 // v1.21：缓存按「分享模式」双轨分开（脱敏 masked / 完整 full），两种分享互不影响、各自增量。
 
-/// 缓存的分享卡片记录：媒体清单 + 房源信息快照 + 上次生成的分享链接 + 当时的 COS 配置（换桶/换域名后自动失效）
+/// 缓存的分享卡片记录：媒体清单 + 房源信息快照 + 上次生成的分享链接与生成条件。
 struct ShareCacheRecord: Codable {
     let mediaFiles: [ShareMediaFile]
     let info: ShareHouseInfo
     let shareURL: String
-    let bucket: String
-    let region: String
-    let customDomain: String?   // v1.19：生成链接时的自定义域名；换域名后旧缓存自动失效（Optional 兼容旧版缓存 JSON）
     var compressOnShare: Bool? = nil          // v1.23：生成链接时的「分享时压缩」开关状态；开关变化 → 缓存失效重新上传（Optional 兼容旧版）
     var collectionRooms: [ShareCollectionItem]? = nil   // v1.22：合集分享缓存——记录合集包含的每套房源快照；任一套变动 → 缓存失效重新生成（Optional 兼容旧版）
     var templateVersion: Int? = nil           // v1.25：生成链接时的 HTML 模板版本；模板改动（改页面设计）→ 旧缓存自动失效重新生成（Optional 兼容旧版）
@@ -462,8 +597,11 @@ struct ShareCacheRecord: Codable {
 }
 
 enum ShareCacheStore {
+    /// b44：分享缓存按服务器账号隔离，目录 `ShareCache/<账号哈希>/`。
+    /// 换账号后不会读到上一个账号生成的链接，更不会把别人的分享记录缓存到自己这里。
     private static var directory: URL {
-        let dir = DataRoot.url().appendingPathComponent("ShareCache", isDirectory: true)
+        let root = DataRoot.url().appendingPathComponent("ShareCache", isDirectory: true)
+        let dir = root.appendingPathComponent(CloudUser.storeFileComponent, isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
