@@ -240,6 +240,7 @@ tbody td .subtitle{font-size:9.5px;color:var(--faint);margin-top:2px}
 .health.bad{background:var(--red-soft);border-color:#FECACA;color:#991B1B}
 .health.bad .dot{background:var(--red);box-shadow:0 0 0 3px rgba(239,68,68,.12)}
 .kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}
+#sys-stats{grid-template-columns:repeat(5,1fr)}
 .kpi{background:var(--surface);border:1px solid var(--line);border-radius:15px;padding:14px 16px 12px;box-shadow:var(--shadow);position:relative;overflow:hidden;min-width:0}
 .kpi-top{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}
 .kpi-label{font-size:11px;color:var(--muted);font-weight:500;letter-spacing:.01em}
@@ -459,6 +460,7 @@ tbody td .subtitle{font-size:9.5px;color:var(--faint);margin-top:2px}
 
 @media(max-width:1180px){
   .kpis{grid-template-columns:repeat(2,1fr)}
+  #sys-stats{grid-template-columns:repeat(2,1fr)}
   .dash-grid,.dash-bottom,.insight-grid{grid-template-columns:1fr}
   .channel-grid{grid-template-columns:1fr}
   .tpl-row{grid-template-columns:1fr 1fr;gap:8px}
@@ -629,7 +631,6 @@ tbody td .subtitle{font-size:9.5px;color:var(--faint);margin-top:2px}
   .detail-grid{grid-template-columns:1fr}
   .modal .box.drawer{width:100%;height:100vh;border-radius:0}
 }
-
 
 .meter-trend{background:#fff;border:1px solid var(--line);border-radius:12px;padding:10px;margin-bottom:12px}
 .trend-svg{width:100%;height:auto;display:block}
@@ -1027,9 +1028,9 @@ tbody td .subtitle{font-size:9.5px;color:var(--faint);margin-top:2px}
 
         <!-- 服务器 -->
         <section class="panel" id="panel-sys">
-          <div class="panel-head"><div><h1>服务器</h1><p>CPU、内存、服务进程与后台操作日志</p></div><div class="page-actions"><button class="btn ghost" id="sys-refresh"><svg class="ico"><use href="#i-refresh"/></svg>刷新</button></div></div>
+          <div class="panel-head"><div><h1>服务器</h1><p>CPU、内存、流量、服务进程与后台操作日志</p></div><div class="page-actions"><button class="btn ghost" id="sys-refresh"><svg class="ico"><use href="#i-refresh"/></svg>刷新</button></div></div>
           <div class="kpis" id="sys-stats"></div>
-          <div class="card"><div class="card-head"><div class="card-title"><b>服务进程</b><span>meter-watch 与推送中继运行状态</span></div></div><div class="table-wrap" style="margin-top:10px"><table id="sys-svc"><thead><tr><th>服务</th><th>状态</th><th>子状态</th><th>PID</th><th>内存</th><th>操作</th></tr></thead><tbody></tbody></table></div></div>
+          <div class="card"><div class="card-head"><div class="card-title"><b>服务进程</b><span>meter-watch、麻将与推送中继运行状态</span></div></div><div class="table-wrap" style="margin-top:10px"><table id="sys-svc"><thead><tr><th>服务</th><th>状态</th><th>子状态</th><th>PID</th><th>内存</th><th>操作</th></tr></thead><tbody></tbody></table></div></div>
           <div class="card">
             <div class="card-head"><div class="card-title"><b>后台操作日志</b><span>登录、配置、房源、电表、推送、备份等后台操作 · 最近 200 条 · 重启保留</span></div></div>
             <div class="audit-tools"><input id="audit-q" type="search" placeholder="筛选操作人 / 动作 / 目标 / 详情" style="max-width:320px"><button class="btn ghost sm" id="audit-export"><svg class="ico"><use href="#i-download"/></svg>导出 CSV</button></div>
@@ -1147,6 +1148,7 @@ function fmtRemain(sec){
 }
 function fmtMB(b){return Math.round(Number(b||0)/1024/1024)+' MB'}
 function fmtGB(b){return (Number(b||0)/1024/1024/1024).toFixed(1)+' GB'}
+function trafficParts(b){const gb=Number(b||0)/1e9;if(gb>=1)return {v:gb>=100?gb.toFixed(0):gb.toFixed(1),u:'GB'};const mb=Number(b||0)/1e6;return {v:mb>=10?mb.toFixed(0):mb.toFixed(1),u:'MB'}}
 function fmtSize(n){n=Number(n||0);if(n>=1024*1024*1024)return (n/1024/1024/1024).toFixed(2)+' GB';if(n>=1024*1024)return (n/1024/1024).toFixed(1)+' MB';if(n>=1024)return (n/1024).toFixed(0)+' KB';return n+' B'}
 function fmtTime(v){
   if(!v)return '—';
@@ -2274,11 +2276,18 @@ async function loadSys(){
   try{
     const [o,s,a]=await Promise.all([api('/admin/api/sys/overview'),api('/admin/api/sys/services'),api('/admin/api/sys/audit')]);
     const ov=o.overview||{};
+    const tr=ov.traffic||{};
+    const quota=trafficParts(tr.quotaBytes),used=trafficParts(tr.usedOutBytes),left=trafficParts(tr.remainingBytes);
+    const hasTraffic=Number(tr.quotaBytes||0)>0;
+    const usedPct=Math.max(0,Number(tr.usedPercent||0));
+    const leftPct=Math.max(0,Math.min(100,100-usedPct));
+    const leftCls=usedPct>=90?'amber':'green';
     $('sys-stats').innerHTML=`
       <div class="kpi"><div class="kpi-top"><span class="kpi-label">CPU</span><span class="kpi-icon"><svg class="ico"><use href="#i-activity"/></svg></span></div><div class="kpi-value"><b>${ov.cpuPercent??0}</b><small>%</small></div><div class="kpi-sub"><span>${ov.cpuCores||'—'} 核</span></div><div class="kpi-foot"><i class="blue" style="width:${Math.min(100,ov.cpuPercent||0)}%"></i></div></div>
       <div class="kpi"><div class="kpi-top"><span class="kpi-label">内存</span><span class="kpi-icon green"><svg class="ico"><use href="#i-database"/></svg></span></div><div class="kpi-value"><b>${ov.memPercent??0}</b><small>%</small></div><div class="kpi-sub"><span>${fmtMB(ov.memUsed)} / ${fmtMB(ov.memTotal)}</span></div><div class="kpi-foot"><i class="green" style="width:${Math.min(100,ov.memPercent||0)}%"></i></div></div>
       <div class="kpi"><div class="kpi-top"><span class="kpi-label">磁盘</span><span class="kpi-icon amber"><svg class="ico"><use href="#i-server"/></svg></span></div><div class="kpi-value"><b>${ov.diskPercent??0}</b><small>%</small></div><div class="kpi-sub"><span>${fmtGB(ov.diskUsed)} / ${fmtGB(ov.diskTotal)}</span></div><div class="kpi-foot"><i class="amber" style="width:${Math.min(100,ov.diskPercent||0)}%"></i></div></div>
-      <div class="kpi"><div class="kpi-top"><span class="kpi-label">网络</span><span class="kpi-icon purple"><svg class="ico"><use href="#i-wifi"/></svg></span></div><div class="kpi-value"><b>${(Number(ov.netRxBps||0)/1024).toFixed(1)}</b><small>KB/s ↓</small></div><div class="kpi-sub"><span>${(Number(ov.netTxBps||0)/1024).toFixed(1)} KB/s ↑</span></div></div>`;
+      <div class="kpi"><div class="kpi-top"><span class="kpi-label">每月总流量</span><span class="kpi-icon purple"><svg class="ico"><use href="#i-wifi"/></svg></span></div><div class="kpi-value"><b>${hasTraffic?quota.v:'—'}</b><small>${hasTraffic?quota.u:''}</small></div><div class="kpi-sub"><span>本月已用 ${hasTraffic?used.v+' '+used.u:'—'} · 按出网流量计</span></div><div class="kpi-foot"><i class="blue" style="width:${Math.min(100,usedPct)}%"></i></div></div>
+      <div class="kpi"><div class="kpi-top"><span class="kpi-label">剩余流量</span><span class="kpi-icon ${leftCls}"><svg class="ico"><use href="#i-gauge"/></svg></span></div><div class="kpi-value"><b>${hasTraffic?left.v:'—'}</b><small>${hasTraffic?left.u:''}</small></div><div class="kpi-sub"><span>${hasTraffic?`剩余 ${leftPct.toFixed(1)}% · 套餐 ${quota.v}${quota.u}`:'流量额度未配置'}</span></div><div class="kpi-foot"><i class="${leftCls}" style="width:${leftPct}%"></i></div></div>`;
     $('sys-svc').querySelector('tbody').innerHTML=(s.services||[]).map(x=>`
       <tr><td>${esc(x.display)}<div class="subtitle">${esc(x.desc||'')}</div></td>
       <td><span class="tag ${x.active==='active'?'g':'r'}">${{active:'运行中',inactive:'已停止',dead:'已停止',failed:'异常',unknown:'未知'}[x.active]||x.active}</span></td>

@@ -587,7 +587,8 @@ def serve(store: mw.Store, engine: mw.Engine) -> int:
 
     # 管理后台：鉴权会话 + 服务器看板 + 电表值守 + 房源管理，复用现有 store/hub/house_store
     admin_auth = aauth.AdminAuth(store.home)
-    admin_sys = asym.SystemBoard(store.home / asym.AUDIT_FILE)
+    admin_sys = asym.SystemBoard(store.home / asym.AUDIT_FILE,
+                                     store.home / asym.TRAFFIC_FILE)
     admin_sys.record("system", "start", "meter-watch", "后台服务启动")
     admin_meter = amet.MeterConsole(store, hub)
     admin_house = ahou.HouseConsole(house_store, hub)

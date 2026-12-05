@@ -460,6 +460,34 @@ class FakeHandler:
         return json.loads(self._buf.getvalue().decode("utf-8"))
 
 
+class SystemBoardTests(unittest.TestCase):
+    def test_mahjong_service_is_visible_and_controllable(self) -> None:
+        meta = asym.SERVICES["jianli-majiang.service"]
+        self.assertEqual(meta["display"], "jianli-majiang（麻将服务 · 8878）")
+        self.assertTrue(meta["can_control"])
+        self.assertIn("麻将", meta["desc"])
+
+    def test_monthly_traffic_accumulates_persists_and_rolls_over(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / asym.TRAFFIC_FILE
+            board = asym.SystemBoard(traffic_path=path, monthly_quota_bytes=10_000_000)
+            first = board.update_traffic(1_000_000, 2_000_000, "2026-12", seed_current=True)
+            self.assertEqual(first["usedOutBytes"], 2_000_000)
+            self.assertEqual(first["remainingBytes"], 8_000_000)
+            second = board.update_traffic(1_500_000, 2_500_000, "2026-12")
+            self.assertEqual(second["usedOutBytes"], 2_500_000)
+            self.assertEqual(second["remainingBytes"], 7_500_000)
+            again = asym.SystemBoard(traffic_path=path, monthly_quota_bytes=10_000_000)
+            third = again.update_traffic(2_000_000, 3_000_000, "2026-12")
+            self.assertEqual(third["usedOutBytes"], 3_000_000)
+            rolled = again.update_traffic(100_000, 100_000, "2027-01", seed_current=False)
+            self.assertEqual(rolled["usedOutBytes"], 0)
+            self.assertEqual(rolled["remainingBytes"], 10_000_000)
+            # 重启后计数器变小：当前值即本次开机后的用量，不能算成负数。
+            after_reboot = again.update_traffic(50_000, 80_000, "2027-01")
+            self.assertEqual(after_reboot["usedOutBytes"], 80_000)
+
+
 class AdminAuditTests(unittest.TestCase):
     def test_audit_survives_reload(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

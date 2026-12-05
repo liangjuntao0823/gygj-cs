@@ -22,6 +22,7 @@ function fmtRemain(sec){
 }
 function fmtMB(b){return Math.round(Number(b||0)/1024/1024)+' MB'}
 function fmtGB(b){return (Number(b||0)/1024/1024/1024).toFixed(1)+' GB'}
+function trafficParts(b){const gb=Number(b||0)/1e9;if(gb>=1)return {v:gb>=100?gb.toFixed(0):gb.toFixed(1),u:'GB'};const mb=Number(b||0)/1e6;return {v:mb>=10?mb.toFixed(0):mb.toFixed(1),u:'MB'}}
 function fmtSize(n){n=Number(n||0);if(n>=1024*1024*1024)return (n/1024/1024/1024).toFixed(2)+' GB';if(n>=1024*1024)return (n/1024/1024).toFixed(1)+' MB';if(n>=1024)return (n/1024).toFixed(0)+' KB';return n+' B'}
 function fmtTime(v){
   if(!v)return '—';

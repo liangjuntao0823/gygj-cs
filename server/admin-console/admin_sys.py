@@ -11,7 +11,10 @@
     * meter-watch（8082，本服务）：允许 start / restart / stop。
     * bark-server（8081，v2.4.0）：只读展示状态，不提供启停/重启。
     * wecom-push（8090，企业微信中继）：允许 start / restart / stop。
-    * jianli-majiang（8878）：后台完全不出现，不读取也不操作。
+    * jianli-majiang（8878）：只展示运行状态并允许 start / restart / stop。
+
+流量 KPI 口径：按服务器出网流量（tx）累计，套餐默认 300GB/月；累计状态落盘
+admin_traffic.json，服务重启不丢，跨月自动归零。
 - 所有控制动作与后台写操作写入审计记录，落盘到 admin_audit.json，
   跨服务重启保留，供后台「操作日志」查看。
 """
@@ -44,12 +47,20 @@ SERVICES: dict[str, dict[str, Any]] = {
         "can_control": True,
         "desc": "企业微信应用消息中继；后台「推送通道」里的企微配置和测试都经过它",
     },
+    "jianli-majiang.service": {
+        "display": "jianli-majiang（麻将服务 · 8878）",
+        "can_control": True,
+        "desc": "监利红中麻将服务，systemd 常驻；与公寓管家数据相互独立",
+    },
 }
 
 SYSTEMCTL_TIMEOUT = 10.0
 NET_SAMPLE_SEC = 0.25
 AUDIT_CAP = 500
 AUDIT_FILE = "admin_audit.json"
+TRAFFIC_FILE = "admin_traffic.json"
+MONTHLY_TRAFFIC_QUOTA_BYTES = 300_000_000_000  # 300GB/月（出网流量）
+BOOT_SEED_WINDOW_SEC = 24 * 3600
 
 
 def _read_lines(path: str) -> list[str]:
@@ -90,11 +101,14 @@ def _mem() -> dict[str, int]:
 
 
 def _net_counters() -> tuple[int, int]:
+    """所有非回环网卡的累计收发字节；回环不算服务器对外流量。"""
     rx = tx = 0
     for line in _read_lines("/proc/net/dev")[2:]:
         if ":" not in line:
             continue
-        _, rest = line.split(":", 1)
+        iface, rest = line.split(":", 1)
+        if iface.strip() == "lo":
+            continue
         vals = rest.split()
         if len(vals) >= 10:
             try:
@@ -123,10 +137,112 @@ def _cpu_percent() -> float:
 
 
 class SystemBoard:
-    def __init__(self, audit_path: str | os.PathLike[str] | None = None) -> None:
+    def __init__(self, audit_path: str | os.PathLike[str] | None = None,
+                 traffic_path: str | os.PathLike[str] | None = None,
+                 monthly_quota_bytes: int = MONTHLY_TRAFFIC_QUOTA_BYTES) -> None:
         self._audit_lock = threading.Lock()
         self._audit_path = Path(audit_path) if audit_path else None
         self._audit: list[dict[str, Any]] = self._load_audit()
+        self._traffic_lock = threading.Lock()
+        self._traffic_path = Path(traffic_path) if traffic_path else None
+        self._traffic: dict[str, Any] = self._load_traffic()
+        self._monthly_quota_bytes = max(0, int(monthly_quota_bytes))
+
+    # ---- 月流量累计（出网计费口径）----
+    def _load_traffic(self) -> dict[str, Any]:
+        path = self._traffic_path
+        if path is None:
+            return {}
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return {}
+        if not isinstance(doc, dict):
+            return {}
+        return {
+            "month": str(doc.get("month") or ""),
+            "usedIn": max(0, int(doc.get("usedIn") or 0)),
+            "usedOut": max(0, int(doc.get("usedOut") or 0)),
+            "lastRx": max(0, int(doc.get("lastRx") or 0)),
+            "lastTx": max(0, int(doc.get("lastTx") or 0)),
+            "updatedAt": str(doc.get("updatedAt") or ""),
+        }
+
+    def _save_traffic_locked(self) -> None:
+        path = self._traffic_path
+        if path is None:
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps({"version": 1, **self._traffic},
+                                      ensure_ascii=False, indent=2),
+                           encoding="utf-8")
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _boot_epoch() -> float:
+        try:
+            with open("/proc/uptime", "r", encoding="utf-8") as f:
+                up = float(f.read().split()[0])
+            return time.time() - up
+        except (OSError, ValueError, IndexError):
+            return time.time()
+
+    def update_traffic(self, rx: int, tx: int, month: str | None = None,
+                       seed_current: bool | None = None) -> dict[str, Any]:
+        """累计本月出网流量。首次初始化时，若开机时间离月初不超过 24 小时，
+        用当前计数器近似当月已用量；否则从本次采样开始计。"""
+        now_month = month or time.strftime("%Y-%m")
+        rx = max(0, int(rx))
+        tx = max(0, int(tx))
+        if seed_current is None:
+            boot = self._boot_epoch()
+            month_start = time.mktime(time.strptime(now_month + "-01 00:00:00",
+                                                    "%Y-%m-%d %H:%M:%S"))
+            seed_current = boot >= month_start - BOOT_SEED_WINDOW_SEC
+        with self._traffic_lock:
+            state = dict(self._traffic or {})
+            if not state or state.get("month") != now_month:
+                state = {
+                    "month": now_month,
+                    "usedIn": rx if seed_current else 0,
+                    "usedOut": tx if seed_current else 0,
+                    "lastRx": rx,
+                    "lastTx": tx,
+                    "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                }
+            else:
+                last_rx = int(state.get("lastRx") or 0)
+                last_tx = int(state.get("lastTx") or 0)
+                # 计数器变小说明重启过：从 0 起算，当前计数器就是本次开机后的流量。
+                d_rx = rx - last_rx if rx >= last_rx else rx
+                d_tx = tx - last_tx if tx >= last_tx else tx
+                state["usedIn"] = int(state.get("usedIn") or 0) + max(0, d_rx)
+                state["usedOut"] = int(state.get("usedOut") or 0) + max(0, d_tx)
+                state["lastRx"] = rx
+                state["lastTx"] = tx
+                state["updatedAt"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+            self._traffic = state
+            self._save_traffic_locked()
+        used_out = int(state["usedOut"])
+        remaining = max(0, self._monthly_quota_bytes - used_out)
+        pct = round(used_out / self._monthly_quota_bytes * 100, 1) if self._monthly_quota_bytes else 0.0
+        return {
+            "month": now_month,
+            "quotaBytes": self._monthly_quota_bytes,
+            "usedOutBytes": used_out,
+            "usedInBytes": int(state["usedIn"]),
+            "remainingBytes": remaining,
+            "usedPercent": pct,
+            "updatedAt": state["updatedAt"],
+        }
 
     # ---- 审计（落盘，跨重启保留）----
     def _load_audit(self) -> list[dict[str, Any]]:
@@ -206,14 +322,12 @@ class SystemBoard:
         disk = shutil.disk_usage("/")
         cores = os.cpu_count() or 1
         idle1, total1 = _cpu_totals()
-        rx1, tx1 = _net_counters()
         time.sleep(NET_SAMPLE_SEC)
         idle2, total2 = _cpu_totals()
         rx2, tx2 = _net_counters()
         cpu_d, idle_d = total2 - total1, idle2 - idle1
         cpu_pct = round(max(0.0, min(100.0, (1 - idle_d / cpu_d) * 100)), 1) if cpu_d > 0 else 0.0
-        net_rx = round((rx2 - rx1) / NET_SAMPLE_SEC, 1)
-        net_tx = round((tx2 - tx1) / NET_SAMPLE_SEC, 1)
+        traffic = self.update_traffic(rx2, tx2)
         return {
             "hostname": os.uname().nodename if hasattr(os, "uname") else "",
             "time": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -227,7 +341,7 @@ class SystemBoard:
             "diskTotal": disk.total, "diskUsed": disk.used,
             "diskFree": disk.free,
             "diskPercent": round(disk.used / disk.total * 100, 1) if disk.total else 0.0,
-            "netRxBps": max(0.0, net_rx), "netTxBps": max(0.0, net_tx),
+            "traffic": traffic,
         }
 
     @staticmethod
@@ -303,8 +417,12 @@ class SystemBoard:
         if action not in self.CONTROL_ACTIONS:
             return {"ok": False, "error": "invalid_action"}
         try:
+            cmd = ["systemctl", action, unit]
+            if hasattr(os, "geteuid") and os.geteuid() != 0:
+                # meter-watch 以 ubuntu 运行；生产已配置 NOPASSWD 的 systemctl 权限。
+                cmd = ["sudo", "-n"] + cmd
             out = subprocess.run(
-                ["systemctl", action, unit],
+                cmd,
                 capture_output=True, text=True, timeout=SYSTEMCTL_TIMEOUT)
             ok = out.returncode == 0
             self._record_audit(actor, action, unit,
