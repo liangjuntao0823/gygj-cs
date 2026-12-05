@@ -138,7 +138,7 @@ async function loadSys(){
     const [o,s,a]=await Promise.all([api('/admin/api/sys/overview'),api('/admin/api/sys/services'),api('/admin/api/sys/audit')]);
     const ov=o.overview||{};
     const tr=ov.traffic||{};
-    const quota=trafficParts(tr.quotaBytes),used=trafficParts(tr.usedOutBytes),left=trafficParts(tr.remainingBytes);
+    const quota=trafficParts(tr.quotaBytes),left=trafficParts(tr.remainingBytes);
     const hasTraffic=Number(tr.quotaBytes||0)>0;
     const usedPct=Math.max(0,Number(tr.usedPercent||0));
     const leftPct=Math.max(0,Math.min(100,100-usedPct));
@@ -147,7 +147,6 @@ async function loadSys(){
       <div class="kpi"><div class="kpi-top"><span class="kpi-label">CPU</span><span class="kpi-icon"><svg class="ico"><use href="#i-activity"/></svg></span></div><div class="kpi-value"><b>${ov.cpuPercent??0}</b><small>%</small></div><div class="kpi-sub"><span>${ov.cpuCores||'—'} 核</span></div><div class="kpi-foot"><i class="blue" style="width:${Math.min(100,ov.cpuPercent||0)}%"></i></div></div>
       <div class="kpi"><div class="kpi-top"><span class="kpi-label">内存</span><span class="kpi-icon green"><svg class="ico"><use href="#i-database"/></svg></span></div><div class="kpi-value"><b>${ov.memPercent??0}</b><small>%</small></div><div class="kpi-sub"><span>${fmtMB(ov.memUsed)} / ${fmtMB(ov.memTotal)}</span></div><div class="kpi-foot"><i class="green" style="width:${Math.min(100,ov.memPercent||0)}%"></i></div></div>
       <div class="kpi"><div class="kpi-top"><span class="kpi-label">磁盘</span><span class="kpi-icon amber"><svg class="ico"><use href="#i-server"/></svg></span></div><div class="kpi-value"><b>${ov.diskPercent??0}</b><small>%</small></div><div class="kpi-sub"><span>${fmtGB(ov.diskUsed)} / ${fmtGB(ov.diskTotal)}</span></div><div class="kpi-foot"><i class="amber" style="width:${Math.min(100,ov.diskPercent||0)}%"></i></div></div>
-      <div class="kpi"><div class="kpi-top"><span class="kpi-label">每月总流量</span><span class="kpi-icon purple"><svg class="ico"><use href="#i-wifi"/></svg></span></div><div class="kpi-value"><b>${hasTraffic?quota.v:'—'}</b><small>${hasTraffic?quota.u:''}</small></div><div class="kpi-sub"><span>本月已用 ${hasTraffic?used.v+' '+used.u:'—'} · 按出网流量计</span></div><div class="kpi-foot"><i class="blue" style="width:${Math.min(100,usedPct)}%"></i></div></div>
       <div class="kpi"><div class="kpi-top"><span class="kpi-label">剩余流量</span><span class="kpi-icon ${leftCls}"><svg class="ico"><use href="#i-gauge"/></svg></span></div><div class="kpi-value"><b>${hasTraffic?left.v:'—'}</b><small>${hasTraffic?left.u:''}</small></div><div class="kpi-sub"><span>${hasTraffic?`剩余 ${leftPct.toFixed(1)}% · 套餐 ${quota.v}${quota.u}`:'流量额度未配置'}</span></div><div class="kpi-foot"><i class="${leftCls}" style="width:${leftPct}%"></i></div></div>`;
     $('sys-svc').querySelector('tbody').innerHTML=(s.services||[]).map(x=>`
       <tr><td>${esc(x.display)}<div class="subtitle">${esc(x.desc||'')}</div></td>
