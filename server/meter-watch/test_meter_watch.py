@@ -595,10 +595,26 @@ class TestApiFlow(unittest.TestCase):
         self.assertEqual(saved["settings"]["pollIntervalSeconds"], 3600)
         self.assertEqual([m["uid"] for m in saved["meters"]], ["u1", "u2"])
 
+        # 服务器刷新记录：state 里的 history 必须随 /api/meter/state 下发给 App，
+        # 后台电表明细也读同一份，最多 200 条。
+        doc = self.store.load_state_doc()
+        tstate = doc.setdefault("tenants", {}).setdefault(token, {})
+        tstate["meters"] = {
+            "u1": {"room": "1-2334上", "shengyu": 12.5, "leiji": 88.0,
+                   "last_ok_ts": 1700000000.0, "history": [
+                       {"t": 1699999000.0, "s": 15.0, "l": 80.0},
+                       {"t": 1700000000.0, "s": 12.5, "l": 88.0}]},
+            "u2": {"room": "", "shengyu": 3.0, "leiji": 9.0, "last_ok_ts": 1700000000.0},
+        }
+        self.store.save_state_doc(doc)
+
         code, obj = self._req("GET", "/api/meter/state", token=token)
         self.assertEqual(code, 200)
         self.assertEqual(len(obj["meters"]), 2)
         self.assertEqual(obj["meters"][0]["room"], "1-2334上")
+        self.assertEqual(len(obj["meters"][0]["history"]), 2)
+        self.assertEqual(obj["meters"][0]["history"][-1]["s"], 12.5)
+        self.assertEqual(obj["meters"][1]["history"], [])
 
         code, _ = self._req("GET", "/api/meter/state", token="bad-token")
         self.assertEqual(code, 401)
@@ -912,6 +928,20 @@ class FixedPollScheduleTests(unittest.TestCase):
         self.assertFalse(mw.Engine.tenant_poll_due({}, t, now - 1800, now))
         self.assertTrue(mw.Engine.tenant_poll_due({}, t, now - 3600, now))
 
+
+class MeterHistoryTests(unittest.TestCase):
+    def test_append_history_merges_within_30s_and_caps_200(self):
+        m = mw._new_meter_state("1-2334上")
+        mw.append_meter_history(m, 1000.0, 10.0, 20.0)
+        mw.append_meter_history(m, 1010.0, 9.0, 21.0)
+        self.assertEqual(len(m["history"]), 1)
+        self.assertEqual(m["history"][0]["s"], 9.0)
+        mw.append_meter_history(m, 1100.0, 8.0, 22.0)
+        self.assertEqual(len(m["history"]), 2)
+        for i in range(300):
+            mw.append_meter_history(m, 1200.0 + i * 60, float(i), float(i))
+        self.assertEqual(len(m["history"]), 200)
+        self.assertEqual(m["history"][-1]["s"], 299.0)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

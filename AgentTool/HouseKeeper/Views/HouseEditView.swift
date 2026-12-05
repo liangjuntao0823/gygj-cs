@@ -989,6 +989,21 @@ struct HouseEditView: View {
         } else if hasFieldChanges {
             opAction = syncAction
             opDetail = syncChange
+        } else if !addedParts.isEmpty || !removedParts.isEmpty {
+            // #456：纯媒体保存以前 opAction 为空，上传成功收口直接跳过日志，
+            // 云端操作日志就只剩账本没有记录。这里按真实媒体动作补一条：
+            // 只加图片/视频 => 新增图片/新增视频；只删 => 删除图片/删除视频；
+            // 同一次既删又加 => 修改媒体，明细写清新增/删除各多少。
+            if !addedParts.isEmpty && removedParts.isEmpty {
+                opAction = addedSplit.videos.isEmpty ? "新增图片"
+                    : (addedSplit.images.isEmpty ? "新增视频" : "新增媒体")
+            } else if addedParts.isEmpty && !removedParts.isEmpty {
+                opAction = removedSplit.videos.isEmpty ? "删除图片"
+                    : (removedSplit.images.isEmpty ? "删除视频" : "删除媒体")
+            } else {
+                opAction = "修改媒体"
+            }
+            opDetail = ledgerDetailParts.joined(separator: "；")
         }
         // v2.53：收集本次账本事件 id，供「彻底取消」全量撤回时按 id 移除
         var ledgerEventIds: [String] = []

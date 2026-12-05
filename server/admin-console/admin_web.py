@@ -378,6 +378,19 @@ def route_request(handler: Any, method: str, path: str, admin: Any) -> bool:
 
     rest = path[len(PREFIX + "/api/meter/tenants"):]
     segs = [urllib.parse.unquote(s) for s in rest.strip("/").split("/") if s]
+    if len(segs) == 1 and method == "DELETE":
+        res = admin.meter.delete_tenant(segs[0])
+        if res.get("ok"):
+            _audit_record(admin, username, "delete", "电表值守账户",
+                          f"移除账户 {res.get('username') or res.get('device') or segs[0]}"
+                          f"（仅移出电表值守，不删登录账户与房源）")
+        _send_json(handler, 200 if res.get("ok") else 404, res)
+        return True
+    if (len(segs) == 4 and segs[1] == "meters" and segs[3] == "history"
+            and method == "GET"):
+        res = admin.meter.meter_history(segs[0], segs[2])
+        _send_json(handler, 200 if res.get("ok") else 404, res)
+        return True
     if len(segs) == 4 and segs[1] == "meters" and segs[3] == "room" and method == "POST":
         body = _read_body(handler)
         res = admin.meter.set_meter_room(segs[0], segs[2], str(body.get("room") or ""))

@@ -220,12 +220,39 @@ class MeterConsoleTests(unittest.TestCase):
         self.assertEqual(s["pushBad"], 1)
 
     def test_detail_fields_and_low_flag(self) -> None:
-        _, _, mc = self._build()
+        store, _, mc = self._build()
+        doc = store.load_state_doc()
+        doc["tenants"]["tok_aaaa1111"]["meters"]["m1"]["history"] = [
+            {"t": 1699999000.0, "s": 18.0, "l": 90.0},
+            {"t": 1700000000.0, "s": 15.8, "l": 100.0},
+        ]
+        store.save_state_doc(doc)
         t0 = mc.tenants()["tenants"][0]
         self.assertEqual(t0["settings"]["lowThreshold"], 30.0)
         self.assertEqual(t0["settings"]["pollIntervalSeconds"], 3600)
         self.assertEqual(t0["hub"]["username"], "涛")
         self.assertTrue(t0["meters"][0]["low"])  # 15.8 <= 30
+        hist = mc.meter_history("tok_aaaa1111", "m1")
+        self.assertTrue(hist["ok"])
+        self.assertEqual(hist["count"], 2)
+        self.assertEqual(hist["history"][-1]["s"], 15.8)
+        self.assertEqual(mc.meter_history("tok_aaaa1111", "m404")["history"], [])
+
+    def test_delete_tenant_removes_tenant_and_state_only(self) -> None:
+        store, _, mc = self._build()
+        res = mc.delete_tenant("tok_bbbb2222")
+        self.assertTrue(res["ok"])
+        self.assertNotIn("tok_bbbb2222", store.load_tenants())
+        self.assertNotIn("tok_bbbb2222", store.load_state_doc()["tenants"])
+        self.assertIn("tok_aaaa1111", store.load_tenants())
+        self.assertIn("tok_aaaa1111", store.load_state_doc()["tenants"])
+        self.assertFalse(mc.delete_tenant("tok_bbbb2222")["ok"])
+
+    def test_delete_tenant_by_masked_token(self) -> None:
+        store, _, mc = self._build()
+        masked = mc.tenants()["tenants"][1]["token"]
+        self.assertTrue(mc.delete_tenant(masked)["ok"])
+        self.assertNotIn("tok_bbbb2222", store.load_tenants())
 
     def test_set_enabled(self) -> None:
         store, _, mc = self._build()
@@ -338,14 +365,14 @@ class HouseConsoleTests(unittest.TestCase):
         self.assertEqual(last["data"]["notifyUserToken"], "nt_x")
 
     def test_delete_is_permanent_and_queues_scope(self) -> None:
+        before = len(self.store.pending_outbox(500))
         res = self.console.delete("2-1006", notify_scope="none")
         self.assertTrue(res["ok"])
         self.assertEqual(res["hardDelete"], True)
         self.assertIsNone(self.console.detail("2-1006"))
         self.assertEqual([h["roomKey"] for h in self.console.list()["houses"]], ["1-2059"])
-        last = self.store.pending_outbox()[-1]
-        self.assertEqual(last["data"]["hardDelete"], True)
-        self.assertEqual(last["data"]["notifyScope"], "none")
+        # b82 口径：notifyScope=none 只同步、不推送，连 outbox 行都不写。
+        self.assertEqual(len(self.store.pending_outbox(500)), before)
 
     def test_export_json_and_csv(self) -> None:
         jdata, jname = self.console.export_json()
@@ -582,13 +609,14 @@ class RouteTests(unittest.TestCase):
         login = FakeHandler("/admin/api/login", {"username": "admin", "password": "admin"})
         aw.route_request(login, "POST", "/admin/api/login", admin)
         cookie = f"admin_session={login.cookies['admin_session']}"
+        before = len(store.pending_outbox(500))
         h = FakeHandler("/admin/api/house/houses/1-2059/delete",
                         {"notifyScope": "none"}, cookie=cookie)
         self.assertTrue(aw.route_request(h, "POST", "/admin/api/house/houses/1-2059/delete", admin))
         self.assertEqual(h.status, 200)
         self.assertIsNone(store.get_house("1-2059"))
         self.assertEqual(hub.broadcast_calls, [])
-        self.assertEqual(store.pending_outbox()[-1]["data"]["notifyScope"], "none")
+        self.assertEqual(len(store.pending_outbox(500)), before)
         h2 = FakeHandler("/admin/api/house/houses/1-2059/restore", {}, cookie=cookie)
         self.assertTrue(aw.route_request(h2, "POST", "/admin/api/house/houses/1-2059/restore", admin))
         self.assertEqual(h2.status, 410)

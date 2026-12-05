@@ -82,6 +82,58 @@ class NativeStoreTests(unittest.TestCase):
         self.assertEqual(len(self.store.pending_outbox(100)), outbox_before + 1)
         self.assertEqual(len(self.store.list_ops(10)), len(ops))
 
+    def test_legacy_single_delete_coalesced_one_event_one_push_one_op(self):
+        room = "1-943A上"
+        names = ["a.jpg", "b.jpg", "c.mp4"]
+        for name in names:
+            self.store.media.save_house_media(room, name, b"x")
+        self.store.upsert_house({
+            "roomKey": room, "roomNo": "943A上", "tower": 1, "landlord": "康",
+            "layout": "单间", "price": 1000, "password": "", "remark": "",
+            "status": "available",
+            "media": [{"objectKey": f"houses/{room}/{n}", "fileName": n,
+                       "kind": "video" if n.endswith(".mp4") else "image"}
+                      for n in names],
+        }, operator="康(iPhone)")
+        outbox_before = len(self.store.pending_outbox(100))
+        for name in names:
+            self.assertTrue(self.store.delete_media_ref_and_file(
+                room, name, operator="康(iPhone)"))
+        ledger = self.store.ledger(room)
+        deletes = [e for e in ledger if e["action"].startswith("删除")]
+        self.assertEqual(len(deletes), 1)
+        self.assertEqual(deletes[0]["action"], "删除媒体")
+        self.assertEqual(deletes[0]["detail"], "删除图片 2 个；删除视频 1 个")
+        self.assertEqual(len(self.store.pending_outbox(100)), outbox_before + 1)
+        ops = [o for o in self.store.list_ops(20) if o["room"] == room]
+        self.assertEqual(len(ops), 1)
+        self.assertEqual(ops[0]["op"], "房源·删除媒体·成功")
+        self.assertEqual(ops[0]["detail"], "删除图片 2 个；删除视频 1 个")
+
+    def test_explicit_action_id_never_merges_a_different_action(self):
+        room = "1-900AB上"
+        names = ["a.jpg", "b.jpg", "c.jpg"]
+        for name in names:
+            self.store.media.save_house_media(room, name, b"x")
+        self.store.upsert_house({
+            "roomKey": room, "roomNo": "900AB上", "tower": 1, "landlord": "康",
+            "layout": "单间", "price": 1000, "password": "", "remark": "",
+            "status": "available",
+            "media": [{"objectKey": f"houses/{room}/{n}", "fileName": n, "kind": "image"}
+                      for n in names],
+        }, operator="康(iPhone)")
+        # 同一 actionId 的两个文件并成一条；紧接着另一个 actionId 必须独立，
+        # 不能被 2 秒时间窗口误并进上一动作。
+        for name, aid in (("a.jpg", "act-one"), ("b.jpg", "act-one"), ("c.jpg", "act-two")):
+            self.assertTrue(self.store.delete_media_ref_and_file(
+                room, name, operator="康(iPhone)", action_id=aid))
+        deletes = [e for e in self.store.ledger(room) if e["action"].startswith("删除")]
+        self.assertEqual(len(deletes), 2)
+        details = sorted(e["detail"] for e in deletes)
+        self.assertEqual(details, ["删除图片 1 个", "删除图片 2 个"])
+        ops = [o for o in self.store.list_ops(20) if o["room"] == room]
+        self.assertEqual(len(ops), 2)
+
     def test_profile_roundtrip(self):
         prof = self.store.profile_set(name="梁涛", phone="13288251132", qr_path="profile/qrcode.jpg")
         self.assertEqual(prof["name"], "梁涛")

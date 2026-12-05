@@ -1083,7 +1083,8 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
                         expected_revision=(int(body["expectedRevision"])
                                            if isinstance(body.get("expectedRevision"), int) else None),
                         operator=str(body.get("operator") or "未知用户"),
-                        origin_device_id=str(body.get("originDeviceId") or ""))
+                        origin_device_id=str(body.get("originDeviceId") or ""),
+                        action_id=str(body.get("actionId") or ""))
                 except Exception as e:
                     if "StaleHouse" in type(e).__name__:
                         return send(409, {"ok": False, "error": "stale_house",
@@ -1102,7 +1103,8 @@ def route_request(handler: Any, method: str, path: str, store: Any, hub: Any) ->
                         expected_revision=(int(body["expectedRevision"])
                                            if isinstance(body.get("expectedRevision"), int) else None),
                         operator=str(body.get("operator") or "未知用户"),
-                        origin_device_id=str(body.get("originDeviceId") or ""))
+                        origin_device_id=str(body.get("originDeviceId") or ""),
+                        action_id=str(body.get("actionId") or ""))
                 except Exception as e:
                     if "StaleHouse" in type(e).__name__:
                         return send(409, {"ok": False, "error": "stale_house",

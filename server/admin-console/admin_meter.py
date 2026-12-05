@@ -283,6 +283,66 @@ class MeterConsole:
                 self.store.save_state_doc(doc)
         return {"ok": True, "uid": uid, **rooms}
 
+    def meter_history(self, token: str, uid: str) -> dict[str, Any]:
+        """单块表的服务器刷新记录：t=Unix 秒、s=剩余、l=累计，最多 200 条。
+
+        单独接口按需读，避免 /api/meter/tenants 列表把几十块表 × 200 条历史
+        一次性塞进后台首屏；App 的 /api/meter/state 仍整包带 history。
+        """
+        full = self.resolve_token(token)
+        if full is None:
+            return {"ok": False, "error": "tenant_not_found"}
+        uid = str(uid or "").strip()
+        tenant = self.store.load_tenants().get(full) or {}
+        doc = self.store.load_state_doc()
+        tstate = (doc.get("tenants") or {}).get(full) or {}
+        ms = ((tstate.get("meters") or {}).get(uid)
+              if isinstance(tstate.get("meters"), dict) else None)
+        if not isinstance(ms, dict):
+            return {"ok": True, "uid": uid, "room": "", "history": []}
+        history: list[dict[str, float]] = []
+        for p in (ms.get("history") if isinstance(ms.get("history"), list) else [])[-200:]:
+            if not isinstance(p, dict):
+                continue
+            try:
+                history.append({"t": round(float(p.get("t") or 0.0), 3),
+                                "s": round(float(p.get("s") or 0.0), 3),
+                                "l": round(float(p.get("l") or 0.0), 3)})
+            except (TypeError, ValueError):
+                continue
+        room = ""
+        for m in tenant.get("meters") or []:
+            if isinstance(m, dict) and str(m.get("uid") or "").strip() == uid:
+                room = str(room_fields(uid, m.get("room") or "")["room"] or "")
+                break
+        return {"ok": True, "uid": uid, "room": room or str(ms.get("room") or ""),
+                "history": history, "count": len(history)}
+
+    def delete_tenant(self, token: str) -> dict[str, Any]:
+        """从电表值守移除账户：删 tenants.json 里的租户与 state.json 里的对应运行态。
+
+        只动电表值守本身，不删通知中心登录账户、不删房源、不删历史抄表数据库；
+        移除后 App 的那台设备需要重新接入才能恢复云端值守。用于清理 PC/Windows
+        这类没有电表、却占用值守账户列表的僵尸租户。
+        """
+        full = self.resolve_token(token)
+        if full is None:
+            return {"ok": False, "error": "tenant_not_found"}
+        tenants = self.store.load_tenants()
+        tenant = tenants.pop(full, None)
+        if tenant is None:
+            return {"ok": False, "error": "tenant_not_found"}
+        self.store.save_tenants(tenants)
+
+        doc = self.store.load_state_doc()
+        states = doc.get("tenants")
+        if isinstance(states, dict):
+            states.pop(full, None)
+            self.store.save_state_doc(doc)
+        return {"ok": True, "removed": True,
+                "device": str((tenant or {}).get("device") or ""),
+                "username": str((tenant or {}).get("username") or "")}
+
     def _find_tenant(self, token: str) -> dict[str, Any] | None:
         full = self.resolve_token(token)
         if full is None:

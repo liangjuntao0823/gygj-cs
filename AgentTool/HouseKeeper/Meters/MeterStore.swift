@@ -247,8 +247,11 @@ extension MeterStore {
             guard let idx = meters.firstIndex(where: { $0.uid == row.uid }) else { continue }
             let cloudTs = row.lastOkTs ?? 0
             let localTs = meters[idx].lastRefresh?.timeIntervalSince1970 ?? 0
+            // 刷新记录先并进来：即使云端最近读数比本机旧，服务器历史也仍然值得保留；
+            // 这样 App 打开电表管理时，换机/重装后也能看到服务器那 200 条刷新记录。
+            mergeCloudHistory(idx: idx, cloud: row.history ?? [])
             // 2 秒容差：云端快照比本地最新刷新还旧时，保留本地值，避免旧云数据回盖
-            if cloudTs > 0, localTs > 0, cloudTs + 2 < localTs { continue }
+            if cloudTs > 0, localTs > 0, cloudTs + 2 < localTs { changed = true; continue }
             if let s = row.shengyu, s > 0 { meters[idx].shengyu = s }
             if let l = row.leiji { meters[idx].leiji = l }
             if let z = row.zhuangtai, !z.isEmpty { meters[idx].zhuangtai = z }
@@ -257,6 +260,21 @@ extension MeterStore {
             changed = true
         }
         if changed { saveMeters() }
+    }
+
+    /// 服务器刷新记录并进本机：按时间戳去重、统一升序、同刻以服务器值为准，最多 200 条。
+    private func mergeCloudHistory(idx: Int, cloud: [MeterHistoryPoint]) {
+        guard !cloud.isEmpty else { return }
+        var merged = Dictionary<Int, MeterHistoryPoint>(minimumCapacity: 220)
+        for p in (meters[idx].history ?? []) {
+            merged[Int((p.t * 1000).rounded())] = p
+        }
+        for p in cloud where p.t > 0 {
+            merged[Int((p.t * 1000).rounded())] = p
+        }
+        var ordered = merged.values.sorted { $0.t < $1.t }
+        if ordered.count > 200 { ordered.removeFirst(ordered.count - 200) }
+        meters[idx].history = ordered
     }
 }
 
@@ -270,8 +288,9 @@ struct MeterCloudMeter: Codable {
     let zhuangtai: String?
     let shijian: String?
     let lastOkTs: Double?
+    let history: [MeterHistoryPoint]?
     enum CodingKeys: String, CodingKey {
-        case uid, room, shengyu, leiji, zhuangtai, shijian
+        case uid, room, shengyu, leiji, zhuangtai, shijian, history
         case lastOkTs = "last_ok_ts"
     }
 }

@@ -281,6 +281,17 @@ class CloudHandler(BaseHTTPRequestHandler):
         meters = []
         for uid in ordered:
             ms = mstates.get(uid, {}) if isinstance(mstates.get(uid), dict) else {}
+            history = ms.get("history") if isinstance(ms.get("history"), list) else []
+            points: list[dict[str, float]] = []
+            for p in history[-200:]:
+                if not isinstance(p, dict):
+                    continue
+                try:
+                    points.append({"t": round(float(p.get("t") or 0.0), 3),
+                                   "s": round(float(p.get("s") or 0.0), 3),
+                                   "l": round(float(p.get("l") or 0.0), 3)})
+                except (TypeError, ValueError):
+                    continue
             meters.append({
                 "uid": uid,
                 "room": room_map.get(uid) or str(ms.get("room") or ""),
@@ -289,6 +300,8 @@ class CloudHandler(BaseHTTPRequestHandler):
                 "zhuangtai": str(ms.get("zhuangtai") or ""),
                 "shijian": str(ms.get("shijian") or ""),
                 "last_ok_ts": float(ms.get("last_ok_ts") or 0.0),
+                # App/后台共用服务器刷新记录（t=时间戳秒，s=剩余，l=累计），最多 200 条。
+                "history": points,
             })
         return {
             "server_time": mw.now_ts(),

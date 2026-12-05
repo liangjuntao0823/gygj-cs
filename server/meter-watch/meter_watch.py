@@ -612,12 +612,44 @@ def meter_label(uid: str, room: str = "") -> str:
 # 值守引擎
 # ---------------------------------------------------------------------------
 
+METER_HISTORY_LIMIT = 200
+METER_HISTORY_MERGE_SECONDS = 30
+
+
+def append_meter_history(mstate: dict[str, Any], ts: float, shengyu: float,
+                         leiji: float) -> None:
+    """追加一条成功抄表快照，与 App 同一口径：30 秒内合并、每户最多 200 条。
+
+    后台刷新记录与 App 用电趋势共用这份历史，避免两边各算一套。
+    """
+    history = mstate.get("history")
+    if not isinstance(history, list):
+        history = []
+    point = {"t": round(float(ts or 0.0), 3),
+             "s": round(float(shengyu or 0.0), 3),
+             "l": round(float(leiji or 0.0), 3)}
+    last = history[-1] if history and isinstance(history[-1], dict) else None
+    if last:
+        try:
+            last_t = float(last.get("t") or 0.0)
+            # 同一轮重试/重复回调落在 30 秒内，视为同一次刷新，直接覆盖末条。
+            if point["t"] - last_t < METER_HISTORY_MERGE_SECONDS:
+                history[-1] = point
+                mstate["history"] = history[-METER_HISTORY_LIMIT:]
+                return
+        except (TypeError, ValueError):
+            pass
+    history.append(point)
+    mstate["history"] = history[-METER_HISTORY_LIMIT:]
+
+
 def _new_meter_state(room: str = "") -> dict[str, Any]:
     return {
         "room": room, "shengyu": 0.0, "leiji": 0.0, "zhuangtai": "", "shijian": "",
         "last_ok_ts": 0.0,
         "low_active": False, "low_since": 0.0, "last_low_push": 0.0,
         "off_active": False, "off_since": 0.0, "last_off_push": 0.0,
+        "history": [],
     }
 
 
@@ -833,9 +865,13 @@ class Engine:
                     m["leiji"] = to_float(data.get("leiji"), m["leiji"])
                     m["zhuangtai"] = str(data.get("zhuangtai") or m["zhuangtai"] or "")
                     m["shijian"] = str(data.get("shijian") or m["shijian"] or "")
-                    m["last_ok_ts"] = now_ts()
+                    ok_ts = now_ts()
+                    m["last_ok_ts"] = ok_ts
+                    # 服务器落一份成功刷新历史：后台“刷新记录/用电趋势”和 App 打开电表页
+                    # 拉快照时都读这一份，避免后台只能看最近一次、App 只能看本机历史。
+                    append_meter_history(m, ok_ts, m["shengyu"], m["leiji"])
                     ok_count += 1
-                    self.evaluate_meter(svc, tenant, uid, m, threshold, now_ts(),
+                    self.evaluate_meter(svc, tenant, uid, m, threshold, ok_ts,
                                         period_seconds=float(self.tenant_poll_period(svc, tenant)))
                     if idx < len(pending) - 1:
                         time.sleep(interval)

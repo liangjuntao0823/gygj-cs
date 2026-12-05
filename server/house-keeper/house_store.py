@@ -210,7 +210,8 @@ CREATE TABLE IF NOT EXISTS ops (
   result TEXT NOT NULL DEFAULT '',
   detail TEXT NOT NULL DEFAULT '',
   room TEXT NOT NULL DEFAULT '',
-  operator TEXT NOT NULL DEFAULT ''
+  operator TEXT NOT NULL DEFAULT '',
+  event_id TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_houses_rev ON houses(revision);
 CREATE INDEX IF NOT EXISTS idx_media_room ON media_refs(room_key);
@@ -351,6 +352,13 @@ class HouseStore:
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_media_deletions_rev "
             "ON media_deletions(deleted_revision)")
+        # 操作日志补 event_id：旧客户端连续单文件删除时，同一个动作的账本/日志
+        # 需要用同一个 event_id 合并成一条，而不是按文件各写一条。
+        ops_cols = {r["name"] for r in self._conn.execute(
+            "PRAGMA table_info(ops)").fetchall()}
+        if "event_id" not in ops_cols:
+            self._conn.execute(
+                "ALTER TABLE ops ADD COLUMN event_id TEXT NOT NULL DEFAULT ''")
 
     def _migrate_share_schema(self) -> None:
         """老库平滑升级：share_records 补字段，不改已有记录。"""
@@ -1412,7 +1420,7 @@ class HouseStore:
     def _update(self, conn, existing, room_key, fields, media, operator,
                 origin_device_id, now, expected_revision, notify_scope="all",
                 notify_user_token="", action: str = "编辑保存",
-                event_id: str = "") -> dict[str, Any]:
+                event_id: str = "", merge_event_id: str = "") -> dict[str, Any]:
         old_rev = int(existing["revision"])
         if expected_revision is not None and expected_revision != old_rev:
             raise RevisionConflict(room_key, expected_revision, old_rev)
@@ -1460,10 +1468,15 @@ class HouseStore:
              new_rev, iso(now), operator, room_key))
         self._replace_media(conn, room_key, media)
         summary = self._change_summary(changes, media_changed)
-        conn.execute(
-            "INSERT INTO ledger_events (id,room_key,ts,operator,action,detail,migrated) "
-            "VALUES (?,?,?,?,?,?,0)",
-            (event_id, room_key, iso(now), operator, action, summary))
+        if merge_event_id:
+            # 旧客户端把一次“删 7 个媒体”拆成 7 次单文件请求：房源 revision 照常逐次推进，
+            # 但账本不新增行，稍后由调用方把同一条账本/outbox 的明细累加。
+            event_id = merge_event_id
+        else:
+            conn.execute(
+                "INSERT INTO ledger_events (id,room_key,ts,operator,action,detail,migrated) "
+                "VALUES (?,?,?,?,?,?,0)",
+                (event_id, room_key, iso(now), operator, action, summary))
         for key, old_val, new_val in changes:
             old_display = _display(key, old_val)
             new_display = _display(key, new_val)
@@ -1493,7 +1506,7 @@ class HouseStore:
                 "notifyScope": notify_scope,
                 "notifyUserToken": notify_user_token}
         # b82：静默写入不产生推送事件，也不占用 outbox；账本和审计照常保留。
-        if notify_scope != "none":
+        if notify_scope != "none" and not merge_event_id:
             self._write_outbox(conn, event_id, room_key, action, operator, title, body,
                                data, origin_device_id, now)
         conn.commit()
@@ -1944,11 +1957,63 @@ class HouseStore:
             self._conn.commit()
         return {**outcome, "deduplicated": False}
 
+    @staticmethod
+    def _delete_detail_counts(action: str, detail: str) -> tuple[int, int]:
+        """从账本/日志动作与明细里还原“图片/视频各删了几个”。"""
+        import re
+        images = 0
+        videos = 0
+        m = re.search(r"图片\s*(\d+)\s*个", str(detail or ""))
+        if m:
+            images = int(m.group(1))
+        m = re.search(r"视频\s*(\d+)\s*个", str(detail or ""))
+        if m:
+            videos = int(m.group(1))
+        if not images and not videos:
+            images = 1 if "图片" in str(action or "") else 0
+            videos = 1 if "视频" in str(action or "") else 0
+        return images, videos
+
+    def _delete_merge_target(self, conn, room_key: str, operator: str,
+                             now, action_id: str = "",
+                             window_seconds: float = 2.0) -> dict[str, Any] | None:
+        """找 2 秒内同一个操作者、同一套房的上一批删除事件。
+
+        旧客户端没有 actionId，会把“一次删除 7 个文件”拆成 7 次单文件 DELETE；
+        按 roomKey+operator+2 秒窗口归并，让账本/outbox/操作日志只留一条。
+        间隔较长的正常单次删除不会命中，仍各自独立。
+        """
+        if action_id:
+            # 新客户端带了明确 actionId：只认这一条；找不到就是新动作，
+            # 不能回落到时间窗口，否则会把“上一动作”的删除并进来。
+            row = conn.execute(
+                "SELECT id,ts,action,detail FROM ledger_events WHERE id=? AND room_key=?",
+                (action_id, room_key)).fetchone()
+            if row is not None and str(row["action"] or "").startswith("删除"):
+                return {"id": row["id"], "action": row["action"], "detail": row["detail"]}
+            return None
+        rows = conn.execute(
+            "SELECT id,ts,action,detail FROM ledger_events WHERE room_key=? AND operator=? "
+            "AND action IN ('删除图片','删除视频','删除媒体') ORDER BY rowid DESC LIMIT 6",
+            (room_key, operator)).fetchall()
+        for row in rows:
+            try:
+                ts = datetime.fromisoformat(str(row["ts"]).replace("Z", "+00:00"))
+                if ts.tzinfo is None:
+                    ts = ts.replace(tzinfo=timezone(timedelta(hours=8)))
+                delta = abs((now - ts).total_seconds())
+            except (TypeError, ValueError):
+                continue
+            if delta <= float(window_seconds):
+                return {"id": row["id"], "action": row["action"], "detail": row["detail"]}
+        return None
+
     def delete_media_refs_and_files(self, room_key: str, file_names: list[str],
                                     house_uid: str = "",
                                     expected_revision: int | None = None,
                                     operator: str = "未知用户",
-                                    origin_device_id: str = "") -> dict[str, Any]:
+                                    origin_device_id: str = "",
+                                    action_id: str = "") -> dict[str, Any]:
         """一次动作批量删除媒体：只推进一次 revision、只写一条账本/outbox/操作日志。
 
         旧客户端仍可走单文件接口；新客户端把本次删除的所有文件一次提交，
@@ -1970,6 +2035,9 @@ class HouseStore:
         action = ""
         summary = ""
         revision: int | None = None
+        log_event_id = ""
+        merged = False
+        action_id = str(action_id or "").strip()[:120]
         with self._lock, self._transaction():
             conn = self._conn
             existing = conn.execute(
@@ -1992,14 +2060,66 @@ class HouseStore:
                                  if str(m.get("kind") or "image") != "video")
                     videos = sum(1 for m in removed_targets
                                  if str(m.get("kind") or "image") == "video")
-                    action = ("删除媒体" if images and videos
-                              else ("删除图片" if images else "删除视频"))
-                    doc = self._update(
-                        conn, existing, room_key, fields, remaining, operator,
-                        origin_device_id, now_local(), None, action=action)
+                    now = now_local()
+                    merge = self._delete_merge_target(
+                        conn, room_key, operator, now, action_id=action_id)
+                    if merge:
+                        merged = True
+                        prev_images, prev_videos = self._delete_detail_counts(
+                            merge["action"], merge["detail"])
+                        total_images = prev_images + images
+                        total_videos = prev_videos + videos
+                        action = ("删除媒体" if total_images and total_videos
+                                  else ("删除图片" if total_images else "删除视频"))
+                        summary = "；".join([
+                            f"删除图片 {total_images} 个" if total_images else "",
+                            f"删除视频 {total_videos} 个" if total_videos else "",
+                        ]).strip("；")
+                        media_changed = {
+                            "added": 0, "removed": total_images + total_videos,
+                            "addedImages": 0, "addedVideos": 0,
+                            "removedImages": total_images,
+                            "removedVideos": total_videos,
+                        }
+                        doc = self._update(
+                            conn, existing, room_key, fields, remaining, operator,
+                            origin_device_id, now, None, action=action,
+                            merge_event_id=str(merge["id"]))
+                        log_event_id = str(merge["id"])
+                        # 账本、outbox 合并到同一行：一次动作只留一条记录、一条通知。
+                        conn.execute(
+                            "UPDATE ledger_events SET action=?,detail=? WHERE id=?",
+                            (action, summary, log_event_id))
+                        outbox = conn.execute(
+                            "SELECT id,status,data FROM outbox WHERE event_id=? "
+                            "ORDER BY id DESC LIMIT 1", (log_event_id,)).fetchone()
+                        if outbox is not None and str(outbox["status"]) == "pending":
+                            title, body = self._compose_update(
+                                room_key, [], media_changed, operator, now)
+                            try:
+                                payload = json.loads(outbox["data"] or "{}")
+                            except (TypeError, ValueError):
+                                payload = {}
+                            if not isinstance(payload, dict):
+                                payload = {}
+                            payload.update({"fieldChanges": [],
+                                            "mediaChanged": media_changed,
+                                            "changeSummary": summary})
+                            conn.execute(
+                                "UPDATE outbox SET action=?,body=?,data=? WHERE id=?",
+                                (action, body, json.dumps(payload, ensure_ascii=False),
+                                 int(outbox["id"])))
+                    else:
+                        action = ("删除媒体" if images and videos
+                                  else ("删除图片" if images else "删除视频"))
+                        log_event_id = action_id or ("ev_" + secrets.token_hex(10))
+                        doc = self._update(
+                            conn, existing, room_key, fields, remaining, operator,
+                            origin_device_id, now, None, action=action,
+                            event_id=log_event_id)
                     revision = int(doc["revision"]) if doc else None
                     uid = str(existing["house_uid"] or "")
-                    now_iso = iso(now_local())
+                    now_iso = iso(now)
                     for m in removed_targets:
                         object_key = str(m.get("objectKey") or "")
                         conn.execute(
@@ -2013,11 +2133,12 @@ class HouseStore:
                             "DELETE FROM media_hashes WHERE room_key=? AND (file_name=? OR object_key=?)",
                             (room_key, str(m.get("fileName") or ""), object_key))
                     conn.commit()
-                    summary = self._change_summary([], {
-                        "added": 0, "removed": len(removed_targets),
-                        "addedImages": 0, "addedVideos": 0,
-                        "removedImages": images, "removedVideos": videos,
-                    })
+                    if not merged:
+                        summary = self._change_summary([], {
+                            "added": 0, "removed": len(removed_targets),
+                            "addedImages": 0, "addedVideos": 0,
+                            "removedImages": images, "removedVideos": videos,
+                        })
 
         # DB 已经不再引用这些文件；删盘失败只会留下孤儿，由孤儿清理兜底。
         for name in names:
@@ -2026,7 +2147,8 @@ class HouseStore:
             except OSError:
                 pass
         if removed_targets:
-            self.append_op("房源", action, "成功", summary, room_key, operator)
+            self.append_op("房源", action, "成功", summary, room_key, operator,
+                           event_id=log_event_id)
         return {"ok": True, "deleted": names, "removed": len(removed_targets),
                 "revision": revision, "action": action, "summary": summary}
 
@@ -2034,12 +2156,13 @@ class HouseStore:
                                   house_uid: str = "",
                                   expected_revision: int | None = None,
                                   operator: str = "未知用户",
-                                  origin_device_id: str = "") -> bool:
+                                  origin_device_id: str = "",
+                                  action_id: str = "") -> bool:
         """单文件删除兼容入口；内部走批量接口，保证账本/日志口径一致。"""
         result = self.delete_media_refs_and_files(
             room_key, [file_name], house_uid=house_uid,
             expected_revision=expected_revision, operator=operator,
-            origin_device_id=origin_device_id)
+            origin_device_id=origin_device_id, action_id=action_id)
         return bool(result.get("ok"))
 
     def _replace_media(self, conn, room_key: str, media: list[dict[str, Any]]) -> None:
@@ -2401,16 +2524,32 @@ class HouseStore:
     # 操作日志（云端日志区；服务器权威记录，App/后台共用）
     # ------------------------------------------------------------------
     def append_op(self, category: str, action: str, result: str,
-                  detail: str = "", room: str = "", operator: str = "") -> dict[str, Any]:
-        """写一条操作日志；只追加，不进入房源账本/outbox。"""
+                  detail: str = "", room: str = "", operator: str = "",
+                  event_id: str = "") -> dict[str, Any]:
+        """写一条操作日志；只追加，不进入房源账本/outbox。
+
+        带 event_id 且已存在同一动作的日志行时改为更新该行（明细以最新汇总为准），
+        用于旧客户端把一次删除拆成多次请求后只留一条操作日志。
+        """
         now = now_local()
         with self._lock:
+            if event_id:
+                existing = self._conn.execute(
+                    "SELECT id FROM ops WHERE event_id=? AND room=? "
+                    "ORDER BY id DESC LIMIT 1", (str(event_id), str(room)[:120])).fetchone()
+                if existing is not None:
+                    self._conn.execute(
+                        "UPDATE ops SET action=?,result=?,detail=?,operator=? WHERE id=?",
+                        (str(action)[:120], str(result)[:40], str(detail)[:2000],
+                         str(operator)[:80], int(existing["id"])))
+                    self._conn.commit()
+                    return {"ok": True, "id": existing["id"], "merged": True}
             cur = self._conn.execute(
-                "INSERT INTO ops (ts,category,action,result,detail,room,operator) "
-                "VALUES (?,?,?,?,?,?,?)",
+                "INSERT INTO ops (ts,category,action,result,detail,room,operator,event_id) "
+                "VALUES (?,?,?,?,?,?,?,?)",
                 (human_time(now), str(category)[:80], str(action)[:120],
                  str(result)[:40], str(detail)[:2000], str(room)[:120],
-                 str(operator)[:80]))
+                 str(operator)[:80], str(event_id or "")[:80]))
             self._conn.commit()
             return {"ok": True, "id": cur.lastrowid}
 
